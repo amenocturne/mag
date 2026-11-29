@@ -9,6 +9,23 @@ snapshot into one artifact.
 mag compile main.mag --source-dir .
 ```
 
+## Build and test
+
+From the checkout, `cargo build --locked` builds the `mag` library and binary.
+With dependencies in the local Cargo cache, run `just build` and `just check`
+for the offline build and the full test and formatting checks.
+
+```sh
+cargo run --locked --bin mag -- compile 04-modules-and-files.mag --source-dir examples --module-root examples --module-root lib
+```
+
+The checkout's `lib/` is the module root for `core.*` imports (`lib/core/`).
+Pass it explicitly using `--module-root`, `mag.toml`, or the Rust API's module
+roots. The compiler neither discovers nor embeds it. Book Part 1 lives at
+`book/01. core/` and its standalone sources and input fixtures at `examples/`.
+The root `Cargo.toml` is the package manifest for embedders (`mag`, version
+`0.1.0`); the CLI is also named `mag`.
+
 ## Rust API
 
 `CompilerSession` accepts explicit `CompileRequest` values for in-memory entry
@@ -97,7 +114,7 @@ acceptance: embedders must still validate artifacts against their current runtim
 
 ## Documentation
 
-- [The MAG Book: core language](<../../mag/book/01. core/README.md>)
+- [The MAG Book: core language](<book/01. core/README.md>)
 - [Language reference](docs/language.md)
 - [Compiler errors and recovery](docs/errors.md)
 - [Compiling MAG](docs/compiling.md)

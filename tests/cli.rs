@@ -14,8 +14,7 @@ struct Fixture {
 impl Fixture {
     fn new(name: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("nefor-mag-cli-{name}-{}-{id}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mag-cli-{name}-{}-{id}", std::process::id()));
         fs::create_dir_all(&root).expect("create fixture");
         Self { root }
     }
@@ -427,7 +426,7 @@ fn project_manifest_is_strict_and_input_stage() {
 #[test]
 fn project_roots_and_host_inputs_are_anchored_to_project() {
     let fixture = Fixture::new("project-roots");
-    let installed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mag/lib");
+    let installed = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib");
     fixture.write(
         "mag.toml",
         &format!("version = 1\nmodule-roots = [\"lib\", {:?}]", installed),
@@ -553,11 +552,11 @@ fn project_build_replays_exact_bytes_with_real_executable_identity_and_zero_work
     assert_eq!(json_stderr(&hit)["cache"]["status"], "hit");
     assert_eq!(
         json_stderr(&hit)["counters"],
-        serde_json::to_value(nefor_mag::profile::OperationCounters::default()).unwrap()
+        serde_json::to_value(mag::profile::OperationCounters::default()).unwrap()
     );
     assert_eq!(
         json_stderr(&hit)["phases"],
-        serde_json::to_value(nefor_mag::profile::PhaseDurations::default()).unwrap()
+        serde_json::to_value(mag::profile::PhaseDurations::default()).unwrap()
     );
     let bypass = build_at(&fixture.root, &["--no-cache", "--profile"]);
     assert_eq!(bypass.stdout, hit.stdout);

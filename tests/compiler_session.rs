@@ -1,4 +1,4 @@
-use nefor_mag::{
+use mag::{
     compile_file_with_inputs_and_module_roots_and_options, compile_profiled_with_options,
     compile_with_inputs_and_module_roots_and_options, CompileRequest, CompilerLimits,
     CompilerOptions, CompilerSession, CompilerSessionStats, FileCompileRequest,
@@ -11,7 +11,7 @@ static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 
 fn workspace(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "nefor-mag-session-{name}-{}-{}",
+        "mag-session-{name}-{}-{}",
         std::process::id(),
         NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed)
     ));
@@ -131,7 +131,7 @@ fn session_preserves_structured_syntax_errors() {
         .compile(compile_request(source, &root, &roots))
         .unwrap_err();
 
-    let (nefor_mag::error::MagError::Syntax(free), nefor_mag::error::MagError::Syntax(session)) =
+    let (mag::error::MagError::Syntax(free), mag::error::MagError::Syntax(session)) =
         (free_error, session_error)
     else {
         panic!("both entry points must preserve structured syntax diagnostics");
@@ -171,7 +171,7 @@ fn session_stats_accounts_for_cold_successes_and_failures() {
             options: CompilerOptions::default(),
         })
         .unwrap_err();
-    assert!(matches!(error, nefor_mag::error::MagError::Eval(_)));
+    assert!(matches!(error, mag::error::MagError::Eval(_)));
     std::fs::write(root.join("main.mag"), "artifact(2)").unwrap();
     session
         .compile_file(file_compile_request(&root, &roots))

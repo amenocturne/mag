@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use nefor_mag::{CompilerOptions, FileCompileRequest};
+use mag::{CompilerOptions, FileCompileRequest};
 use serde_json::Value;
 
 use crate::{load_inputs, path_diagnostic, Diagnostic};
@@ -26,7 +26,7 @@ impl ProjectBuildRequest {
     }
 }
 
-pub use nefor_mag::project_cache::CachePolicy;
+pub use mag::project_cache::CachePolicy;
 
 #[allow(clippy::result_large_err)]
 pub fn prepare(
@@ -38,7 +38,7 @@ pub fn prepare(
     options: CompilerOptions,
 ) -> Result<ProjectBuildRequest, Diagnostic> {
     let project_root = project.map_or_else(|| cwd.to_owned(), |path| cwd.join(path));
-    let project = nefor_mag::project_config::prepare(&project_root, extra_roots)
+    let project = mag::project_config::prepare(&project_root, extra_roots)
         .map_err(|error| path_diagnostic(error.code, &error.path, error.message))?;
     let inputs = load_inputs(input_specs, Some(&project_root))?;
     Ok(ProjectBuildRequest {

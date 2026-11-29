@@ -1,194 +1,58 @@
-use crate::bench_support::{
-    fingerprint, SemanticOutcome, WorkerExecutableIdentity, WorkerSourceIdentity,
-};
-use nefor_mag::error::MagError;
-use nefor_mag::profile::{CompileProfile, CompileProfiler};
-use nefor_mag::{CompilerOptions, CompilerSession, CompilerSessionStats, FileCompileRequest};
-use serde::{Deserialize, Serialize};
+use mag::error::MagError;
+use mag::profile::{CompileProfile, CompileProfiler};
+use mag::{CompilerOptions, CompilerSession, CompilerSessionStats, FileCompileRequest};
 use serde_json::{json, Value};
 use std::fs;
-use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-pub const CACHE_SCENARIO_PROTOCOL_VERSION: &str = "mag-cache-scenario-worker-v2";
-pub const CACHE_SCENARIO_CATALOG_VERSION: &str = "cycle-4-artifact-only-v4";
-
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CacheScenarioDefinition {
-    pub name: String,
-    pub family: String,
-    pub transition: String,
-    pub timed_operation: String,
+#[derive(Debug, PartialEq)]
+enum SemanticOutcome {
+    Success { artifact_json: Value },
+    Error { class: String, message: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CacheScenarioSample {
-    pub semantic_observation: SemanticOutcome,
+    semantic_observation: SemanticOutcome,
     pub compile_profile: CompileProfile,
     pub session_stats: CompilerSessionStats,
     pub target_duration_ns: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CacheScenarioManifest {
-    pub definition: CacheScenarioDefinition,
-    pub definition_fingerprint: String,
-    pub baseline_sample: CacheScenarioSample,
-}
+pub const SCENARIOS: &[&str] = &[
+    "cold-module-chain",
+    "populate-module-chain",
+    "identical-repeat-module-chain",
+    "identical-repeat-broken-module",
+    "entry-bytes-changed",
+    "transitive-module-changed",
+    "module-ambiguity-introduced",
+    "read-target-changed",
+    "read_json-target-changed",
+    "read_json-ambiguity-introduced",
+    "host_input-changed",
+    "compiler-options-changed",
+    "broken-module-repaired",
+    "entry-lex-precedes-module-ambiguity",
+    "module-ambiguity-precedes-host_input",
+    "required-module-precedes-entry-error",
+    "entry-deleted-after-success",
+    "alternating-context-a-b-a-b",
+];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CacheWorkerHello {
-    pub protocol_version: String,
-    pub catalog_version: String,
-    pub catalog_fingerprint: String,
-    pub executable_identity: WorkerExecutableIdentity,
-    pub source_identity: WorkerSourceIdentity,
-    pub cases: Vec<CacheScenarioManifest>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CacheWorkerRequest {
-    pub sequence: usize,
-    pub scenario_fingerprint: String,
-    pub batch_count: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CacheWorkerResponse {
-    pub sequence: usize,
-    pub scenario_name: String,
-    pub scenario_fingerprint: String,
-    pub executable_identity: WorkerExecutableIdentity,
-    pub source_identity: WorkerSourceIdentity,
-    pub samples: Vec<CacheScenarioSample>,
-    pub raw_batch_ns: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CachePairedCaseReport {
-    pub name: String,
-    pub baseline_samples: Vec<CacheScenarioSample>,
-    pub candidate_samples: Vec<CacheScenarioSample>,
-    pub baseline_batch_ns: Vec<u64>,
-    pub candidate_batch_ns: Vec<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CachePairedReport {
-    pub schema_version: u8,
-    pub report_kind: String,
-    pub authoritative: bool,
-    pub protocol_version: String,
-    pub catalog_version: String,
-    pub catalog_fingerprint: String,
-    pub samples_per_case: usize,
-    pub baseline: CacheWorkerHello,
-    pub candidate: CacheWorkerHello,
-    pub cases: Vec<CachePairedCaseReport>,
-}
-
-pub fn definitions() -> Vec<CacheScenarioDefinition> {
-    [
-        ("cold-module-chain", "cold", "none"),
-        ("cold-shipped-lead-turn", "cold", "none"),
-        ("populate-module-chain", "population", "empty-session"),
-        (
-            "identical-repeat-module-chain",
-            "repeat",
-            "successful-file-compile",
-        ),
-        (
-            "identical-repeat-broken-module",
-            "failure",
-            "identical-failure",
-        ),
-        ("entry-bytes-changed", "invalidation", "entry-v1-to-v2"),
-        (
-            "transitive-module-changed",
-            "invalidation",
-            "module-b-v1-to-v2",
-        ),
-        (
-            "module-ambiguity-introduced",
-            "invalidation",
-            "unique-to-ambiguous",
-        ),
-        ("read-target-changed", "invalidation", "text-v1-to-v2"),
-        ("read_json-target-changed", "invalidation", "json-v1-to-v2"),
-        (
-            "read_json-ambiguity-introduced",
-            "invalidation",
-            "unique-to-ambiguous",
-        ),
-        ("host_input-changed", "context", "input-a-to-b"),
-        (
-            "compiler-options-changed",
-            "context",
-            "permissive-to-restrictive",
-        ),
-        (
-            "broken-module-repaired",
-            "failure-repair",
-            "failure-to-success",
-        ),
-        (
-            "entry-lex-precedes-module-ambiguity",
-            "precedence",
-            "success-to-two-errors",
-        ),
-        (
-            "module-ambiguity-precedes-host_input",
-            "precedence",
-            "success-to-two-errors",
-        ),
-        (
-            "required-module-precedes-entry-error",
-            "precedence",
-            "success-to-two-errors",
-        ),
-        (
-            "entry-deleted-after-success",
-            "precedence",
-            "success-to-entry-read-error",
-        ),
-        ("alternating-context-a-b-a-b", "context", "a-b-a-to-b"),
-    ]
-    .into_iter()
-    .map(|(name, family, transition)| CacheScenarioDefinition {
-        name: name.into(),
-        family: family.into(),
-        transition: transition.into(),
-        timed_operation: "CompilerSession::compile_file_with_profiler exactly once".into(),
-    })
-    .collect()
-}
-
-pub fn definition_fingerprint(definition: &CacheScenarioDefinition) -> String {
-    fingerprint(&serde_json::to_vec(definition).expect("serialize cache scenario definition"))
-}
-
-pub fn cache_catalog_fingerprint() -> String {
-    fingerprint(&serde_json::to_vec(&definitions()).expect("serialize cache scenario catalog"))
-}
-
-pub fn run_sample(source_root: &Path, name: &str) -> CacheScenarioSample {
-    let mut prepared = PreparedScenario::new(source_root, name);
+pub fn run_sample(name: &str) -> CacheScenarioSample {
+    let mut prepared = PreparedScenario::new(name);
     prepared.setup(name);
     execute_prepared(&prepared, name)
 }
 
-/// Exercise the historical semantic catalog against actual project storage,
-/// leaving the cold worker protocol and its measurements unchanged.
-#[allow(dead_code)]
-pub fn run_project_sample(source_root: &Path, name: &str) {
-    use nefor_mag::project_cache::{
-        build_with_identity, CachePolicy, CacheStatus, CompilerBuildId,
-    };
-    let mut prepared = PreparedScenario::new(source_root, name);
+/// Compare project-cache behavior with cold compilation for this scenario.
+pub fn run_project_sample(name: &str) {
+    use mag::project_cache::{build_with_identity, CachePolicy, CacheStatus, CompilerBuildId};
+    let mut prepared = PreparedScenario::new(name);
     prepared.project_cache = true;
     prepared.write("mag.toml", "");
     if !prepared.module_roots.contains(&prepared.source_dir) {
@@ -218,7 +82,7 @@ pub fn run_project_sample(source_root: &Path, name: &str) {
             assert_eq!(profiler.snapshot(), Default::default());
         }
         let cold_bytes =
-            nefor_mag::project_cache::serialize_artifact(cold.as_ref().expect("cold success"))
+            mag::project_cache::serialize_artifact(cold.as_ref().expect("cold success"))
                 .expect("serialize");
         assert_eq!(out.bytes, cold_bytes, "exact bytes: {name}");
         serde_json::from_slice(&out.bytes).expect("artifact")
@@ -230,14 +94,10 @@ pub fn run_project_sample(source_root: &Path, name: &str) {
     );
 }
 
-pub fn run_batch(
-    source_root: &Path,
-    name: &str,
-    batch_count: u64,
-) -> (Vec<CacheScenarioSample>, u64) {
+pub fn run_batch(name: &str, batch_count: u64) -> (Vec<CacheScenarioSample>, u64) {
     let prepared = (0..batch_count)
         .map(|_| {
-            let mut sample = PreparedScenario::new(source_root, name);
+            let mut sample = PreparedScenario::new(name);
             sample.setup(name);
             sample
         })
@@ -266,74 +126,7 @@ fn execute_prepared(prepared: &PreparedScenario, name: &str) -> CacheScenarioSam
         target_duration_ns,
     };
     assert_expected(name, &sample);
-    black_box(&sample.semantic_observation);
     sample
-}
-
-pub fn manifests(source_root: &Path) -> Vec<CacheScenarioManifest> {
-    definitions()
-        .into_iter()
-        .map(|definition| {
-            eprintln!("cache scenario prepare: {}", definition.name);
-            let baseline_sample = run_sample(source_root, &definition.name);
-            CacheScenarioManifest {
-                definition_fingerprint: definition_fingerprint(&definition),
-                definition,
-                baseline_sample,
-            }
-        })
-        .collect()
-}
-
-pub fn validate_hello_pair(
-    left: &CacheWorkerHello,
-    right: &CacheWorkerHello,
-) -> Result<(), String> {
-    if left.protocol_version != CACHE_SCENARIO_PROTOCOL_VERSION
-        || right.protocol_version != CACHE_SCENARIO_PROTOCOL_VERSION
-        || left.protocol_version != right.protocol_version
-    {
-        return Err("cache scenario worker protocol mismatch".into());
-    }
-    if left.catalog_version != CACHE_SCENARIO_CATALOG_VERSION
-        || right.catalog_version != CACHE_SCENARIO_CATALOG_VERSION
-        || left.catalog_fingerprint != right.catalog_fingerprint
-        || left.cases.len() != right.cases.len()
-        || left.cases.iter().zip(&right.cases).any(|(a, b)| {
-            a.definition != b.definition || a.definition_fingerprint != b.definition_fingerprint
-        })
-    {
-        return Err("cache scenario catalog mismatch".into());
-    }
-    Ok(())
-}
-
-pub fn validate_response(
-    hello: &CacheWorkerHello,
-    manifest: &CacheScenarioManifest,
-    request: &CacheWorkerRequest,
-    response: &CacheWorkerResponse,
-) -> Result<(), String> {
-    if response.sequence != request.sequence {
-        return Err("cache scenario response order mismatch".into());
-    }
-    if response.scenario_name != manifest.definition.name
-        || response.scenario_fingerprint != request.scenario_fingerprint
-    {
-        return Err("cache scenario response identity mismatch".into());
-    }
-    if response.executable_identity != hello.executable_identity
-        || response.source_identity != hello.source_identity
-    {
-        return Err("cache scenario worker identity changed".into());
-    }
-    if response.samples.len() != request.batch_count as usize {
-        return Err("cache scenario response sample count mismatch".into());
-    }
-    for sample in &response.samples {
-        assert_expected(&manifest.definition.name, sample);
-    }
-    Ok(())
 }
 
 struct PreparedScenario {
@@ -348,9 +141,9 @@ struct PreparedScenario {
 }
 
 impl PreparedScenario {
-    fn new(source_root: &Path, name: &str) -> Self {
+    fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "nefor-mag-cache-scenario-{name}-{}-{}",
+            "mag-cache-scenario-{name}-{}-{}",
             std::process::id(),
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -366,27 +159,12 @@ impl PreparedScenario {
             session: CompilerSession::new(),
             project_cache: false,
         };
-        this.seed(source_root, name);
+        this.seed(name);
         this
     }
 
-    fn seed(&mut self, source_root: &Path, name: &str) {
+    fn seed(&mut self, name: &str) {
         match name {
-            "cold-shipped-lead-turn" => {
-                fs::copy(
-                    source_root.join("examples/nefor-agent/agentic-loop/lead-turn.mag"),
-                    self.source_dir.join("main.mag"),
-                )
-                .expect("copy shipped lead entry");
-                self.module_roots = vec![
-                    source_root.join("mag/lib"),
-                    source_root.join("examples/nefor-agent/mag/lib"),
-                ];
-                let contracts = crate::load_runtime_contracts(
-                    &source_root.join("plugins/mag/lua/mag-kernel/init.lua"),
-                );
-                self.inputs = json!({"factory_contracts": contracts});
-            }
             "read-target-changed" => {
                 self.write("main.mag", "artifact(read(\"note.txt\"))");
                 self.write("note.txt", "v1");
@@ -518,7 +296,7 @@ impl PreparedScenario {
 
     fn compile_setup(&self) -> Result<Value, MagError> {
         if self.project_cache {
-            use nefor_mag::project_cache::{build_with_identity, CachePolicy, CompilerBuildId};
+            use mag::project_cache::{build_with_identity, CachePolicy, CompilerBuildId};
             build_with_identity(self.request(), 1, CachePolicy::Use, None, || {
                 Ok(CompilerBuildId::from_executable_bytes(b"scenario-endpoint"))
             })
@@ -568,17 +346,12 @@ impl Drop for PreparedScenario {
 
 fn observe(result: Result<Value, MagError>, fixture_root: &Path) -> SemanticOutcome {
     match result {
-        Ok(artifact) => SemanticOutcome::Success {
-            artifact_hash: fingerprint(&serde_json::to_vec(&artifact).expect("serialize artifact")),
-            artifact_json: artifact,
-        },
+        Ok(artifact_json) => SemanticOutcome::Success { artifact_json },
         Err(error) => {
             let message = normalize_fixture_path(&error.to_string(), fixture_root);
             SemanticOutcome::Error {
                 class: error_class(&error).into(),
-                message: message.clone(),
-                policy_stage: "cold-session".into(),
-                ordered_diagnostics: vec![message],
+                message,
             }
         }
     }
@@ -616,7 +389,6 @@ fn assert_expected(name: &str, sample: &CacheScenarioSample) {
             );
             assert!(sample.compile_profile.phases.module_read_ns > 0);
         }
-        "cold-shipped-lead-turn" => assert!(success_value.is_some()),
         "entry-bytes-changed" | "transitive-module-changed" | "broken-module-repaired" => {
             assert_eq!(success_value, Some(&json!(2)))
         }

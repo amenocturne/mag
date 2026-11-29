@@ -1,10 +1,9 @@
-use nefor_mag::{compile_file_with_syntax, compile_with_syntax, SyntaxMode};
+use mag::{compile_file_with_syntax, compile_with_syntax, SyntaxMode};
 use std::fs;
 use std::path::Path;
 
 fn workspace(name: &str) -> std::path::PathBuf {
-    let path =
-        std::env::temp_dir().join(format!("nefor-mag-frontend-{}-{name}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("mag-frontend-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path).unwrap();
     path

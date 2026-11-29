@@ -1,4 +1,4 @@
-use nefor_mag::{
+use mag::{
     compile as compile_artifact, compile_file_with_inputs,
     compile_file_with_inputs_and_module_roots,
     compile_file_with_inputs_and_module_roots_and_options_and_syntax, compile_with_options,
@@ -10,20 +10,19 @@ use std::fs;
 fn compile(
     source: &str,
     source_dir: &std::path::Path,
-) -> Result<serde_json::Value, nefor_mag::error::MagError> {
+) -> Result<serde_json::Value, mag::error::MagError> {
     compile_artifact(source, source_dir)
 }
 
 fn compile_lisp(
     source: &str,
     source_dir: &std::path::Path,
-) -> Result<serde_json::Value, nefor_mag::error::MagError> {
-    nefor_mag::compile_with_syntax(source, source_dir, SyntaxMode::Lisp)
+) -> Result<serde_json::Value, mag::error::MagError> {
+    mag::compile_with_syntax(source, source_dir, SyntaxMode::Lisp)
 }
 
 fn workspace(name: &str) -> std::path::PathBuf {
-    let path =
-        std::env::temp_dir().join(format!("nefor-mag-language-{}-{name}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("mag-language-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(path.join("core")).unwrap();
     path
@@ -277,7 +276,7 @@ fn lisp_form_diagnostics_survive_authored_lowering() {
 
     assert!(matches!(
         compile_lisp("(require)", &root),
-        Err(nefor_mag::error::MagError::Arity {
+        Err(mag::error::MagError::Arity {
             expected: 1,
             got: 0
         })
@@ -1845,52 +1844,6 @@ artifact {canonical: canonical(CanonicalInput {nodes: ["a", "b"], meta: Canonica
 }
 
 #[test]
-fn fallible_nodes_compose_with_kleisli_semantics() {
-    let root = workspace("node-kleisli-composition");
-    let mag_lib = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../mag/lib");
-    fs::write(
-        root.join("main.mag"),
-        r#"
-          import core.types.{}
-import nefor.graph.{}
-import nefor.node.{}
-import nefor.result.{}
-type Success {value: Int}
-type Failure {message: String}
-let fallible = nefor.graph.identity<core.types.Result<Failure, Success>>("fallible")
-let continuation = nefor.result.lift<Success, Failure, Success>("continuation-result", nefor.graph.identity<Success>("continuation"))
-let composed = nefor.result.`>=>`(fallible, continuation)
-artifact(composed)
-        "#,
-    )
-    .unwrap();
-
-    let program = compile_file_with_inputs_and_module_roots_and_options_and_syntax(
-        &root,
-        "main.mag",
-        json!({}),
-        std::slice::from_ref(&mag_lib),
-        CompilerOptions::default(),
-        SyntaxMode::New,
-    )
-    .unwrap();
-
-    assert_eq!(program["id"], "fallible");
-    assert_eq!(program["actors"], json!([]));
-    assert!(program.get("junctions").is_none());
-    assert_eq!(
-        program["nodes"],
-        json!([{"path": ["continuation-result"], "members": []}])
-    );
-    let flows = program["output"]["boundary"]["through"].as_array().unwrap();
-    assert_eq!(flows.len(), 2);
-    for flow in flows {
-        assert_eq!(flow["steps"][0]["constructor"], "Unpack");
-        assert_eq!(flow["steps"][1]["constructor"], "Pack");
-    }
-}
-
-#[test]
 fn data_is_not_a_source_type_or_cast_target() {
     let root = workspace("removed-data");
     let declaration = compile("type Payload {value: Data}\nartifact {}", &root)
@@ -2183,7 +2136,7 @@ artifact {equal: twice(DataBox {data: [1, 2]}), function: f(7)}"#,
 
 #[test]
 fn native_collection_wire_and_schema_agree_recursively() {
-    use nefor_mag::{
+    use mag::{
         env::Env,
         json::{json_to_typed_value, value_to_json},
         schema::TypeSchema,
@@ -2299,7 +2252,7 @@ artifact {map_value: core.map.get(map, 1), map_count: core.map.count(map), set_m
         "#,
     )
     .unwrap();
-    let module_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../mag/lib");
+    let module_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib");
     assert_eq!(
         compile_file_with_inputs_and_module_roots_and_options_and_syntax(
             &root,

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use nefor_mag::error::MagError;
+use mag::error::MagError;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 #[command(
     name = "mag",
     version,
-    about = "Compile MAG programs without starting a Nefor runtime"
+    about = "Compile MAG programs into data artifacts"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -108,9 +108,9 @@ struct Diagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    diagnostic: Option<Box<nefor_mag::diagnostic::SyntaxDiagnostic>>,
+    diagnostic: Option<Box<mag::diagnostic::SyntaxDiagnostic>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    profile: Option<nefor_mag::profile::CompileProfile>,
+    profile: Option<mag::profile::CompileProfile>,
 }
 
 fn main() {
@@ -155,24 +155,22 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
     }
     let inputs = load_inputs(&args.inputs, None)?;
     let options = args.options();
-    let profiler = args.profile.then(nefor_mag::profile::CompileProfiler::new);
+    let profiler = args.profile.then(mag::profile::CompileProfiler::new);
     let syntax = syntax.map(|syntax| match syntax {
-        CliSyntax::New => nefor_mag::SyntaxMode::New,
-        CliSyntax::Lisp => nefor_mag::SyntaxMode::Lisp,
+        CliSyntax::New => mag::SyntaxMode::New,
+        CliSyntax::Lisp => mag::SyntaxMode::Lisp,
     });
     let artifact = match (&profiler, syntax) {
-        (Some(profiler), Some(syntax)) => {
-            nefor_mag::compile_file_with_profiler_and_options_and_syntax(
-                &source_dir,
-                &entry,
-                inputs,
-                &module_roots,
-                profiler,
-                options,
-                syntax,
-            )
-        }
-        (Some(profiler), None) => nefor_mag::compile_file_with_profiler_and_options(
+        (Some(profiler), Some(syntax)) => mag::compile_file_with_profiler_and_options_and_syntax(
+            &source_dir,
+            &entry,
+            inputs,
+            &module_roots,
+            profiler,
+            options,
+            syntax,
+        ),
+        (Some(profiler), None) => mag::compile_file_with_profiler_and_options(
             &source_dir,
             &entry,
             inputs,
@@ -181,7 +179,7 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
             options,
         ),
         (None, Some(syntax)) => {
-            nefor_mag::compile_file_with_inputs_and_module_roots_and_options_and_syntax(
+            mag::compile_file_with_inputs_and_module_roots_and_options_and_syntax(
                 &source_dir,
                 &entry,
                 inputs,
@@ -190,7 +188,7 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
                 syntax,
             )
         }
-        (None, None) => nefor_mag::compile_file_with_inputs_and_module_roots_and_options(
+        (None, None) => mag::compile_file_with_inputs_and_module_roots_and_options(
             &source_dir,
             &entry,
             inputs,
@@ -200,7 +198,7 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
     };
     match artifact {
         Ok(artifact) => Ok((
-            nefor_mag::project_cache::serialize_artifact(&artifact).map_err(mag_diagnostic)?,
+            mag::project_cache::serialize_artifact(&artifact).map_err(mag_diagnostic)?,
             profiler.map(|profiler| serde_json::json!(profiler.snapshot())),
         )),
         Err(error) => {
@@ -333,10 +331,10 @@ fn print_json_stderr<T: Serialize>(value: &T) {
 }
 
 impl CommonArgs {
-    fn options(&self) -> nefor_mag::CompilerOptions {
-        let defaults = nefor_mag::CompilerLimits::default();
-        nefor_mag::CompilerOptions {
-            limits: nefor_mag::CompilerLimits {
+    fn options(&self) -> mag::CompilerOptions {
+        let defaults = mag::CompilerLimits::default();
+        mag::CompilerOptions {
+            limits: mag::CompilerLimits {
                 evaluation_steps: self
                     .evaluation_step_limit
                     .unwrap_or(defaults.evaluation_steps),
@@ -372,26 +370,23 @@ fn build(args: BuildArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
     } else {
         build_request::CachePolicy::Use
     };
-    let profiler = args
-        .common
-        .profile
-        .then(nefor_mag::profile::CompileProfiler::new);
+    let profiler = args.common.profile.then(mag::profile::CompileProfiler::new);
     let artifact = match args.syntax {
-        Some(CliSyntax::New) => nefor_mag::project_cache::build_with_syntax(
+        Some(CliSyntax::New) => mag::project_cache::build_with_syntax(
             request.as_file_request(),
             request.config_version,
             policy,
             profiler.as_ref(),
-            nefor_mag::SyntaxMode::New,
+            mag::SyntaxMode::New,
         ),
-        Some(CliSyntax::Lisp) => nefor_mag::project_cache::build_with_syntax(
+        Some(CliSyntax::Lisp) => mag::project_cache::build_with_syntax(
             request.as_file_request(),
             request.config_version,
             policy,
             profiler.as_ref(),
-            nefor_mag::SyntaxMode::Lisp,
+            mag::SyntaxMode::Lisp,
         ),
-        None => nefor_mag::project_cache::build(
+        None => mag::project_cache::build(
             request.as_file_request(),
             request.config_version,
             policy,

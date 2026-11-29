@@ -1,4 +1,4 @@
-use nefor_mag::profile::{CompileProfile, CompileProfiler};
+use mag::profile::{CompileProfile, CompileProfiler};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ fn temp_dir(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("nefor-mag-{label}-{nonce}"));
+    let path = std::env::temp_dir().join(format!("mag-{label}-{nonce}"));
     fs::create_dir_all(&path).expect("create temp dir");
     path
 }
@@ -17,7 +17,7 @@ fn temp_dir(label: &str) -> PathBuf {
 fn profile(root: &Path, source: &str) -> CompileProfile {
     fs::write(root.join("main.mag"), source).expect("entry");
     let profiler = CompileProfiler::new();
-    nefor_mag::compile_file_with_profiler(
+    mag::compile_file_with_profiler(
         root,
         "main.mag",
         json!({}),
@@ -71,17 +71,17 @@ fn failed_in_memory_compile_preserves_error_and_profile() {
     let roots = [root.clone()];
     let source = "artifact(1 + \"x\")";
     let ordinary_error =
-        nefor_mag::compile_with_inputs_and_module_roots(source, &root, json!({}), &roots)
+        mag::compile_with_inputs_and_module_roots(source, &root, json!({}), &roots)
             .expect_err("fixture must fail without profiling");
     let profiler = CompileProfiler::new();
-    let error = nefor_mag::CompilerSession::new()
+    let error = mag::CompilerSession::new()
         .compile_with_profiler(
-            nefor_mag::CompileRequest {
+            mag::CompileRequest {
                 source,
                 source_dir: &root,
                 inputs: json!({}),
                 module_roots: &roots,
-                options: nefor_mag::CompilerOptions::default(),
+                options: mag::CompilerOptions::default(),
             },
             &profiler,
         )
@@ -106,42 +106,42 @@ fn failed_file_compile_records_total_and_every_started_entry_phase() {
             "missing",
             None,
             "missing.mag",
-            nefor_mag::SyntaxMode::New,
+            mag::SyntaxMode::New,
             "entry_read_ns",
         ),
         (
             "new-lex",
             Some("[λ]"),
             "main.mag",
-            nefor_mag::SyntaxMode::New,
+            mag::SyntaxMode::New,
             "entry_lex_ns",
         ),
         (
             "new-parse",
             Some("let = 1"),
             "main.mag",
-            nefor_mag::SyntaxMode::New,
+            mag::SyntaxMode::New,
             "entry_parse_ns",
         ),
         (
             "lex",
             Some("[λ]"),
             "main.magl",
-            nefor_mag::SyntaxMode::Lisp,
+            mag::SyntaxMode::Lisp,
             "entry_lex_ns",
         ),
         (
             "parse",
             Some("(artifact"),
             "main.magl",
-            nefor_mag::SyntaxMode::Lisp,
+            mag::SyntaxMode::Lisp,
             "entry_parse_ns",
         ),
         (
             "checking",
             Some("artifact(1 + \"x\")"),
             "main.mag",
-            nefor_mag::SyntaxMode::New,
+            mag::SyntaxMode::New,
             "checking_ns",
         ),
         (
@@ -150,14 +150,14 @@ fn failed_file_compile_records_total_and_every_started_entry_phase() {
                 "type Failure {kind: String, message: String}\nfail(Failure {kind: \"test\", message: \"stop\"})",
             ),
             "main.mag",
-            nefor_mag::SyntaxMode::New,
+            mag::SyntaxMode::New,
             "entry_evaluate_ns",
         ),
         (
             "artifact",
             Some("let value = 1"),
             "main.mag",
-            nefor_mag::SyntaxMode::New,
+            mag::SyntaxMode::New,
             "artifact_conversion_ns",
         ),
     ];
@@ -168,13 +168,13 @@ fn failed_file_compile_records_total_and_every_started_entry_phase() {
             fs::write(root.join(entry), source).expect("entry");
         }
         let profiler = CompileProfiler::new();
-        let error = nefor_mag::compile_file_with_profiler_and_options_and_syntax(
+        let error = mag::compile_file_with_profiler_and_options_and_syntax(
             &root,
             entry,
             json!({}),
             std::slice::from_ref(&root),
             &profiler,
-            nefor_mag::CompilerOptions::default(),
+            mag::CompilerOptions::default(),
             syntax,
         )
         .expect_err("fixture must fail");
@@ -225,7 +225,7 @@ fn failed_module_work_records_started_nested_phases() {
             fs::write(root.join(module_entry), source).expect("module");
         }
         let profiler = CompileProfiler::new();
-        let error = nefor_mag::compile_file_with_profiler(
+        let error = mag::compile_file_with_profiler(
             &root,
             "main.mag",
             json!({}),

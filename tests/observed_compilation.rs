@@ -1,5 +1,5 @@
-use nefor_mag::observation::{compile_file_observed, ObservationSet};
-use nefor_mag::{CompilerOptions, CompilerSession, FileCompileRequest};
+use mag::observation::{compile_file_observed, ObservationSet};
+use mag::{CompilerOptions, CompilerSession, FileCompileRequest};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +9,7 @@ struct Workspace(PathBuf);
 impl Workspace {
     fn new() -> Self {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/observed-compilation")
+            .join("tmp/observed-compilation")
             .join(format!(
                 "{}-{}",
                 std::process::id(),
@@ -141,8 +141,8 @@ fn distinct_read_queries_keep_existing_memoization_keys() {
     );
     w.write("text", "42");
     let roots = [w.0.clone()];
-    let cold_profile = nefor_mag::profile::CompileProfiler::new();
-    let observed_profile = nefor_mag::profile::CompileProfiler::new();
+    let cold_profile = mag::profile::CompileProfiler::new();
+    let observed_profile = mag::profile::CompileProfiler::new();
     let cold = CompilerSession::new()
         .compile_file_with_profiler(request(&w.0, &roots), &cold_profile)
         .unwrap();

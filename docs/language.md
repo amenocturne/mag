@@ -2,7 +2,7 @@
 
 MAG is a small, typed, expression-oriented language. A program evaluates pure, immutable values from namespaced modules and returns one artifact. This reference covers the supported author-facing language; compiler implementation structures are intentionally not public API. What an artifact means is decided by the application that embeds MAG, not by the language.
 
-See [Compiling MAG](compiling.md) for the standalone compiler, [Errors](errors.md) for diagnostics, and the [core part of the MAG Book](<../../../mag/book/01. core/README.md>) for a guided introduction.
+See [Compiling MAG](compiling.md) for the standalone compiler, [Errors](errors.md) for diagnostics, and the [core part of the MAG Book](<../book/01. core/README.md>) for a guided introduction.
 
 ## Modules and data
 

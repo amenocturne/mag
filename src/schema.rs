@@ -1741,7 +1741,7 @@ mod tests {
         let schema = TypeSchema {
             version: SCHEMA_VERSION,
             root: SchemaType::Named {
-                name: "nefor.contracts.AgentError".into(),
+                name: "example.api.AgentError".into(),
                 body: Box::new(SchemaType::Fields {
                     fields: vec![SchemaField {
                         name: "last_output".into(),
@@ -1752,7 +1752,7 @@ mod tests {
         };
         let error = schema.to_provider_schema().unwrap_err().to_string();
         assert!(
-            error.contains("$(nefor.contracts.AgentError).last_output"),
+            error.contains("$(example.api.AgentError).last_output"),
             "{error}"
         );
     }

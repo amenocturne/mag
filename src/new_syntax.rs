@@ -2035,25 +2035,25 @@ mod tests {
     fn lowers_imports_types_calls_and_constructors() {
         let module = parse(
             r#"
-            import nefor.graph.{edge, identity as id}
+            import example.graph.{edge, identity as id}
             import support.{}
-            import nefor.node.{}
+            import example.node.{}
             type Score { label: String, accepted: Bool }
             type Decision = Accepted(Score) | Rejected {score: Score, reason: String}
             let score: Score = Score { label: "ok", accepted: true }
             let decision: Decision = Decision.Accepted(score)
-            let result = edge(id("x"), nefor.node.output("y"))
+            let result = edge(id("x"), example.node.output("y"))
         "#,
         )
         .unwrap();
         assert!(
-            matches!(&module.forms[0], authored::Form::Require(value) if value.module == "nefor.graph")
+            matches!(&module.forms[0], authored::Form::Require(value) if value.module == "example.graph")
         );
         assert!(
             matches!(&module.forms[1], authored::Form::Require(value) if value.module == "support")
         );
         assert!(module.forms.iter().any(
-            |form| matches!(form, authored::Form::Require(value) if value.module == "nefor.node")
+            |form| matches!(form, authored::Form::Require(value) if value.module == "example.node")
         ));
         assert!(module.forms.iter().any(
             |form| matches!(form, authored::Form::Type(value) if value.name == "Decision.Rejected")
@@ -2449,7 +2449,9 @@ let c = On(1)
         )
         .is_ok());
         assert!(parse("let value = (+)(1, 2)\n").is_ok());
-        assert!(parse("import nefor.node.{}\nlet value = nefor.node.`>>>`(left, right)\n").is_ok());
+        assert!(
+            parse("import example.node.{}\nlet value = example.node.`>>>`(left, right)\n").is_ok()
+        );
     }
 
     #[test]
