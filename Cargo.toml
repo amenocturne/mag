@@ -1,0 +1,27 @@
+[package]
+name = "mag"
+version = "0.1.0"
+edition = "2021"
+authors = ["amenocturne"]
+license = "MIT"
+description = "MAG (Meta-Algebraic Grammar), a typed, pure data language"
+
+[lib]
+name = "mag"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mag"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+clap = { version = "4", features = ["derive", "env"] }
+sha2 = "0.10"
+toml = "0.8"
+
+[dev-dependencies]
+pretty_assertions = "1"
