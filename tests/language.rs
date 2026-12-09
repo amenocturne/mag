@@ -409,7 +409,7 @@ fn rust_compilation_returns_the_artifact_directly() {
     assert_eq!(
         CompilerLimits::default(),
         CompilerLimits {
-            evaluation_steps: 1_000_000,
+            evaluation_steps: CompilerLimits::UNLIMITED_STEPS,
             call_depth: 64,
             expression_depth: 128,
             memoized_calls: 16_384,

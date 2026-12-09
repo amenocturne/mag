@@ -33,16 +33,24 @@ use std::path::Path;
 /// These limits bound cost and failure; they do not alter successful values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompilerLimits {
+    /// Evaluator steps allowed per compilation. The default,
+    /// [`CompilerLimits::UNLIMITED_STEPS`], counts nothing: a caller who wants
+    /// a budget passes one.
     pub evaluation_steps: u64,
     pub call_depth: u16,
     pub expression_depth: u16,
     pub memoized_calls: usize,
 }
 
+impl CompilerLimits {
+    /// No evaluation-step budget.
+    pub const UNLIMITED_STEPS: u64 = u64::MAX;
+}
+
 impl Default for CompilerLimits {
     fn default() -> Self {
         Self {
-            evaluation_steps: 1_000_000,
+            evaluation_steps: Self::UNLIMITED_STEPS,
             call_depth: 64,
             expression_depth: 128,
             memoized_calls: 16_384,

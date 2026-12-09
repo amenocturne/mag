@@ -218,7 +218,7 @@ fn compiler_and_complete_contexts_coexist_without_replacing_prior_records() {
         let defaults = CompilerOptions::default();
         f.options = defaults;
         match field {
-            0 => f.options.limits.evaluation_steps += 1,
+            0 => f.options.limits.evaluation_steps -= 1,
             1 => f.options.limits.call_depth += 1,
             2 => f.options.limits.expression_depth += 1,
             _ => f.options.limits.memoized_calls += 1,

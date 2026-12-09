@@ -124,6 +124,7 @@ pub mod fuel {
     }
     pub fn step() -> Result<(), MagError> {
         REMAINING.with(|remaining| match remaining.get() {
+            Some(crate::CompilerLimits::UNLIMITED_STEPS) => Ok(()),
             Some(0) => Err(MagError::Budget("expression step limit reached".into())),
             Some(left) => {
                 remaining.set(Some(left - 1));
@@ -2840,16 +2841,25 @@ mod tests {
     }
 
     #[test]
-    fn default_evaluation_budget_allows_exactly_1_000_000_steps() {
+    fn default_evaluation_budget_counts_no_steps() {
         let limit = crate::CompilerLimits::default().evaluation_steps;
-        assert_eq!(limit, 1_000_000);
+        assert_eq!(limit, crate::CompilerLimits::UNLIMITED_STEPS);
         let _fuel = fuel::install(limit);
-
-        for _ in 0..limit {
+        for _ in 0..1_000 {
             fuel::step().unwrap();
         }
+        assert_eq!(
+            fuel::remaining(),
+            Some(crate::CompilerLimits::UNLIMITED_STEPS)
+        );
+    }
 
-        assert_eq!(fuel::remaining(), Some(0));
+    #[test]
+    fn an_explicit_evaluation_budget_still_stops_evaluation() {
+        let _fuel = fuel::install(3);
+        for _ in 0..3 {
+            fuel::step().unwrap();
+        }
         assert!(matches!(fuel::step(), Err(MagError::Budget(_))));
     }
 
