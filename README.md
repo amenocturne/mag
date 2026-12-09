@@ -1,120 +1,126 @@
 # MAG
 
-MAG stands for **Meta-Algebraic Grammar**: a grammar for constructing typed
-algebraic descriptions at the meta level, before anything interprets them. MAG
-is a strictly typed, pure functional language that compiles an immutable source
-snapshot into one artifact.
+**Meta-Algebraic Grammar** — a strictly typed, pure functional language with no runtime.
+
+*Write data structures like code. Emit them as static artifacts.*
+
+## Why
+
+Sooner or later you need to generate structured data — configs, workflows, manifests, schemas, IRs.
+
+Plain JSON and YAML don't compose, don't check invariants, and break silently once they outgrow a screen. Config templating languages bolt abstraction onto a data format after the fact. General-purpose scripts (Python, TypeScript) *do* compose, but running them executes arbitrary code with ambient I/O, mutation, and no boundary between describing a structure and acting on it.
+
+MAG takes the opposite path — think of it as the reverse of parsing. A parser turns text into typed data structures. MAG lets you build, transform, and statically validate algebraic data structures in a pure functional language, and compiles the result into one static structured artifact (**JSON today**).
+
+It is **not** a general-purpose scripting runtime, **not** a templating engine over JSON, and **not** a workflow engine. Compilation has no side effects — no network, no shell, no writes, no ambient machine state. Your host application decides what the artifact means and whether to run it.
+
+## What it looks like
+
+```mag
+type Step {name: String, command: String}
+type Target = Local | Ci(String)
+type Plan {target: String, entry: String, steps: List<Step>}
+
+let describe_target: fn(Target) -> String = |target| => match target {
+  case Local => "local",
+  case Ci(runner) => str("ci:", runner),
+}
+
+let build = Step {name: "build", command: "cargo build --locked"}
+let test = Step {name: "test", command: "cargo test --locked"}
+
+artifact(Plan {
+  target: describe_target(Target.Ci("linux")),
+  entry: build.name,
+  steps: [build, test],
+})
+```
+
+Compiling this program produces one JSON artifact on stdout and stops:
+
+```json
+{
+  "entry": "build",
+  "steps": [
+    { "command": "cargo build --locked", "name": "build" },
+    { "command": "cargo test --locked", "name": "test" }
+  ],
+  "target": "ci:linux"
+}
+```
+
+## Features
+
+**Pure, bounded, no runtime** — A program evaluates an immutable source snapshot, read files, and typed host inputs into one static artifact (JSON today). Explicit step and depth limits keep compilation bounded and safe to embed.
+
+**ML-grade algebraic types** — Nominal records with `record.field` access, closed ADTs with scoped `Owner.Constructor` syntax and exhaustive `match`, tuples, generics with call-level inference, transparent aliases, and distinct `newtype`s.
+
+**Built for domain libraries** — User-defined `infix`/`infixl`/`infixr` operators, type-directed overloading, and first-class checked type evidence (`TypeTag`, `TypeDescriptor`, `SemanticTypeId`, `TypeSchema`) let libraries enforce domain invariants and emit validation schemas without touching the compiler.
+
+**Actionable diagnostics** — Structured JSON diagnostics on stderr with stage, code, span, and concrete repairs instead of raw compiler dumps.
+
+**Deterministic project builds** — Explicit `mag.toml` manifests and a content-addressed `.mag/cache/` keyed on the compiler executable and observed inputs.
+
+**CLI and Rust library** — Compile standalone with `mag compile` / `mag build`, or embed the `mag` crate directly in Rust.
+
+## Quick start
+
+### Build from source
 
 ```sh
-mag compile main.mag --source-dir .
+git clone https://github.com/amenocturne/mag
+cd mag
+cargo build --locked
 ```
 
-## Build and test
+With dependencies already in your local Cargo cache, `just build` and `just check` run offline builds, formatting checks, and the full test suite.
 
-From the checkout, `cargo build --locked` builds the `mag` library and binary.
-With dependencies in the local Cargo cache, run `just build` and `just check`
-for the offline build and the full test and formatting checks.
+### Compile a program
 
 ```sh
-cargo run --locked --bin mag -- compile 04-modules-and-files.mag --source-dir examples --module-root examples --module-root lib
+cargo run --locked --bin mag -- compile 04-modules-and-files.mag \
+  --source-dir examples \
+  --module-root examples \
+  --module-root lib
 ```
 
-The checkout's `lib/` is the module root for `core.*` imports (`lib/core/`).
-Pass it explicitly using `--module-root`, `mag.toml`, or the Rust API's module
-roots. The compiler neither discovers nor embeds it. Book Part 1 lives at
-`book/01. core/` and its standalone sources and input fixtures at `examples/`.
-The root `Cargo.toml` is the package manifest for embedders (`mag`, version
-`0.1.0`); the CLI is also named `mag`.
+The checkout's `lib/` directory is the module root for `core.*` imports (`lib/core/`). Pass it explicitly via `--module-root`, `mag.toml`, or the Rust API's `module_roots` — the compiler does not auto-discover or embed it.
 
-## Rust API
+### Project builds
 
-`CompilerSession` accepts explicit `CompileRequest` values for in-memory entry
-source and `FileCompileRequest` values for file-backed entry programs. Both requests
-carry the source directory, host inputs, module roots, and compiler options.
-The session is cold-only: every call creates independent compiler state and
-`CompilerSessionStats` accounts for requests without implying a cache. No
-compiled artifact retains an evaluator or callable function handle. The free
-`compile_*` and `compile_file_*` functions use the same cold implementation.
+For repeated builds, add a `mag.toml` in your project directory:
 
-`CompileProfiler` records deterministic operation counts plus inclusive
-wall-clock phase durations. Evaluation durations include nested checking and
-module work, so phases may overlap and must not be summed. `total_duration_ns`
-is the complete compile/load attempt on both success and failure. A profiler
-passed to `CompilerSession::compile_with_profiler` or `compile_file_with_profiler` can be snapshotted
-after an error without changing the returned `MagError`; profiling likewise
-does not alter successful artifacts or the CLI's artifact stdout. Both the new
-and explicit Lisp frontends record entry/module lexing and parsing; new-syntax
-parsing includes lowering into authored IR.
-
-Cold compilation must not copy dynamic values to find nominal declarations.
-Declaration lookup borrows visible frame slots and clones only the matching
-declaration. Call environments import only declarations from caller frames not
-already captured in their lexical environment. Semantic descriptor JSON is
-assembled by moving child values, rather than recursively serializing completed
-subtrees again at each parent. These are local cost reductions, not additional
-cross-compilation caches or changes to descriptor identities.
-
-`module_cache_hits` counts repeated `require` requests served by the module
-table of the program currently being compiled. It is deterministic per-program
-work accounting, not a hit from a future cache shared across compilations.
-
-## Compiler pipeline
-
-MAG keeps surface syntax separate from language semantics:
-
-```text
-selected lexer/parser -> authored module IR -> checked IR -> evaluation
+```toml
+version = 1
+module-roots = ["lib"]
 ```
 
-The expression-oriented frontend parses nominal declarations, calls, tuples,
-blocks, typed lambdas, imports, and binding-scoped infix chains. The explicit
-Lisp frontend retains its reader and lowering path. Both lower into the same
-authored IR, which keeps unresolved names and explicit declarations, block
-items, expressions, and type forms; environment-dependent binding, overload,
-generic, and compatibility resolution remains in the checker.
+Then run:
 
-File entry selection is deterministic across the CLI, compiler sessions,
-project builds, observation, and plugin loading: `.mag` selects the new syntax
-and `.magl` selects Lisp. CLI `--syntax new|lisp` and Rust `*_with_syntax`
-functions explicitly override only the entry. In-memory APIs default to the new
-syntax. Required modules always use their own suffix, both suffixes for one
-module identity are ambiguous, and a syntax error never retries another
-frontend. Evaluation stays syntax-independent and MAG core contains no
-application-specific behavior.
+```sh
+mag build main.mag --project .
+```
 
-## Explicit project builds for embedders
+## Embed in Rust
 
-`project_config::prepare(project_root, extra_roots)` loads exactly
-`<project_root>/mag.toml`, rejects unsupported versions and unknown fields,
-and validates the project and effective root directories. It returns
-`PreparedProject { project_root, module_roots, config_version }`. Effective
-roots are the project root, manifest roots, then extra roots, preserving order
-and duplicates; relative roots are joined to the explicit project root. There is
-no parent discovery or canonicalization. `ProjectError` exposes the input-stage
-`code`, `path`, and `message`; CLI diagnostics preserve these fields.
+Add `mag` to your `Cargo.toml` and compile a file directly to a `serde_json::Value`:
 
-Pass these roots and freshly materialized host inputs in a `FileCompileRequest`
-to `project_cache::build_in(request, config_version, cache_dir, policy, profiler)`
-when immutable project source needs separate writable storage. The directory
-contains the `v2/compiler/request/record` hierarchy. Its location is
-not an identity input: original project root, entry, ordered roots, full host
-inputs, options, manifest version, and compiler executable bytes still are.
-Embedders should supply absolute project and cache paths. The compiler identity
-is the current embedding executable, not a separate CLI binary.
+```rust
+use std::path::Path;
 
-`build` and `build_with_identity` retain root-local `.mag/cache` storage, as does
-CLI `mag build`. `build_in_with_identity` supplies the isolated test/benchmark
-identity seam for explicit storage. `CachePolicy::Bypass` neither looks up nor
-publishes records nor hashes the executable. Successful output bytes remain
-exact; `BuildOutput.cache` is diagnostic metadata outside the artifact.
-Unavailable identity reports `Unavailable`; an unsuccessful lookup reports
-`Miss`, including when later publication fails. Storage failures never prevent
-successful cold output. This cache contains compiler successes, not runtime
-acceptance: embedders must still validate artifacts against their current runtime.
+let artifact = mag::compile_file(Path::new("./mag"), "main.mag")?;
+```
+
+For host inputs, explicit module roots, resource limits, profiling, and project caching, see `CompilerSession`, `project_config`, and `project_cache` via `cargo doc --open` or [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
 
-- [The MAG Book: core language](<book/01. core/README.md>)
-- [Language reference](docs/language.md)
-- [Compiler errors and recovery](docs/errors.md)
-- [Compiling MAG](docs/compiling.md)
+- [MAG in Five Minutes](<book/01. core/00. MAG in Five Minutes.md>) — executable tour of the language
+- [The MAG Book](<book/01. core/README.md>) — guided introduction to core MAG
+- [Language reference](docs/language.md) · [Compiling MAG](docs/compiling.md) · [Errors and recovery](docs/errors.md)
+- [Compiler architecture and internals](docs/architecture.md) — pipeline, profiling, allocation invariants, and project cache internals
+- [AGENTS.md](AGENTS.md) — contributor workflow and invariants
+
+## License
+
+[MIT](LICENSE)
