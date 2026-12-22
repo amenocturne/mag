@@ -6,9 +6,10 @@ use crate::FileCompileRequest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 const FORMAT: &str = "mag-project-cache-v2";
@@ -25,9 +26,15 @@ pub enum CachePolicy {
 #[serde(transparent)]
 pub struct CompilerBuildId(String);
 impl CompilerBuildId {
-    /// Hash the executable on every cache-use operation; pathname/version/mtime
-    /// are not compiler identities. Failure disables caching, not compilation.
+    /// The hash of the running executable, taken once per process: this process
+    /// stays the same compiler when the file is replaced. Pathname, version and
+    /// mtime are not compiler identities. Failure disables caching, not
+    /// compilation.
     pub fn current() -> io::Result<Self> {
+        static CURRENT: OnceLock<CompilerBuildId> = OnceLock::new();
+        if let Some(id) = CURRENT.get() {
+            return Ok(id.clone());
+        }
         let mut file = File::open(std::env::current_exe()?)?;
         let mut hash = Sha256::new();
         let mut buffer = [0; 65536];
@@ -38,7 +45,8 @@ impl CompilerBuildId {
             }
             hash.update(&buffer[..n]);
         }
-        Ok(Self(format!("{:x}", hash.finalize())))
+        let id = Self(format!("{:x}", hash.finalize()));
+        Ok(CURRENT.get_or_init(|| id).clone())
     }
 
     /// Explicit identity seam for isolated tests/benchmark endpoints, not CLI configuration.
@@ -374,11 +382,6 @@ impl Drop for TemporaryDirectory {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
 fn publish(bucket: &Path, provenance: &Provenance, bytes: &[u8]) -> io::Result<()> {
     let sidecar = serde_json::to_vec(provenance)?;
     let destination = bucket.join(digest(&sidecar));
@@ -395,15 +398,16 @@ fn publish(bucket: &Path, provenance: &Provenance, bytes: &[u8]) -> io::Result<(
             Err(e) => return Err(e),
         }
     };
-    write_synced(&temporary.0.join("artifact.json"), bytes)?;
-    write_synced(&temporary.0.join("provenance.json"), &sidecar)?;
-    File::open(&temporary.0)?.sync_all()?;
+    // Nothing is synced: a record that a crash left incomplete fails its
+    // checksums, and the program is compiled again.
+    fs::write(temporary.0.join("artifact.json"), bytes)?;
+    fs::write(temporary.0.join("provenance.json"), &sidecar)?;
     if !provenance.observations.validate() {
         return Ok(());
     }
     // A competing identical publication is harmless. Never replace a record.
     match fs::rename(&temporary.0, &destination) {
-        Ok(()) => File::open(bucket)?.sync_all(),
+        Ok(()) => Ok(()),
         Err(_) if destination.is_dir() => Ok(()),
         Err(e) => Err(e),
     }
