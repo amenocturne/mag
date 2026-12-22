@@ -242,7 +242,7 @@ fn compile_cold_with_syntax(
         profiler.cloned(),
         options.limits,
     );
-    env.define("inputs", Value::HostInputs(inputs));
+    env.define("inputs", Value::HostInputs(inputs.into()));
     let source_snapshot = diagnostic::SourceSnapshot::named("<memory>", source);
     let module = frontend::compile_source(
         syntax,
@@ -513,7 +513,7 @@ pub(crate) fn compile_file_cold_observing_with_syntax(
         &path,
         &source,
     );
-    env.define("inputs", Value::HostInputs(inputs));
+    env.define("inputs", Value::HostInputs(inputs.into()));
     let source_snapshot = diagnostic::SourceSnapshot::file(&path, &source);
     let module = frontend::compile_source(
         syntax,

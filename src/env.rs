@@ -143,9 +143,8 @@ fn same_imported_value(env: &Env, left: &Value, right: &Value) -> bool {
         (Value::TypeSchema(a), Value::TypeSchema(b)) => a == b,
         (Value::SemanticTypeId(a), Value::SemanticTypeId(b)) => a == b,
         (Value::PackedValue(a), Value::PackedValue(b)) => Arc::ptr_eq(a, b),
-        (Value::HostInputs(a), Value::HostInputs(b)) | (Value::Artifact(a), Value::Artifact(b)) => {
-            a == b
-        }
+        (Value::HostInputs(a), Value::HostInputs(b)) => Arc::ptr_eq(a, b) || a == b,
+        (Value::Artifact(a), Value::Artifact(b)) => a == b,
         _ => crate::eval::equal(env, left, right),
     }
 }
@@ -907,95 +906,15 @@ impl Env {
             ))),
         }
     }
+    /// A nominal declaration by its canonical name. The language allows one per
+    /// compilation, so scopes play no part.
     pub fn type_decl(&self, canonical: &str) -> Option<TypeDecl> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        self.scopes
-            .iter()
-            .rev()
-            .filter_map(|scope| state.frames.get(scope))
-            .flat_map(|frame| frame.slots.values())
-            .find_map(|slot| match slot {
-                BindingSlot::Ready(Value::TypeDecl(declaration))
-                    if declaration.name == canonical =>
-                {
-                    Some(declaration.clone())
-                }
-                _ => None,
-            })
-            .or_else(|| state.semantic_types.get(canonical).cloned())
-    }
-    // Nominal declarations are the compilation-wide type namespace, not dynamic values.
-    pub fn define_type_declarations_from(&mut self, source: &Self) {
-        let declarations = {
-            let state = source
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            source
-                .scopes
-                .iter()
-                // Captured frames are already visible; only caller-only declarations
-                // need importing into the call's lexical environment.
-                .filter(|scope| {
-                    !Arc::ptr_eq(&self.state, &source.state) || !self.scopes.contains(scope)
-                })
-                .filter_map(|scope| state.frames.get(scope))
-                .flat_map(|frame| {
-                    frame
-                        .names
-                        .iter()
-                        .map(|(name, ids)| {
-                            let values = ids
-                                .iter()
-                                .filter_map(|id| match frame.slots.get(id) {
-                                    Some(BindingSlot::Ready(value @ Value::TypeDecl(_))) => {
-                                        Some(value.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>();
-                            (name.clone(), values)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        };
-        for (name, values) in declarations {
-            for value in values {
-                if matches!(value, Value::TypeDecl(_))
-                    && !self
-                        .lookup_candidates(&name)
-                        .iter()
-                        .any(|existing| same_imported_value(self, existing, &value))
-                {
-                    self.define(&name, value);
-                }
-            }
-        }
-    }
-    pub fn define_semantic_type_declarations_from(&mut self, source: &Self) {
-        let declarations = {
-            let state = source
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            source
-                .scopes
-                .iter()
-                .filter_map(|scope| state.frames.get(scope))
-                .flat_map(|frame| frame.slots.values())
-                .filter_map(|slot| match slot {
-                    BindingSlot::Ready(Value::TypeDecl(declaration)) => Some(declaration.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        for declaration in declarations {
-            let canonical = declaration.name.clone();
-            if self.type_decl(&canonical).is_none() {
-                self.define(&canonical, Value::TypeDecl(declaration));
-            }
-        }
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .semantic_types
+            .get(canonical)
+            .cloned()
     }
 
     pub fn snapshot(&self) -> Vec<Scope> {
@@ -1007,23 +926,6 @@ impl Env {
                 .saturating_add(snapshot.len() as u64);
         });
         snapshot
-    }
-    pub fn replace_scopes(&mut self, scopes: Vec<Scope>) {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            for frame in &self.scopes {
-                if let Some(count) = state.frame_roots.get_mut(frame) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        state.frame_roots.remove(frame);
-                    }
-                }
-            }
-            for frame in &scopes {
-                *state.frame_roots.entry(*frame).or_default() += 1;
-            }
-        }
-        self.scopes = scopes;
     }
     pub fn live_frame_count(&self) -> usize {
         self.state
@@ -1066,55 +968,52 @@ impl Env {
         let mut reachable = HashSet::new();
         let mut visited_values = HashSet::new();
         let mut pending_frames = state.frame_roots.keys().copied().collect::<Vec<_>>();
-        let mut pending_values = extra_values.to_vec();
-        pending_values.extend(state.held.iter().cloned());
+        let mut pending_values = extra_values.iter().collect::<Vec<_>>();
+        pending_values.extend(state.held.iter());
         pending_values.extend(
             state
                 .loaded
                 .values()
                 .flat_map(|module| module.values())
-                .flatten()
-                .cloned(),
+                .flatten(),
         );
         for (call, result) in &state.memoized_calls {
-            pending_values.push(Value::Fn(call.function.clone()));
-            pending_values.extend(call.args.iter().map(|argument| argument.0.clone()));
-            pending_values.push(result.clone());
+            if visited_values.insert(Arc::as_ptr(&call.function).cast::<()>()) {
+                pending_frames.extend(call.function.closure.iter().copied());
+            }
+            pending_values.extend(call.args.iter().map(|argument| &argument.0));
+            pending_values.push(result);
         }
 
         while !pending_frames.is_empty() || !pending_values.is_empty() {
             while let Some(value) = pending_values.pop() {
                 match value {
                     Value::Fn(function)
-                        if visited_values.insert(Arc::as_ptr(&function).cast::<()>()) =>
+                        if visited_values.insert(Arc::as_ptr(function).cast::<()>()) =>
                     {
                         pending_frames.extend(function.closure.iter().copied());
                     }
                     Value::List(values) | Value::Product(values) | Value::Set(values)
-                        if visited_values.insert(Arc::as_ptr(&values).cast::<()>()) =>
+                        if visited_values.insert(Arc::as_ptr(values).cast::<()>()) =>
                     {
-                        pending_values.extend(values.iter().cloned());
+                        pending_values.extend(values.iter());
                     }
                     Value::Fields(values) | Value::ModuleNamespace(values)
-                        if visited_values.insert(Arc::as_ptr(&values).cast::<()>()) =>
+                        if visited_values.insert(Arc::as_ptr(values).cast::<()>()) =>
                     {
-                        pending_values.extend(values.values().cloned());
+                        pending_values.extend(values.values());
                     }
                     Value::Map(values)
-                        if visited_values.insert(Arc::as_ptr(&values).cast::<()>()) =>
+                        if visited_values.insert(Arc::as_ptr(values).cast::<()>()) =>
                     {
-                        pending_values.extend(
-                            values
-                                .iter()
-                                .flat_map(|(key, value)| [key.clone(), value.clone()]),
-                        );
+                        pending_values.extend(values.iter().flat_map(|(key, value)| [key, value]));
                     }
                     Value::Typed(value, _)
                     | Value::PackedValue(value)
                     | Value::Adt { payload: value, .. }
-                        if visited_values.insert(Arc::as_ptr(&value).cast::<()>()) =>
+                        if visited_values.insert(Arc::as_ptr(value).cast::<()>()) =>
                     {
-                        pending_values.push(value.as_ref().clone());
+                        pending_values.push(value.as_ref());
                     }
                     _ => {}
                 }
@@ -1127,7 +1026,7 @@ impl Env {
             }
             if let Some(frame) = state.frames.get(&frame_id) {
                 pending_values.extend(frame.slots.values().filter_map(|slot| match slot {
-                    BindingSlot::Ready(value) => Some(value.clone()),
+                    BindingSlot::Ready(value) => Some(value),
                     BindingSlot::Uninitialized(_) | BindingSlot::Initializing => None,
                 }));
             }
@@ -1143,11 +1042,20 @@ impl Env {
         };
         reclaimed
     }
-    pub fn child_for_call(&self) -> Self {
-        let frame = Self::allocate_frame_in(&self.state);
+    /// The environment of a call: a fresh frame on top of the scopes the
+    /// function captured.
+    pub fn child_for_call(&self, closure: &[Scope]) -> Self {
+        let mut scopes = closure.to_vec();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            for frame in &scopes {
+                *state.frame_roots.entry(*frame).or_default() += 1;
+            }
+        }
+        scopes.push(Self::allocate_frame_in(&self.state));
         Self {
             observer: self.observer.clone(),
-            scopes: vec![frame],
+            scopes,
             source_dir: self.source_dir.clone(),
             module_roots: self.module_roots.clone(),
             module: self.module.clone(),
@@ -1415,52 +1323,24 @@ mod frame_arena_tests {
     }
 
     #[test]
-    fn declaration_import_only_copies_caller_only_types() {
-        let mut caller = super::Env::new();
-        caller.define("Captured", declaration("main.Captured"));
-        let mut callee = caller.clone();
-        callee.push_scope();
-        caller.push_scope();
-        caller.define("Local", declaration("main.Local"));
-        caller.define("data", super::Value::Str("not a declaration".into()));
-        callee.define_type_declarations_from(&caller);
-        callee.define_type_declarations_from(&caller);
-        assert!(callee.type_decl("main.Captured").is_some());
-        assert!(callee.type_decl("main.Local").is_some());
-        assert!(callee.lookup("data").is_err());
-        let state = callee.state.lock().unwrap();
-        let frame = &state.frames[callee.scopes.last().unwrap()];
-        assert_eq!(frame.slots.len(), 1, "captured types must not be copied");
-    }
-
-    #[test]
-    fn declaration_import_does_not_confuse_independent_frame_ids() {
-        let mut source = super::Env::new();
-        source.define("Source", declaration("main.Source"));
-        let mut target = super::Env::new();
-        assert_eq!(source.scopes, target.scopes);
-        target.define_type_declarations_from(&source);
-        assert!(target.type_decl("main.Source").is_some());
-    }
-
-    #[test]
-    fn declaration_lookup_preserves_nearest_scope_and_missing_results() {
+    fn a_declaration_is_found_by_its_canonical_name_from_any_scope() {
         let mut env = super::Env::new();
-        env.define("Outer", declaration("main.Type"));
         env.push_scope();
-        let mut inner = match declaration("main.Type") {
-            super::Value::TypeDecl(decl) => decl,
-            _ => unreachable!(),
-        };
-        inner.body = crate::ast::TypeDeclBody::Alias(crate::types::MagType::String);
-        env.define("Inner", super::Value::TypeDecl(inner.clone()));
-        assert_eq!(env.type_decl("main.Type"), Some(inner));
-        assert!(env.type_decl("missing").is_none());
+        env.define("Local", declaration("main.Type"));
         env.pop_scope();
-        assert_eq!(
-            env.type_decl("main.Type").unwrap().body,
-            crate::ast::TypeDeclBody::Alias(crate::types::MagType::Int)
-        );
+        assert_eq!(env.type_decl("main.Type").unwrap().name, "main.Type");
+        assert!(env.type_decl("Local").is_none());
+    }
+
+    #[test]
+    fn a_call_sees_the_declarations_of_its_caller_but_not_its_names() {
+        let mut caller = super::Env::new();
+        caller.define("Local", declaration("main.Local"));
+        caller.define("data", super::Value::Int(1));
+        let call = caller.child_for_call(&[]);
+        assert!(call.type_decl("main.Local").is_some());
+        assert!(call.lookup("Local").is_err());
+        assert!(call.lookup("data").is_err());
     }
 
     use super::*;

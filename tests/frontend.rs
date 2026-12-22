@@ -1886,3 +1886,46 @@ fn a_look_that_split_closers_and_failed_leaves_them_for_the_real_type() {
     assert_eq!(diagnostic.message, "expected ',' or ')' after type");
     assert_eq!(diagnostic.location.start.column, 55);
 }
+
+#[test]
+fn a_type_parameter_may_share_its_name_with_a_type_of_the_calling_module() {
+    let root = workspace("type-parameter-name");
+    fs::write(
+        root.join("named.mag"),
+        "let tagged<Item>: fn(Item) -> SemanticTypeId = |value| => type_id(type_evidence(type_tag<Item>()))\n",
+    )
+    .unwrap();
+    let source = r#"
+import named.{tagged}
+type Item { id: Int }
+let inside: fn(Int) -> SemanticTypeId = |value| => tagged(value)
+artifact {
+  top: tagged("text"),
+  expected_top: type_id(type_evidence(type_tag<String>())),
+  inside: inside(1),
+  expected_inside: type_id(type_evidence(type_tag<Int>())),
+  own: tagged(Item { id: 1 }),
+  expected_own: type_id(type_evidence(type_tag<Item>())),
+}
+"#;
+    let compile = |source: &str| {
+        fs::write(root.join("main.mag"), source).unwrap();
+        compile_file_with_syntax(&root, "main.mag", SyntaxMode::New)
+    };
+    let artifact = compile(source).unwrap();
+    for name in ["top", "inside", "own"] {
+        assert_eq!(
+            artifact[name],
+            artifact[format!("expected_{name}")],
+            "{name}"
+        );
+    }
+    assert_ne!(artifact["top"], artifact["own"]);
+
+    let error = compile(&source.replace("tagged(\"text\")", "tagged<Item>(\"text\")")).unwrap_err();
+    assert!(
+        error.to_string().contains("expected main.Item, got String"),
+        "{error}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}

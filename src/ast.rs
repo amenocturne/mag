@@ -243,7 +243,7 @@ pub enum Value {
     SemanticTypeId(crate::types::SemanticTypeId),
     PackedValue(Arc<Value>),
     JsonValue(serde_json::Value),
-    HostInputs(serde_json::Value),
+    HostInputs(Arc<serde_json::Value>),
     Artifact(serde_json::Value),
     Adt {
         owner: MagType,

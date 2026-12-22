@@ -809,10 +809,7 @@ fn apply_with_signature(
                     .entry(fun.name.as_deref().unwrap_or("<anonymous>").to_owned())
                     .or_default() += 1;
             });
-            let mut env = caller.child_for_call();
-            env.replace_scopes(fun.closure.clone());
-            env.push_scope();
-            env.define_type_declarations_from(caller);
+            let mut env = caller.child_for_call(&fun.closure);
             for (name, ty) in type_bindings {
                 env.define(&name, Value::Type(ty));
             }
@@ -2788,7 +2785,7 @@ mod tests {
         name: &str,
         closure: Vec<(String, Value)>,
     ) -> Result<Value, MagError> {
-        let mut captured = env.child_for_call();
+        let mut captured = env.child_for_call(&[]);
         for (name, value) in closure {
             captured.define(&name, value);
         }
@@ -2965,7 +2962,7 @@ mod tests {
         )
         .unwrap();
         first_caller.define("value", Value::Int(99));
-        let mut second_caller = first_caller.child_for_call();
+        let mut second_caller = first_caller.child_for_call(&[]);
         second_caller.define("value", Value::Int(100));
         let _fuel = fuel::install(100);
 
