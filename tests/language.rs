@@ -2354,3 +2354,39 @@ artifact(compare(1, 1))"#,
         json!(true)
     );
 }
+
+#[test]
+fn closures_the_evaluator_still_holds_keep_their_bindings_through_many_calls() {
+    let artifact = compile(
+        r#"
+type Boxed = Box(Int)
+type Held { read: fn(Int) -> Int }
+let double: fn(List<Int>) -> List<Int> = |items| => concat(items, items)
+let many = double(double(double(double(double(double(double([0, 0, 0, 0, 0, 0, 0, 0])))))))
+let busy: fn(Int) -> Int = |salt| => count(indexed_map((|index, item| => match Boxed.Box(index) {
+  case Box(n) => [n, salt]
+}): fn(Int, Int) -> List<Int>, many))
+let read: fn(fn(Int) -> Int) -> Int = |held| => held(0)
+let first: fn(fn(Int) -> Int, Int) -> Int = |held, ran| => held(0)
+let read_all: fn(List<fn(Int) -> Int>, Int) -> List<Int> = |held, ran| => map(read, held)
+let make: fn(TypeDescriptor, Int) -> fn(Int) -> Int = |kind, value| => {
+  let ran = busy(value)
+  match Boxed.Box(value) { case Box(n) => ((|x| => n): fn(Int) -> Int) }
+}
+let kinds = [type_evidence(type_tag<Int>()), type_evidence(type_tag<String>())]
+
+artifact {
+  argument: first(match Boxed.Box(11) { case Box(n) => ((|x| => n): fn(Int) -> Int) }, busy(11)),
+  item: read_all([match Boxed.Box(12) { case Box(n) => ((|x| => n): fn(Int) -> Int) }], busy(12)),
+  callee: (Held { read: match Boxed.Box(13) { case Box(n) => ((|x| => n): fn(Int) -> Int) } }).read(busy(13)),
+  mapped: map(read, indexed_map((|index, kind| => make(kind, index)): fn(Int, TypeDescriptor) -> fn(Int) -> Int, kinds)),
+}
+"#,
+        std::path::Path::new("."),
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"argument": 11, "item": [12], "callee": 13, "mapped": [0, 1]})
+    );
+}

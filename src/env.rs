@@ -150,6 +150,24 @@ fn same_imported_value(env: &Env, left: &Value, right: &Value) -> bool {
     }
 }
 
+/// The shared part of a value that may contain functions, without the types and
+/// constructors around it. Scalars and opaque data contain none.
+fn capturing_part(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Typed(inner, _) | Value::PackedValue(inner) | Value::Adt { payload: inner, .. } => {
+            capturing_part(inner)
+        }
+        Value::Fn(_)
+        | Value::List(_)
+        | Value::Product(_)
+        | Value::Fields(_)
+        | Value::ModuleNamespace(_)
+        | Value::Map(_)
+        | Value::Set(_) => Some(value),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MemoCall {
     function: Arc<FnValue>,
@@ -194,6 +212,8 @@ struct CompilationState {
     loading: Vec<String>,
     file_reads: HashMap<PathBuf, Result<String, String>>,
     memoized_calls: HashMap<MemoCall, Value>,
+    /// Results the evaluator still holds, see [`Env::hold_result`].
+    held: Vec<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -1012,6 +1032,23 @@ impl Env {
             .frames
             .len()
     }
+    /// How many results the evaluator holds, for a later [`Env::hold_result`].
+    pub(crate) fn held_results(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .held
+            .len()
+    }
+    /// Keeps the frames that `result` captured while the evaluator holds it,
+    /// and lets go of the results that went into it: those held after the first
+    /// `base`. An evaluated argument waiting for the next one is in no frame,
+    /// so without this a collection would take the bindings of its closures.
+    pub(crate) fn hold_result(&self, base: usize, result: Option<&Value>) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.held.truncate(base);
+        state.held.extend(result.and_then(capturing_part).cloned());
+    }
     pub fn frame_collection_due(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.frame_allocations_since_collection
@@ -1030,6 +1067,7 @@ impl Env {
         let mut visited_values = HashSet::new();
         let mut pending_frames = state.frame_roots.keys().copied().collect::<Vec<_>>();
         let mut pending_values = extra_values.to_vec();
+        pending_values.extend(state.held.iter().cloned());
         pending_values.extend(
             state
                 .loaded

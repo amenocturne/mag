@@ -225,7 +225,9 @@ pub(crate) fn eval_program(env: &mut Env, module: &Module) -> Result<Value, MagE
     let checked = crate::checker::compile_block(env, &source)
         .map_err(|error| enrich_unresolved_import(env, error))?;
     drop(checking_phase);
+    let held = env.held_results();
     let evaluated = eval_checked_block(env, &checked);
+    env.hold_result(held, None);
     match &evaluated {
         Ok(result) => {
             env.collect_frames(std::slice::from_ref(result));
@@ -357,6 +359,13 @@ fn force_binding(env: &mut Env, id: crate::ast::BindingId) -> Result<Value, MagE
 }
 
 fn eval_checked_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, MagError> {
+    let held = env.held_results();
+    let result = eval_unheld_expr(env, expression);
+    env.hold_result(held, result.as_ref().ok());
+    result
+}
+
+fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, MagError> {
     let _depth = fuel::enter_expr()?;
     fuel::step()?;
     env.profile_counters(|counters| {
@@ -730,7 +739,11 @@ fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError
 }
 
 fn apply(caller: &Env, f: &Value, args: &[Value]) -> Result<Value, MagError> {
-    apply_with_signature(caller, f, args, None, &BTreeMap::new())
+    let held = caller.held_results();
+    let result = apply_with_signature(caller, f, args, None, &BTreeMap::new());
+    // A builtin may gather the results of many callbacks.
+    caller.hold_result(held, result.as_ref().ok());
+    result
 }
 
 fn apply_resolved(
@@ -1930,8 +1943,11 @@ fn collection_builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
         "fold" => {
             arity(args, 3)?;
             let mut acc = args[1].clone();
+            let held = env.held_results();
             for v in seq(&args[2])?.iter().cloned() {
                 acc = apply(env, &args[0], &[acc, v])?;
+                // Only the last accumulator is needed, unlike a map's results.
+                env.hold_result(held, Some(&acc));
             }
             Ok(acc)
         }
@@ -2987,5 +3003,52 @@ mod tests {
             }
             values => panic!("expected typed results, got {values:?}"),
         }
+    }
+
+    #[test]
+    fn a_fold_holds_one_accumulator_and_a_map_every_result() {
+        let source = r#"
+            let double: fn(List<Int>) -> List<Int> = |half| => concat(half, half)
+            let items = double(double(double([0, 0, 0, 0, 0, 0, 0, 0])))
+            let append: fn(List<Int>, Int) -> List<Int> = |gathered, item| => {
+              let one = [item]
+              let longer = concat(gathered, one)
+              longer
+            }
+            let wrap: fn(Int) -> List<Int> = |item| => {
+              let one = [item]
+              one
+            }
+            artifact(())
+        "#;
+        let source = crate::diagnostic::SourceSnapshot::named("test.mag", source);
+        let module =
+            crate::new_syntax::compile_source(&source, None, crate::frontend::SourceRole::Entry)
+                .unwrap();
+        // Memoization keeps results of its own.
+        let mut env = Env::new_with_stdlib_source_dir_module_roots_profiler_and_limits(
+            std::path::Path::new("."),
+            vec![],
+            None,
+            crate::CompilerLimits {
+                memoized_calls: 0,
+                ..crate::CompilerLimits::default()
+            },
+        );
+        let _fuel = fuel::install(crate::CompilerLimits::default());
+        eval_program(&mut env, &module).unwrap();
+        let items = env.lookup("items").unwrap();
+        let held_after = |name: &str, args: &[Value]| {
+            let before = env.held_results();
+            let result = collection_builtin(&env, name, args).unwrap();
+            assert_eq!(collection_len(&result), Some(64), "{name}");
+            env.held_results() - before
+        };
+
+        let start = Value::List(std::sync::Arc::new(vec![]));
+        let append = env.lookup("append").unwrap();
+        assert_eq!(held_after("fold", &[append, start, items.clone()]), 1);
+        let wrap = env.lookup("wrap").unwrap();
+        assert_eq!(held_after("map", &[wrap, items]), 64);
     }
 }
