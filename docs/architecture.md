@@ -21,6 +21,7 @@ selected lexer/parser -> authored module IR -> checked IR -> evaluation -> artif
 - **Cold-only compilation (`src/session.rs`, `src/lib.rs`):** `CompilerSession` accepts explicit `CompileRequest` (in-memory entry) and `FileCompileRequest` (file-backed entry) values carrying the source directory, host inputs, module roots, and `CompilerOptions`. Every call creates independent compiler state; `CompilerSessionStats` accounts for requests without implying a cache. Free `compile_*` and `compile_file_*` functions use the same cold implementation.
 - **Zero-copy declaration lookup (`src/env.rs`):** Cold compilation must not copy dynamic values to find nominal declarations. Declaration lookup borrows visible frame slots and clones only the matching declaration.
 - **Minimal call-environment imports (`src/env.rs`):** Call environments import only declarations from caller frames not already captured in their lexical environment.
+- **Lookahead without copies (`src/new_syntax.rs`):** The parser looks ahead on its own tokens and puts back the ones it split.
 - **Move-assembled descriptor JSON (`src/json.rs`):** Semantic descriptor JSON is assembled by moving child values rather than recursively re-serializing completed subtrees at each parent.
 - These are local cost reductions, not cross-compilation caches or changes to descriptor identities.
 

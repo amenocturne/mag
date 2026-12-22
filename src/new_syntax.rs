@@ -404,26 +404,30 @@ fn is_operator_byte(byte: u8) -> bool {
     )
 }
 
-#[derive(Clone)]
 struct Parser<'a> {
     source: &'a SourceSnapshot,
     tokens: Vec<Token>,
     cursor: usize,
+    /// Tokens that [`Parser::eat_operator`] shortened, as they were, so that a
+    /// lookahead can put them back.
+    split_tokens: Vec<(usize, Token)>,
     fixities: HashMap<String, Fixity>,
     aliases: HashMap<String, authored::NamePath>,
     requires: Vec<authored::Require>,
-    bound_names: HashSet<String>,
+    /// Names bound around the cursor, one set per enclosing scope.
+    bound_names: Vec<HashSet<String>>,
     allow_brace_construct: bool,
 }
 
 impl<'a> Parser<'a> {
     fn new(source: &'a SourceSnapshot, tokens: Vec<Token>) -> Result<Self, MagError> {
         let fixities = scan_fixities(source, &tokens)?;
-        let bound_names = scan_top_level_lets(&tokens);
+        let bound_names = vec![scan_top_level_lets(&tokens)];
         let parser = Self {
             source,
             tokens,
             cursor: 0,
+            split_tokens: Vec::new(),
             fixities,
             aliases: HashMap::new(),
             requires: Vec::new(),
@@ -657,7 +661,9 @@ impl<'a> Parser<'a> {
     fn parse_let(&mut self) -> Result<authored::BlockItem, MagError> {
         self.expect_word("let")?;
         let name = self.expect_binding_name()?;
-        self.bound_names.insert(name.clone());
+        if let Some(scope) = self.bound_names.last_mut() {
+            scope.insert(name.clone());
+        }
         let type_params = self.parse_generic_names()?;
         let expected = if self.eat_punct(':') {
             Some(self.parse_type()?)
@@ -872,7 +878,7 @@ impl<'a> Parser<'a> {
         word: String,
         _expected: Option<&authored::Type>,
     ) -> Result<authored::Expr, MagError> {
-        let mut segments = if self.bound_names.contains(&word) {
+        let mut segments = if self.is_bound(&word) {
             vec![word.clone()]
         } else {
             self.aliases
@@ -883,7 +889,7 @@ impl<'a> Parser<'a> {
         // A lexically bound value owns dot access as field access. Any other
         // dotted path is kept whole: after imports the checker decides whether
         // it names a value, a field of a value, or a constructor.
-        if !self.bound_names.contains(&word) && self.at_punct('.') {
+        if !self.is_bound(&word) && self.at_punct('.') {
             while self.eat_punct('.') {
                 segments.push(self.expect_name()?);
             }
@@ -914,15 +920,14 @@ impl<'a> Parser<'a> {
             ));
         }
         self.expect_fat_arrow()?;
-        let outer_names = self.bound_names.clone();
-        self.bound_names.extend(names.iter().cloned());
+        self.bound_names.push(names.iter().cloned().collect());
         let body_result = if self.eat_punct('{') {
             self.parse_function_block()
         } else {
             self.parse_expr(Some(result))
                 .map(|value| vec![authored::BlockItem::Expr(value)])
         };
-        self.bound_names = outer_names;
+        self.bound_names.pop();
         let body = body_result?;
         Ok(authored::Expr::Function(authored::Function {
             type_params: vec![],
@@ -937,9 +942,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_block(&mut self) -> Result<Vec<authored::BlockItem>, MagError> {
-        let outer_names = self.bound_names.clone();
         self.bound_names
-            .extend(scan_direct_block_lets(&self.tokens, self.cursor));
+            .push(scan_direct_block_lets(&self.tokens, self.cursor));
         let mut items = Vec::new();
         self.separators();
         while !self.eat_punct('}') {
@@ -955,7 +959,7 @@ impl<'a> Parser<'a> {
         if items.is_empty() {
             items.push(authored::BlockItem::Expr(authored::Expr::Unit));
         }
-        self.bound_names = outer_names;
+        self.bound_names.pop();
         Ok(items)
     }
 
@@ -986,9 +990,8 @@ impl<'a> Parser<'a> {
         &mut self,
         expected: Option<&authored::Type>,
     ) -> Result<authored::Expr, MagError> {
-        let outer_names = self.bound_names.clone();
         self.bound_names
-            .extend(scan_direct_block_lets(&self.tokens, self.cursor));
+            .push(scan_direct_block_lets(&self.tokens, self.cursor));
         let mut body = Vec::new();
         self.separators();
         while self.at_word("let") {
@@ -1006,7 +1009,7 @@ impl<'a> Parser<'a> {
         body.push(authored::BlockItem::Expr(result));
         self.separators();
         self.expect_punct('}')?;
-        self.bound_names = outer_names;
+        self.bound_names.pop();
         Ok(authored::Expr::Call {
             callee: Box::new(authored::Expr::Function(authored::Function {
                 type_params: Vec::new(),
@@ -1538,8 +1541,12 @@ impl<'a> Parser<'a> {
         leading_pipe || self.tokens.get(following).is_some_and(is_pipe)
     }
 
+    fn is_bound(&self, name: &str) -> bool {
+        self.bound_names.iter().any(|scope| scope.contains(name))
+    }
+
     fn resolve_name(&mut self, name: &str) -> String {
-        if self.bound_names.contains(name) {
+        if self.is_bound(name) {
             return name.to_owned();
         }
         self.aliases
@@ -1561,7 +1568,7 @@ impl<'a> Parser<'a> {
         Ok(authored::NamePath::from_segments(segments))
     }
 
-    fn lookahead_ascribed_function_type(&self) -> Option<authored::Type> {
+    fn lookahead_ascribed_function_type(&mut self) -> Option<authored::Type> {
         if !self.at_punct('(')
             || !matches!(self.peek_n(1).kind, TokenKind::Operator(ref op) if op == "|")
         {
@@ -1590,9 +1597,16 @@ impl<'a> Parser<'a> {
         if self.tokens.get(index)?.kind != TokenKind::Punct(':') {
             return None;
         }
-        let mut probe = self.clone();
-        probe.cursor = index + 1;
-        probe.parse_type().ok()
+        let cursor = std::mem::replace(&mut self.cursor, index + 1);
+        let splits = self.split_tokens.len();
+        let ascribed = self.parse_type().ok();
+        while self.split_tokens.len() > splits {
+            if let Some((index, token)) = self.split_tokens.pop() {
+                self.tokens[index] = token;
+            }
+        }
+        self.cursor = cursor;
+        ascribed
     }
 
     fn require_separator(&mut self) -> Result<(), MagError> {
@@ -1652,7 +1666,7 @@ impl<'a> Parser<'a> {
         }
         if operator == ">" {
             let token = self.peek().clone();
-            if let TokenKind::Operator(value) = token.kind {
+            if let TokenKind::Operator(value) = &token.kind {
                 if let Some(rest) = value.strip_prefix('>') {
                     if rest.is_empty() {
                         self.bump();
@@ -1661,6 +1675,7 @@ impl<'a> Parser<'a> {
                             kind: TokenKind::Operator(rest.to_owned()),
                             span: ByteSpan::new(token.span.start + 1, token.span.end),
                         };
+                        self.split_tokens.push((self.cursor, token));
                     }
                     return true;
                 }
