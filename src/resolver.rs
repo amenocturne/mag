@@ -50,8 +50,13 @@ pub(crate) fn resolve_module(roots: &[PathBuf], name: &str) -> Result<ResolvedMo
             ]
             .into_iter()
             .filter_map(|(relative, syntax)| {
+                // Most roots don't have the module, and asking that is cheaper
+                // than resolving the path.
+                if !root.join(&relative).is_file() {
+                    return None;
+                }
                 let path = resolve_workspace_path(root, &relative).ok()?;
-                path.is_file().then(|| ResolvedModule {
+                Some(ResolvedModule {
                     path: path.canonicalize().unwrap_or(path),
                     syntax,
                 })

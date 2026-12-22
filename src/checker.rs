@@ -34,29 +34,6 @@ fn record_equality_variables(variables: impl IntoIterator<Item = String>) {
     });
 }
 
-#[derive(Clone)]
-struct LocalCandidate {
-    ty: MagType,
-    generic_binders: Vec<String>,
-}
-
-type Locals = HashMap<String, Vec<LocalCandidate>>;
-
-fn add_local(locals: &mut Locals, name: impl Into<String>, ty: MagType) -> Result<(), MagError> {
-    let name = name.into();
-    let overloads = locals.entry(name.clone()).or_default();
-    if overloads.iter().any(|candidate| candidate.ty == ty) {
-        return Err(MagError::Type(format!(
-            "duplicate visible overload {name}: {ty}"
-        )));
-    }
-    overloads.push(LocalCandidate {
-        ty,
-        generic_binders: Vec::new(),
-    });
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) fn compile_resolved_function(
     env: &Env,
@@ -67,9 +44,9 @@ pub(crate) fn compile_resolved_function(
     result: &MagType,
     body: &[BlockItem],
 ) -> Result<CheckedFn, MagError> {
-    let mut parameter_scope = CheckedScope::new();
+    let mut parameter_scope = CheckedScope::default();
     if !type_params.is_empty() {
-        parameter_scope.insert(
+        Arc::make_mut(&mut parameter_scope).insert(
             TYPE_BINDER_SCOPE_KEY.into(),
             vec![CheckedCandidate {
                 id: BindingId(u64::MAX),
@@ -176,17 +153,12 @@ fn function_parameter_names(expression: &Expr) -> Option<Vec<String>> {
     )
 }
 
-fn infer_fn_signature(env: &Env, outer: &Locals, expression: &Expr) -> Result<MagType, MagError> {
-    let scoped_type_vars = outer
-        .values()
-        .flatten()
-        .flat_map(|candidate| {
-            let mut vars = HashSet::new();
-            collect_vars(&candidate.ty, &mut vars);
-            vars
-        })
-        .collect();
-    infer_fn_signature_scoped(env, &scoped_type_vars, expression)
+fn infer_fn_signature(
+    env: &Env,
+    outer: &[CheckedScope],
+    expression: &Expr,
+) -> Result<MagType, MagError> {
+    infer_fn_signature_scoped(env, &local_type_variables(outer), expression)
 }
 
 fn infer_fn_signature_scoped(
@@ -298,16 +270,16 @@ pub fn check_resolved_call(
     Ok((result.as_ref().clone(), substitution))
 }
 
-fn infer(env: &Env, locals: &mut Locals, expr: &Expr) -> Result<MagType, MagError> {
+fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, MagError> {
     match expr {
         Expr::Unit => Ok(MagType::Unit),
         Expr::Bool(_) => Ok(MagType::Bool),
         Expr::Int(_) => Ok(MagType::Int),
         Expr::Float(_) => Ok(MagType::Float),
         Expr::Str(_) | Expr::Keyword(_) => Ok(MagType::String),
-        Expr::Name(name) => match locals.get(name.as_str()).map(Vec::as_slice) {
-            Some([candidate]) => Ok(candidate.ty.clone()),
-            Some(candidates) => {
+        Expr::Name(name) => match local_candidates(locals, name).as_slice() {
+            [candidate] => Ok(candidate.ty.clone()),
+            candidates if !candidates.is_empty() => {
                 let data = candidates
                     .iter()
                     .filter(|candidate| !matches!(candidate.ty, MagType::Function(_, _)))
@@ -324,12 +296,12 @@ fn infer(env: &Env, locals: &mut Locals, expr: &Expr) -> Result<MagType, MagErro
                     ))),
                 }
             }
-            None => {
+            _ => {
                 if let Some(ty) = env.lookup(name).ok().and_then(|value| value_type(&value)) {
                     return Ok(ty);
                 }
                 let names_value = |path: &str| {
-                    locals.contains_key(path)
+                    !local_candidates(locals, path).is_empty()
                         || env
                             .lookup_candidates(path)
                             .iter()
@@ -400,13 +372,9 @@ fn infer(env: &Env, locals: &mut Locals, expr: &Expr) -> Result<MagType, MagErro
             }
             let target = resolve_type(env, target, &vars)?;
             match value.as_ref() {
-                Expr::Name(name)
-                    if locals
-                        .get(name.as_str())
-                        .is_some_and(|types| types.len() > 1) =>
-                {
-                    let matches = locals[name.as_str()]
-                        .iter()
+                Expr::Name(name) if local_candidates(locals, name).len() > 1 => {
+                    let matches = local_candidates(locals, name)
+                        .into_iter()
                         .filter(|candidate| {
                             compatible(env, &candidate.ty, &target, &mut HashMap::new()).is_ok()
                         })
@@ -437,10 +405,7 @@ fn infer(env: &Env, locals: &mut Locals, expr: &Expr) -> Result<MagType, MagErro
         // inferring the value here, without one, would reject what it accepts.
         Expr::Annotate { target, .. } => resolve_type(env, target, &local_type_variables(locals)),
         Expr::TypeTag(target) => {
-            let mut vars = HashSet::new();
-            for candidate in locals.values().flatten() {
-                collect_vars(&candidate.ty, &mut vars);
-            }
+            let vars = local_type_variables(locals);
             Ok(MagType::TypeTag(Box::new(resolve_type(
                 env, target, &vars,
             )?)))
@@ -455,7 +420,7 @@ fn infer(env: &Env, locals: &mut Locals, expr: &Expr) -> Result<MagType, MagErro
     }
 }
 
-fn infer_list(env: &Env, locals: &mut Locals, items: &[Expr]) -> Result<MagType, MagError> {
+fn infer_list(env: &Env, locals: &[CheckedScope], items: &[Expr]) -> Result<MagType, MagError> {
     if items.is_empty() {
         return Ok(MagType::EmptyList);
     }
@@ -489,7 +454,7 @@ fn more_determined(candidate: MagType, fallback: MagType) -> MagType {
 
 fn infer_call(
     env: &Env,
-    locals: &mut Locals,
+    locals: &[CheckedScope],
     callee: &Expr,
     explicit_type_args: Option<&[TypeArgument]>,
     args: &[Expr],
@@ -499,10 +464,8 @@ fn infer_call(
         let builtin = env_candidates
             .iter()
             .any(|candidate| matches!(candidate, Value::BuiltinFn(_)));
-        let mut signatures = locals
-            .get(name.as_str())
+        let mut signatures = local_candidates(locals, name)
             .into_iter()
-            .flatten()
             .filter_map(|candidate| match &candidate.ty {
                 MagType::Function(params, result) => Some((
                     candidate.generic_binders.is_empty(),
@@ -547,10 +510,7 @@ fn infer_call(
                 .iter()
                 .map(|argument| infer(env, locals, argument))
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut visible_vars = HashSet::new();
-            for candidate in locals.values().flatten() {
-                collect_vars(&candidate.ty, &mut visible_vars);
-            }
+            let visible_vars = local_type_variables(locals);
             let mut matching = signatures
                 .iter()
                 .filter_map(|(concrete, binders, params, result)| {
@@ -619,7 +579,7 @@ fn infer_call(
         } else if builtin && explicit_type_args.is_none() {
             return infer_builtin(env, locals, name, args);
         }
-        let names_value = locals.contains_key(name.as_str())
+        let names_value = !local_candidates(locals, name).is_empty()
             || env_candidates
                 .iter()
                 .any(|candidate| !matches!(candidate, Value::Type(_) | Value::TypeDecl(_)));
@@ -670,9 +630,9 @@ fn infer_call(
     Ok(substitute(&result, &substitution))
 }
 
-fn local_type_variables(locals: &Locals) -> HashSet<String> {
+fn local_type_variables(locals: &[CheckedScope]) -> HashSet<String> {
     let mut vars = HashSet::new();
-    for candidate in locals.values().flatten() {
+    for candidate in locals.iter().flat_map(|scope| scope.values()).flatten() {
         collect_vars(&candidate.ty, &mut vars);
     }
     vars
@@ -1076,7 +1036,7 @@ fn constructor_fields<'a>(
 
 fn infer_construct(
     env: &Env,
-    locals: &mut Locals,
+    locals: &[CheckedScope],
     owner: ConstructionOwner,
     constructor: &str,
     arguments: ConstructorPayload<'_>,
@@ -1134,20 +1094,17 @@ fn infer_construct(
 
 fn infer_match(
     env: &Env,
-    locals: &Locals,
+    locals: &[CheckedScope],
     value: &Expr,
     arms: &[crate::authored::MatchArm],
 ) -> Result<MagType, MagError> {
-    let owner = infer(env, &mut locals.clone(), value)?;
+    let owner = infer(env, locals, value)?;
     let constructors = adt_constructors(env, &owner)?;
     let mut seen = HashSet::new();
     let mut result = None;
     for arm in arms {
         let resolved_pattern_owner = if let Some(pattern_owner) = arm.pattern.owner() {
-            let mut vars = HashSet::new();
-            for candidate in locals.values().flatten() {
-                collect_vars(&candidate.ty, &mut vars);
-            }
+            let vars = local_type_variables(locals);
             Some(resolve_type(env, &Type::Name(pattern_owner), &vars)?)
         } else {
             None
@@ -1163,11 +1120,30 @@ fn infer_match(
                 arm.pattern
             )));
         }
-        let mut arm_locals = locals.clone();
+        let mut arm_locals = locals.to_vec();
         if let Some(binding) = &arm.binding {
-            add_local(&mut arm_locals, binding.clone(), payload_type)?;
+            if local_candidates(locals, binding)
+                .iter()
+                .any(|candidate| candidate.ty == payload_type)
+            {
+                return Err(MagError::Type(format!(
+                    "duplicate visible overload {binding}: {payload_type}"
+                )));
+            }
+            arm_locals.push(Arc::new(HashMap::from([(
+                binding.clone(),
+                vec![CheckedCandidate {
+                    // Inference reads types only; the checking pass allocates
+                    // the binding.
+                    id: BindingId(u64::MAX),
+                    ty: payload_type,
+                    generic_binders: vec![],
+                    parameter_names: None,
+                    contributes_type_vars: false,
+                }],
+            )])));
         }
-        let body_type = infer(env, &mut arm_locals, &arm.body)?;
+        let body_type = infer(env, &arm_locals, &arm.body)?;
         if result.as_ref() == Some(&MagType::Never) && body_type != MagType::Never {
             result = Some(body_type);
         } else if let Some(current) = &result {
@@ -1297,7 +1273,7 @@ fn validate_equality_requirements(
 
 fn infer_builtin(
     env: &Env,
-    locals: &mut Locals,
+    locals: &[CheckedScope],
     name: &str,
     args: &[Expr],
 ) -> Result<MagType, MagError> {
@@ -1974,7 +1950,9 @@ struct CheckedCandidate {
     contributes_type_vars: bool,
 }
 
-type CheckedScope = HashMap<String, Vec<CheckedCandidate>>;
+/// Every nested function, block and match arm holds the scopes around it, so
+/// they are shared rather than copied.
+type CheckedScope = Arc<HashMap<String, Vec<CheckedCandidate>>>;
 const TYPE_BINDER_SCOPE_KEY: &str = "\0type-binders";
 
 pub(crate) const BUILTIN_NAMES: &[&str] = &[
@@ -2583,7 +2561,7 @@ fn compile_block_in(
         .map(|(name, _, _)| *name)
         .collect::<HashSet<_>>();
 
-    let mut current = CheckedScope::new();
+    let mut current = CheckedScope::default();
     let scoped_type_vars = visible_type_variables(outer);
     let mut pending = Vec::new();
     for (name, initializer, id) in &allocated {
@@ -2614,18 +2592,21 @@ fn compile_block_in(
         let mut next = Vec::new();
         let mut progressed = false;
         for (name, initializer, id) in pending {
-            let mut types = visible_types(env, outer, &current);
+            let mut types = outer.to_vec();
+            types.push(current.clone());
             let inferred = if let Expr::Name(source) = initializer {
                 let candidates = visible_candidates(env, outer, &current, source);
                 match candidates.as_slice() {
                     [candidate] if !candidate.generic_binders.is_empty() => {
                         Ok(instantiate_candidate(candidate).0)
                     }
-                    _ => infer_shape(env, &mut types, &scoped_type_vars, initializer),
+                    _ => infer(env, &types, initializer),
                 }
             } else {
-                infer_shape(env, &mut types, &scoped_type_vars, initializer)
+                infer(env, &types, initializer)
             };
+            // The next insertion copies `current` while anything else holds it.
+            drop(types);
             match inferred {
                 Ok(ty) => {
                     insert_checked_candidate(
@@ -2758,7 +2739,10 @@ fn insert_checked_candidate(
         )));
     }
     env.set_binding_type(candidate.id, candidate.ty.clone());
-    current.entry(name.to_owned()).or_default().push(candidate);
+    Arc::make_mut(current)
+        .entry(name.to_owned())
+        .or_default()
+        .push(candidate);
     Ok(())
 }
 
@@ -2811,37 +2795,15 @@ fn visible_candidates(
 }
 
 fn all_candidates(env: &Env, scopes: &[CheckedScope], name: &str) -> Vec<CheckedCandidate> {
-    visible_candidates(env, scopes, &CheckedScope::new(), name)
+    visible_candidates(env, scopes, &CheckedScope::default(), name)
 }
 
-fn visible_types(_env: &Env, scopes: &[CheckedScope], current: &CheckedScope) -> Locals {
-    let mut types = Locals::new();
-    for scope in scopes.iter().chain(std::iter::once(current)) {
-        for (name, candidates) in scope {
-            let entry = types.entry(name.clone()).or_default();
-            for candidate in candidates {
-                if !entry
-                    .iter()
-                    .any(|local: &LocalCandidate| local.ty == candidate.ty)
-                {
-                    entry.push(LocalCandidate {
-                        ty: candidate.ty.clone(),
-                        generic_binders: candidate.generic_binders.clone(),
-                    });
-                }
-            }
-        }
-    }
-    types
-}
-
-fn infer_shape(
-    env: &Env,
-    locals: &mut Locals,
-    _scoped_type_vars: &HashSet<String>,
-    expression: &Expr,
-) -> Result<MagType, MagError> {
-    infer(env, locals, expression)
+fn local_candidates<'a>(locals: &'a [CheckedScope], name: &str) -> Vec<&'a CheckedCandidate> {
+    locals
+        .iter()
+        .filter_map(|scope| scope.get(name))
+        .flatten()
+        .collect()
 }
 
 fn compile_expr(
@@ -3480,7 +3442,7 @@ fn compile_match(
         // evaluation; its slot has no name the arm could refer to.
         let binding_name = arm_expression.binding.clone().unwrap_or_default();
         let binding_id = env.allocate_binding_id(&binding_name, Some(payload_type.clone()));
-        let mut arm_scope = CheckedScope::new();
+        let mut arm_scope = CheckedScope::default();
         if arm_expression.binding.is_some() {
             insert_checked_candidate(
                 env,
@@ -4396,8 +4358,7 @@ fn compile_call_arg(
     let parameter = substitute_fully(&params[index], substitution);
     let name = parameter_names.and_then(|names| names.get(index)).cloned();
     let argument = compile_expr(env, scopes, expression, Some(&parameter)).map_err(|error| {
-        let mut locals = visible_types(env, scopes, &CheckedScope::new());
-        let actual = infer(env, &mut locals, expression).ok();
+        let actual = infer(env, scopes, expression).ok();
         let conflicting_hole = actual.as_ref().and_then(|actual| {
             conflicting_explicit_hole(env, actual, &params[index], substitution, bindable, holes)
                 .map(|(hole_index, binder)| (hole_index, binder, actual.clone()))
@@ -4742,8 +4703,7 @@ fn compile_builtin_call(
     if name == "fold" {
         return compile_fold_builtin(env, scopes, id, expressions);
     }
-    let mut locals = visible_types(env, scopes, &CheckedScope::new());
-    let result = infer_builtin(env, &mut locals, name, expressions)?;
+    let result = infer_builtin(env, scopes, name, expressions)?;
     let args = expressions
         .iter()
         .map(|expression| compile_expr(env, scopes, expression, None))
@@ -4922,9 +4882,9 @@ fn compile_function(
         compatible_static(env, &signature, expected, &mut HashMap::new())
             .map_err(MagError::Type)?;
     }
-    let mut parameter_scope = CheckedScope::new();
+    let mut parameter_scope = CheckedScope::default();
     if !function.type_params.is_empty() {
-        parameter_scope.insert(
+        Arc::make_mut(&mut parameter_scope).insert(
             TYPE_BINDER_SCOPE_KEY.into(),
             vec![CheckedCandidate {
                 id: BindingId(u64::MAX),
