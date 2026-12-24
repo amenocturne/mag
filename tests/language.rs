@@ -461,6 +461,23 @@ artifact {script: script, single_line: replace(script, "\n", " ")}
 }
 
 #[test]
+fn braces_around_an_expression_are_not_a_call() {
+    let root = workspace("braces-without-let");
+    let limits = CompilerLimits {
+        call_depth: 1,
+        ..CompilerLimits::default()
+    };
+    let program = |body: &str| {
+        format!("let f: fn(Int) -> Int = |n| => if true then {body} else {{ 0 }}\nartifact(f(1))")
+    };
+    assert_eq!(
+        compile_with_limits(&program("{\n  { n }\n}"), &root, limits).unwrap(),
+        json!(1)
+    );
+    assert!(compile_with_limits(&program("{\n  let m = n\n  m\n}"), &root, limits).is_err());
+}
+
+#[test]
 fn rust_compilation_returns_the_artifact_directly() {
     let root = workspace("compilation-artifact");
     assert_eq!(

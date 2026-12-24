@@ -1074,11 +1074,14 @@ impl<'a> Parser<'a> {
             return Err(self.here("empty block is invalid; write { () }"));
         }
         let result = self.parse_expr(expected)?;
-        let result_type = expected.cloned().or_else(|| obvious_expr_type(&result));
-        body.push(authored::BlockItem::Expr(result));
         self.separators();
         self.expect_punct('}')?;
         self.bound_names.pop();
+        if body.is_empty() {
+            return Ok(result);
+        }
+        let result_type = expected.cloned().or_else(|| obvious_expr_type(&result));
+        body.push(authored::BlockItem::Expr(result));
         let block = match result_type {
             Some(result) => authored::Expr::Function(authored::Function {
                 type_params: Vec::new(),
