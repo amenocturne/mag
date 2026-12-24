@@ -3055,3 +3055,23 @@ artifact {
     .unwrap();
     assert_eq!(artifact, json!({"equal": [true, true], "joined": true}));
 }
+
+#[test]
+fn a_lambda_beside_an_empty_list_uses_the_expected_result() {
+    let root = workspace("lambda-beside-empty-list");
+    let artifact = compile(
+        r#"
+type Report {values: List<Int>}
+let build<T>: fn(T, fn(Int) -> T) -> T = |initial, step| => step(1)
+let list: List<Int> = build([], |n| => [n])
+let pair: (List<Int>, Int) = build(([], 0), |n| => ([n], n))
+artifact {list: list, pair: pair, field: Report {values: build([], |n| => [n])}}
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"list": [1], "pair": [[1], 1], "field": {"values": [1]}})
+    );
+}

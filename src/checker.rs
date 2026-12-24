@@ -4455,6 +4455,11 @@ fn compile_overloaded_call(
         // When the arguments alone leave a type argument undetermined, the
         // expected result type is one more constraint of the same call.
         let (started, failure) = match site.start(HashMap::new()) {
+            // An empty list has not said which list a lambda returns.
+            Ok(args) if site.takes_lambda() && args.has_empty_list() => {
+                let seeded = site.seed().and_then(|seed| site.start(seed).ok());
+                (Some(seeded.unwrap_or(args)), None)
+            }
             Ok(args) => (Some(args), None),
             Err(failure) => (
                 site.seed().and_then(|seed| site.start(seed).ok()),
@@ -4676,6 +4681,15 @@ struct CallArgs {
     /// Arguments that could not be typed yet, with the number of type arguments
     /// known at the time.
     waiting: Vec<(usize, usize, Box<CallArgumentFailure>)>,
+}
+
+impl CallArgs {
+    /// Whether a type argument is known only from an empty list.
+    fn has_empty_list(&self) -> bool {
+        self.substitution
+            .values()
+            .any(|ty| leaves_type_open(ty) && internal_type_variables(ty).is_empty())
+    }
 }
 
 impl CallSite<'_> {
