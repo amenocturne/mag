@@ -142,13 +142,14 @@ pub(crate) fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn canonical_json_key(value: &serde_json::Value) -> String {
+/// `value.to_string()`, but faster: that one goes through a `Formatter` for every piece of text.
+pub(crate) fn json_text(value: &serde_json::Value) -> String {
     serde_json::to_string(value)
         .unwrap_or_else(|_| unreachable!("JSON value serialization is infallible"))
 }
 
 fn sort_canonical_json(values: &mut [serde_json::Value]) {
-    values.sort_by_key(canonical_json_key);
+    values.sort_by_key(json_text);
 }
 
 fn exact_envelope<'a>(

@@ -336,7 +336,7 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             let Ok(schema) = crate::schema::TypeSchema::reify(env, &ty) else {
                 return Ok(Value::Bool(false));
             };
-            let value = crate::json::value_to_json(env, value)?.to_string();
+            let value = crate::json::json_text(&crate::json::value_to_json(env, value)?);
             Ok(Value::Bool(schema.validate_json(&value).ok))
         }
         ("descriptor_accepts" | "descriptor_accepts_value", [target, source]) => {
@@ -550,7 +550,7 @@ fn keyed(
 
 fn canonical_text(env: &Env, value: &Value) -> Result<Value, MagError> {
     let json = crate::json::canonicalize_json(crate::json::value_to_json(env, value)?);
-    let text = json.to_string();
+    let text = crate::json::json_text(&json);
     env.profile_counters(|counters| {
         counters.canonicalization_recursive_visits += json_recursive_visits(&json);
         counters.canonicalization_serialized_bytes += text.len() as u64;
