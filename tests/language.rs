@@ -3249,3 +3249,55 @@ artifact {
     .unwrap();
     assert_eq!(artifact, json!({"with": true, "present": true}));
 }
+
+#[test]
+fn a_binding_takes_type_arguments_from_the_whole_of_its_value() {
+    let root = workspace("binding-type-arguments");
+    let declarations = r#"
+type Maybe<T> = None | Some(T)
+let none<T>: fn() -> Maybe<T> = | | => Maybe<T>.None
+let some<T>: fn(T) -> Maybe<T> = |value| => Maybe.Some(value)
+let ap<A, B>: fn(fn(A) -> B, A) -> B = |f, value| => f(value)
+let konst<A, B>: fn(A) -> fn(B) -> A = |a| => |b| => a
+"#;
+    let artifact = compile(
+        &format!(
+            r#"{declarations}
+let first_of = first([konst(1), (|n| => 2): fn(Int) -> Int])
+let constant = konst(3)
+let applied = ap(some, 1)
+let mapped = map(some, [1])
+let elements = [none(), some(1)]
+let branch = if true then none() else some(1)
+artifact {{
+  first_of: first_of(5),
+  constant: [constant("a"), constant(1)],
+  applied: (=)(applied, Maybe.Some(1)),
+  mapped: (=)(mapped, [Maybe.Some(1)]),
+  elements: (=)(elements, [Maybe<Int>.None, Maybe.Some(1)]),
+  branch: (=)(branch, Maybe<Int>.None),
+}}
+"#
+        ),
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({
+            "first_of": 1, "constant": [3, 3], "applied": true, "mapped": true,
+            "elements": true, "branch": true,
+        })
+    );
+
+    // A type argument that nothing states keeps the name it is declared with.
+    let same_name = format!(
+        "{declarations}let empty<T>: fn(T) -> Maybe<T> = |value| => {{\n  let start = none()\n  start\n}}\nartifact((=)(empty(1), Maybe<Int>.None))"
+    );
+    assert_eq!(compile(&same_name, &root).unwrap(), json!(true));
+
+    // Nothing says which type this is of, so it is not known to be `Maybe<Int>`.
+    let source = format!("{declarations}let empty = none()\nartifact((=)(empty, Maybe<Int>.None))");
+    let error = compile(&source, &root).unwrap_err().to_string();
+    assert!(error.contains("expected Int, got T"), "{error}");
+}

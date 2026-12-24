@@ -265,7 +265,8 @@ pub fn check_resolved_call(
 /// states and visits no function body.
 enum InferError {
     /// The type depends on a lambda, which gets its type from its context and its
-    /// body, so the expression has to be checked instead.
+    /// body, or on the type arguments of a use of a generic function that nothing
+    /// states, so the expression has to be checked instead.
     NeedsChecking,
     Failed(MagError),
 }
@@ -284,6 +285,7 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
         Expr::Float(_) => Ok(MagType::Float),
         Expr::Str(_) => Ok(MagType::String),
         Expr::Name(name) => match local_candidates(locals, name).as_slice() {
+            [candidate] if !candidate.generic_binders.is_empty() => Err(InferError::NeedsChecking),
             [candidate] => Ok(candidate.ty.clone()),
             candidates if !candidates.is_empty() => {
                 let data = candidates
@@ -304,7 +306,11 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
                 }
             }
             _ => {
-                if let Some(ty) = env.lookup(name).ok().and_then(|value| value_type(&value)) {
+                let value = env.lookup(name).ok();
+                if matches!(&value, Some(Value::Fn(function)) if !function.type_params.is_empty()) {
+                    return Err(InferError::NeedsChecking);
+                }
+                if let Some(ty) = value.and_then(|value| value_type(&value)) {
                     return Ok(ty);
                 }
                 let names_value = |path: &str| {
@@ -626,10 +632,13 @@ fn infer_call(
                         .filter(|(name, _)| name.starts_with('\0'))
                         .map(|(name, ty)| (name.clone(), ty.clone()))
                         .collect();
-                    Some((
-                        *concrete,
-                        substitute_fully(&substitute(result, &substitution), &inferred),
-                    ))
+                    let mut variables = HashSet::new();
+                    collect_vars(result, &mut variables);
+                    let open = binders
+                        .iter()
+                        .any(|name| variables.contains(name) && !substitution.contains_key(name));
+                    let result = substitute_fully(&substitute(result, &substitution), &inferred);
+                    Some((*concrete, (!open).then_some(result)))
                 })
                 .collect::<Vec<_>>();
             if matching.len() > 1 {
@@ -643,7 +652,7 @@ fn infer_call(
                 }
             }
             return match matching.as_slice() {
-                [(_, result)] => Ok(result.clone()),
+                [(_, result)] => result.clone().ok_or(InferError::NeedsChecking),
                 [] if builtin && explicit_type_args.is_none() => {
                     infer_builtin(env, name, args, |index| infer(env, locals, &args[index]))
                 }
@@ -2701,8 +2710,21 @@ fn compile_block_in(
             let (name, initializer, id) = lambda_dependent.remove(ready);
             let mut scopes = outer.to_vec();
             scopes.push(current.clone());
-            let checked = compile_expr(env, &scopes, initializer, None)?;
+            let mut checked = compile_expr(env, &scopes, initializer, None)?;
             drop(scopes);
+            // The value exists once, so no use of it can still settle what its
+            // type leaves open: that keeps the name it has in the declaration of
+            // the generic function. A function gets its type arguments in each call.
+            if !matches!(checked.ty, MagType::Function(_, _)) {
+                let unknown = internal_type_variables(&checked.ty)
+                    .into_iter()
+                    .map(|name| {
+                        let binder = Instance::binder(&name).unwrap_or("_").to_owned();
+                        (name, MagType::Var(binder))
+                    })
+                    .collect();
+                resolve_checked_types(&mut checked, &unknown);
+            }
             let ty = checked.ty.clone();
             insert_strict_candidate(env, outer, &mut current, name, initializer, id, ty)?;
             checked_early.insert(id, checked);
@@ -5993,9 +6015,15 @@ impl Instance {
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
-    fn variable(&self, index: usize) -> String {
+    fn variable(&self, index: usize, binder: &str) -> String {
         // The closing dot keeps one name from being a prefix of another.
-        format!("\0use{}.{index}.", self.0)
+        format!("\0use{}.{index}.{binder}.", self.0)
+    }
+
+    /// The name a variable's parameter has in the declaration.
+    fn binder(variable: &str) -> Option<&str> {
+        let mut parts = variable.strip_prefix("\0use")?.splitn(3, '.');
+        parts.nth(2)?.strip_suffix('.')
     }
 
     /// The type parameters of `candidate` paired with this use's variables.
@@ -6004,7 +6032,7 @@ impl Instance {
             .generic_binders
             .iter()
             .enumerate()
-            .map(|(index, binder)| (binder.clone(), MagType::Var(self.variable(index))))
+            .map(|(index, binder)| (binder.clone(), MagType::Var(self.variable(index, binder))))
             .collect()
     }
 
@@ -6016,7 +6044,7 @@ impl Instance {
             .iter()
             .enumerate()
             .fold(message.to_owned(), |message, (index, binder)| {
-                message.replace(&self.variable(index), binder)
+                message.replace(&self.variable(index, binder), binder)
             })
     }
 }
@@ -6079,7 +6107,7 @@ fn instantiate_call_candidate(
         let ty = match argument {
             TypeArgument::Explicit(ty) => parse_checked_type(env, scopes, ty)?,
             TypeArgument::Infer => {
-                let variable = instance.variable(index);
+                let variable = instance.variable(index, binder);
                 bindable.insert(variable.clone());
                 holes.push((index, binder.clone(), variable.clone()));
                 MagType::Var(variable)
