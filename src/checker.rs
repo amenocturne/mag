@@ -4844,9 +4844,22 @@ struct ParsedFunction {
 fn parse_function(
     env: &Env,
     scopes: &[CheckedScope],
+    name: Option<&str>,
     function: &Function,
 ) -> Result<ParsedFunction, MagError> {
     let mut vars = visible_type_variables(scopes);
+    // A type variable is known by its name alone, so a reused name would make
+    // two variables one type. The `.mag` parser rejects it first, with places.
+    if let Some(reused) = function
+        .type_params
+        .iter()
+        .find(|name| vars.contains(*name))
+    {
+        return Err(MagError::Type(format!(
+            "type parameter {reused} of {} reuses the name of a type parameter of a function around it; rename one of them",
+            name.unwrap_or("a function"),
+        )));
+    }
     vars.extend(function.type_params.iter().cloned());
     Ok(ParsedFunction {
         type_params: function.type_params.clone(),
@@ -4873,7 +4886,7 @@ fn compile_function(
     expected: Option<&MagType>,
     binding_id: Option<BindingId>,
 ) -> Result<CheckedExpr, MagError> {
-    let function = parse_function(env, scopes, authored)?;
+    let function = parse_function(env, scopes, name, authored)?;
     let signature = MagType::Function(
         function.params.iter().map(|(_, ty)| ty.clone()).collect(),
         Box::new(function.result.clone()),

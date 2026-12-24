@@ -49,7 +49,7 @@ let describe: fn(Decision) -> String = |decision| => match decision {
 }
 ```
 
-A case has the shape `case Constructor(binding) => expression`, or `case Constructor => expression` for an alternative without a payload; each form is rejected for the other kind of constructor. A pattern always names a constructor of the scrutinee's type, so there is no catch-all pattern and a misspelled name is an error. Missing, repeated, foreign, or non-nominal cases are rejected while checking. Evaluation selects the case from constructor evidence retained by MAG, never from a user-authored string field. Generic ADT instantiations retain their owner and constructor identities during exhaustiveness checking. Generic binder names must be unique within one binder list; nested scopes may reuse names.
+A case has the shape `case Constructor(binding) => expression`, or `case Constructor => expression` for an alternative without a payload; each form is rejected for the other kind of constructor. A pattern always names a constructor of the scrutinee's type, so there is no catch-all pattern and a misspelled name is an error. Missing, repeated, foreign, or non-nominal cases are rejected while checking. Evaluation selects the case from constructor evidence retained by MAG, never from a user-authored string field. Generic ADT instantiations retain their owner and constructor identities during exhaustiveness checking. Type parameter names must be unique within one parameter list.
 
 Ordinary strings interpret `\n`, `\t`, `\\`, and `\"`. Triple-quoted strings are raw and may span lines; quotes, `$`, and backslashes inside them have no special meaning. <code>strip_margin</code> follows Scala's margin convention, removing leading whitespace through `|` while preserving line breaks:
 
@@ -121,6 +121,12 @@ type Entry<K, V> {key: K, value: V}
 let entry<K, V>: fn(K, V) -> Entry<K, V> = |key, value| =>
   Entry<K, V> {key: key, value: value}
 ```
+
+The body of a generic function sees its type parameters, so a generic function
+declared inside it may not reuse one of their names, at any depth. With
+`outer<T>` around it, `inner<T>` is an error that points at both declarations;
+write `inner<U>`. Functions that are not nested may share names, and so may type
+declarations.
 
 A call without angle brackets infers every generic argument as before. An
 immediate named call may instead supply the complete declared list, such as

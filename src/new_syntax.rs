@@ -416,7 +416,16 @@ struct Parser<'a> {
     requires: Vec<authored::Require>,
     /// Names bound around the cursor, one set per enclosing scope.
     bound_names: Vec<HashSet<String>>,
+    /// Type parameters of the bindings around the cursor, outermost first.
+    outer_type_params: Vec<TypeParameter>,
     allow_brace_construct: bool,
+}
+
+/// A type parameter where a binding declares it.
+struct TypeParameter {
+    name: String,
+    binding: String,
+    span: ByteSpan,
 }
 
 impl<'a> Parser<'a> {
@@ -432,6 +441,7 @@ impl<'a> Parser<'a> {
             aliases: HashMap::new(),
             requires: Vec::new(),
             bound_names,
+            outer_type_params: Vec::new(),
             allow_brace_construct: true,
         };
         Ok(parser)
@@ -539,7 +549,11 @@ impl<'a> Parser<'a> {
             self.expect_word("type")?;
         }
         let name = self.expect_name()?;
-        let params = self.parse_generic_names()?;
+        let params = self
+            .parse_generic_names()?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
         if is_newtype && self.at_punct('{') {
             return Err(self.here("newtype requires '= TypeExpr'"));
         }
@@ -664,7 +678,8 @@ impl<'a> Parser<'a> {
         if let Some(scope) = self.bound_names.last_mut() {
             scope.insert(name.clone());
         }
-        let type_params = self.parse_generic_names()?;
+        let outer_type_params = self.outer_type_params.len();
+        let type_params = self.parse_binding_type_params(&name)?;
         let expected = if self.eat_punct(':') {
             Some(self.parse_type()?)
         } else {
@@ -672,6 +687,7 @@ impl<'a> Parser<'a> {
         };
         self.expect_operator("=")?;
         let mut value = self.parse_expr(expected.as_ref())?;
+        self.outer_type_params.truncate(outer_type_params);
         let declares_generics = !type_params.is_empty();
         if let Some(target) = expected {
             let generic_function = if let authored::Expr::Function(function) = &mut value {
@@ -1487,17 +1503,50 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_generic_names(&mut self) -> Result<Vec<String>, MagError> {
+    /// Parses the type parameters of `binding` and keeps them for the bindings
+    /// inside its value. An inner parameter with the name of an outer one is
+    /// rejected: types name their variables, so the two would be one type.
+    fn parse_binding_type_params(&mut self, binding: &str) -> Result<Vec<String>, MagError> {
+        let mut names = Vec::new();
+        for (name, span) in self.parse_generic_names()? {
+            if let Some(outer) = self
+                .outer_type_params
+                .iter()
+                .find(|outer| outer.name == name)
+            {
+                return Err(self.error(
+                    "MAG2013",
+                    format!(
+                        "type parameter {name} of {binding} reuses the name of a type parameter of {}; rename one of them",
+                        outer.binding
+                    ),
+                    span,
+                    Some((
+                        format!("{name} of {} declared here", outer.binding),
+                        outer.span,
+                    )),
+                ));
+            }
+            names.push(name.clone());
+            self.outer_type_params.push(TypeParameter {
+                name,
+                binding: binding.to_owned(),
+                span,
+            });
+        }
+        Ok(names)
+    }
+
+    fn parse_generic_names(&mut self) -> Result<Vec<(String, ByteSpan)>, MagError> {
         if !self.eat_operator("<") {
             return Ok(vec![]);
         }
-        let names = self.comma_separated(
-            Closer::Operator(">"),
-            "generic parameter",
-            Self::expect_name,
-        )?;
+        let names = self.comma_separated(Closer::Operator(">"), "generic parameter", |parser| {
+            let span = parser.peek().span;
+            Ok((parser.expect_name()?, span))
+        })?;
         let mut seen = HashSet::new();
-        if let Some(duplicate) = names.iter().find(|name| !seen.insert((*name).clone())) {
+        if let Some((duplicate, _)) = names.iter().find(|(name, _)| !seen.insert(name.clone())) {
             return Err(self.here(format!("duplicate generic parameter {duplicate}")));
         }
         Ok(names)

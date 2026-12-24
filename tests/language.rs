@@ -85,6 +85,94 @@ fn type_declarations_reject_duplicate_generic_parameters() {
 }
 
 #[test]
+fn an_inner_type_parameter_may_not_reuse_the_name_of_an_outer_one() {
+    let root = workspace("nested-type-parameters");
+    let error = compile(
+        r#"let outer<T>: fn(T) -> Int = |x| => {
+  let bad<T>: fn(T) -> T = |y| => x
+  bad(3)
+}
+artifact(outer("s"))"#,
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("type parameter T of bad reuses the name of a type parameter of outer"),
+        "{error}"
+    );
+    assert!(error.contains("<memory>:2:11"), "{error}");
+    assert!(
+        error.contains("T of outer declared here at <memory>:1:11"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_type_parameter_may_not_reuse_a_name_from_any_level_around_it() {
+    let root = workspace("deeply-nested-type-parameters");
+    let error = compile(
+        r#"let outer<A, T>: fn(A, T) -> Int = |a, x| => {
+  let middle<B>: fn(B) -> Int = |b| => {
+    let choose = ((|flag| => {
+      let inner<C, T>: fn(C, T) -> T = |c, y| => y
+      inner(1, 2)
+    }): fn(Bool) -> Int)
+    choose(true)
+  }
+  middle(1)
+}
+artifact(outer(1, "s"))"#,
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("type parameter T of inner reuses the name of a type parameter of outer"),
+        "{error}"
+    );
+    assert!(error.contains("<memory>:4:20"), "{error}");
+}
+
+#[test]
+fn functions_that_are_not_nested_may_share_type_parameter_names() {
+    let root = workspace("sibling-type-parameters");
+    let artifact = compile(
+        r#"type Box<T> {value: T}
+let first<T>: fn(T) -> T = |x| => {
+  let left<U>: fn(U) -> U = |y| => y
+  let right<U>: fn(U) -> U = |y| => y
+  left(right(x))
+}
+let second<T>: fn(T) -> Box<T> = |x| => Box<T> {value: first(x)}
+artifact(second("s"))"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!({"value": "s"}));
+}
+
+#[test]
+fn a_nested_type_parameter_is_checked_in_the_lisp_syntax_too() {
+    let root = workspace("nested-type-parameters-lisp");
+    let error = compile_lisp(
+        r#"(let outer (fn [T] [[x T]] -> Int
+  (let bad (fn [T] [[y T]] -> T x))
+  (bad 3)))
+(artifact (outer "s"))"#,
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(
+            "type parameter T of bad reuses the name of a type parameter of a function around it"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
 fn nominal_adt_descriptors_schemas_and_ids_include_owner_arguments() {
     let root = workspace("nominal-adt-evidence");
     let artifact = compile(
