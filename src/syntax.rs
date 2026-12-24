@@ -94,12 +94,7 @@ impl<'a> Lexer<'a> {
                     tokens.push(self.token(TokenKind::Newline, start));
                 }
                 b'/' if self.peek_byte(1) == Some(b'/') => {
-                    self.cursor += 2;
-                    while self.cursor < self.text.len()
-                        && self.text.as_bytes()[self.cursor] != b'\n'
-                    {
-                        self.cursor += 1;
-                    }
+                    self.skip_while(|byte| byte != b'\n');
                 }
                 b'"' => tokens.push(self.lex_string()?),
                 b'`' => tokens.push(self.lex_backtick()?),
@@ -126,25 +121,16 @@ impl<'a> Lexer<'a> {
                 }
                 _ if is_operator_byte(byte) => tokens.push(self.lex_operator()),
                 _ => {
-                    let end = self.cursor
-                        + self.text[self.cursor..]
-                            .chars()
-                            .next()
-                            .map_or(1, char::len_utf8);
+                    self.next_char();
                     return Err(self.error(
                         "MAG1001",
-                        "lexer",
                         "unexpected character",
-                        ByteSpan::new(start, end),
-                        None,
+                        ByteSpan::new(start, self.cursor),
                     ));
                 }
             }
         }
-        tokens.push(Token {
-            kind: TokenKind::Eof,
-            span: ByteSpan::new(self.cursor, self.cursor),
-        });
+        tokens.push(self.token(TokenKind::Eof, self.cursor));
         Ok(tokens)
     }
 
@@ -160,10 +146,8 @@ impl<'a> Lexer<'a> {
             }
             return Err(self.error(
                 "MAG1002",
-                "lexer",
                 "unterminated raw string",
                 ByteSpan::new(start, self.text.len()),
-                None,
             ));
         }
         self.cursor += 1;
@@ -176,10 +160,8 @@ impl<'a> Lexer<'a> {
                 '\n' => {
                     return Err(self.error(
                         "MAG1003",
-                        "lexer",
                         "newline in quoted string",
                         ByteSpan::new(ch_start, self.cursor),
-                        None,
                     ))
                 }
                 '\\' => {
@@ -196,10 +178,8 @@ impl<'a> Lexer<'a> {
                         _ => {
                             return Err(self.error(
                                 "MAG1004",
-                                "lexer",
                                 format!("unsupported string escape \\{escaped}"),
                                 ByteSpan::new(escape_start, self.cursor),
-                                None,
                             ))
                         }
                     }
@@ -209,10 +189,8 @@ impl<'a> Lexer<'a> {
         }
         Err(self.error(
             "MAG1002",
-            "lexer",
             "unterminated string",
             ByteSpan::new(start, self.text.len()),
-            None,
         ))
     }
 
@@ -224,33 +202,24 @@ impl<'a> Lexer<'a> {
             if self.text.as_bytes()[self.cursor] == b'\n' {
                 return Err(self.error(
                     "MAG1005",
-                    "lexer",
                     "newline in backtick identifier",
                     ByteSpan::new(start, self.cursor),
-                    None,
                 ));
             }
-            self.cursor += self.text[self.cursor..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
+            self.next_char();
         }
         if self.cursor == self.text.len() {
             return Err(self.error(
                 "MAG1005",
-                "lexer",
                 "unterminated backtick identifier",
                 ByteSpan::new(start, self.cursor),
-                None,
             ));
         }
         if self.cursor == body {
             return Err(self.error(
                 "MAG1005",
-                "lexer",
                 "backtick identifier cannot be empty",
                 ByteSpan::new(start, self.cursor + 1),
-                None,
             ));
         }
         let value = self.text[body..self.cursor].to_owned();
@@ -263,44 +232,28 @@ impl<'a> Lexer<'a> {
         if signed {
             self.cursor += 1;
         }
-        while self.cursor < self.text.len() && self.text.as_bytes()[self.cursor].is_ascii_digit() {
+        self.skip_while(|byte| byte.is_ascii_digit());
+        let float = self.peek_byte(0) == Some(b'.')
+            && self.peek_byte(1).is_some_and(|byte| byte.is_ascii_digit());
+        if float {
             self.cursor += 1;
-        }
-        let mut float = false;
-        if self.text.as_bytes().get(self.cursor) == Some(&b'.')
-            && self
-                .text
-                .as_bytes()
-                .get(self.cursor + 1)
-                .is_some_and(u8::is_ascii_digit)
-        {
-            float = true;
-            self.cursor += 1;
-            while self.cursor < self.text.len()
-                && self.text.as_bytes()[self.cursor].is_ascii_digit()
-            {
-                self.cursor += 1;
-            }
+            self.skip_while(|byte| byte.is_ascii_digit());
         }
         let text = &self.text[start..self.cursor];
         let kind = if float {
             TokenKind::Float(text.parse().map_err(|_| {
                 self.error(
                     "MAG1006",
-                    "lexer",
                     "invalid float",
                     ByteSpan::new(start, self.cursor),
-                    None,
                 )
             })?)
         } else {
             TokenKind::Int(text.parse().map_err(|_| {
                 self.error(
                     "MAG1006",
-                    "lexer",
                     "integer is outside the Int range",
                     ByteSpan::new(start, self.cursor),
-                    None,
                 )
             })?)
         };
@@ -309,15 +262,7 @@ impl<'a> Lexer<'a> {
 
     fn lex_ident(&mut self) -> Token {
         let start = self.cursor;
-        self.cursor += 1;
-        while self.cursor < self.text.len() {
-            let byte = self.text.as_bytes()[self.cursor];
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\'') {
-                self.cursor += 1;
-            } else {
-                break;
-            }
-        }
+        self.skip_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\''));
         self.token(
             TokenKind::Ident(self.text[start..self.cursor].to_owned()),
             start,
@@ -341,6 +286,11 @@ impl<'a> Lexer<'a> {
         )
     }
 
+    fn skip_while(&mut self, keep: impl Fn(u8) -> bool) {
+        while self.peek_byte(0).is_some_and(&keep) {
+            self.cursor += 1;
+        }
+    }
     fn next_char(&mut self) -> char {
         let ch = self.text[self.cursor..].chars().next().unwrap_or('\0');
         self.cursor += ch.len_utf8();
@@ -355,21 +305,14 @@ impl<'a> Lexer<'a> {
             span: ByteSpan::new(start, self.cursor),
         }
     }
-    fn error(
-        &self,
-        code: &'static str,
-        stage: &'static str,
-        message: impl Into<String>,
-        span: ByteSpan,
-        related: Option<(String, ByteSpan)>,
-    ) -> MagError {
+    fn error(&self, code: &'static str, message: impl Into<String>, span: ByteSpan) -> MagError {
         MagError::Syntax(Box::new(SyntaxDiagnostic::new(
             code,
-            stage,
+            "lexer",
             message.into(),
             self.source,
             span,
-            related,
+            None,
         )))
     }
 }
@@ -419,7 +362,6 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     cursor: usize,
     fixities: HashMap<String, Fixity>,
-    aliases: HashMap<String, authored::NamePath>,
     imports: Vec<authored::Import>,
     /// Names bound around the cursor, one set per enclosing scope.
     bound_names: Vec<HashSet<String>>,
@@ -438,14 +380,13 @@ struct TypeParameter {
 impl<'a> Parser<'a> {
     fn new(source: &'a SourceSnapshot, tokens: Vec<Token>) -> Result<Self, MagError> {
         let fixities = scan_fixities(source, &tokens)?;
-        let bound_names = vec![scan_top_level_lets(&tokens)];
+        let bound_names = vec![scan_lets(&tokens, 0)];
         let parser = Self {
             source,
             shared_source: Arc::new(source.clone()),
             tokens,
             cursor: 0,
             fixities,
-            aliases: HashMap::new(),
             imports: Vec::new(),
             bound_names,
             outer_type_params: Vec::new(),
@@ -456,7 +397,7 @@ impl<'a> Parser<'a> {
 
     fn parse_module(mut self) -> Result<authored::Module, MagError> {
         let mut forms = Vec::new();
-        self.separators();
+        self.newlines();
         while !self.at_eof() {
             if self.at_word("import") {
                 self.parse_import()?;
@@ -503,8 +444,6 @@ impl<'a> Parser<'a> {
             if alias == "_" {
                 return Err(self.here("'_' is only valid after 'as' in an import selector"));
             }
-            self.aliases
-                .insert(alias.clone(), authored::NamePath::single(alias.clone()));
             authored::ImportExposure::NamespaceAlias(alias)
         } else if self.eat_punct('.') {
             self.expect_punct('{')?;
@@ -517,15 +456,6 @@ impl<'a> Parser<'a> {
                     } else {
                         Some(export.clone())
                     };
-                    if let Some(local_name) = &local {
-                        // A selected name stays as written. It may gather
-                        // overloads from other imports and from local
-                        // bindings, which only the checker can resolve.
-                        parser.aliases.insert(
-                            local_name.clone(),
-                            authored::NamePath::single(local_name.clone()),
-                        );
-                    }
                     Ok(authored::ImportSelector { export, local })
                 })?;
             if selectors.is_empty() {
@@ -544,7 +474,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_fixity(&mut self) -> Result<(), MagError> {
-        while !self.at_separator() && !self.at_eof() {
+        while !self.at_newline() && !self.at_eof() {
             self.bump();
         }
         Ok(())
@@ -561,43 +491,50 @@ impl<'a> Parser<'a> {
             .into_iter()
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
-        if is_newtype && self.at_punct('{') {
-            return Err(self.here("newtype requires '= TypeExpr'"));
-        }
-        if self.eat_punct('{') {
-            let body = authored::TypeDeclarationBody::Fields(self.parse_type_fields('}')?);
-            return Ok(vec![authored::Form::Type(authored::TypeDeclaration {
-                name,
-                params,
-                body,
-            })]);
-        }
-        self.expect_operator("=")?;
-        self.newlines();
-        if is_newtype {
-            if self.at_punct('{') || self.peek_variant_declaration() {
-                return Err(self.here("newtype requires '= TypeExpr' and declares no constructors"));
+        let body = if self.at_punct('{') {
+            if is_newtype {
+                return Err(self.here("newtype requires '= TypeExpr'"));
             }
-            let body = authored::TypeDeclarationBody::Newtype(self.parse_type()?);
-            return Ok(vec![authored::Form::Type(authored::TypeDeclaration {
-                name,
-                params,
-                body,
-            })]);
-        }
-        if !self.peek_variant_declaration() {
-            let body = if self.eat_punct('{') {
-                authored::TypeDeclarationBody::Fields(self.parse_type_fields('}')?)
+            self.parse_record_type()?
+        } else {
+            self.expect_operator("=")?;
+            self.newlines();
+            if is_newtype {
+                if self.at_punct('{') || self.peek_variant_declaration() {
+                    return Err(
+                        self.here("newtype requires '= TypeExpr' and declares no constructors")
+                    );
+                }
+                authored::TypeDeclarationBody::Newtype(self.parse_type()?)
+            } else if self.peek_variant_declaration() {
+                return self.parse_adt_declaration(name, params);
+            } else if self.at_punct('{') {
+                self.parse_record_type()?
             } else {
                 authored::TypeDeclarationBody::TransparentAlias(self.parse_type()?)
-            };
-            return Ok(vec![authored::Form::Type(authored::TypeDeclaration {
-                name,
-                params,
-                body,
-            })]);
-        }
+            }
+        };
+        Ok(vec![authored::Form::Type(authored::TypeDeclaration {
+            name,
+            params,
+            body,
+        })])
+    }
 
+    fn parse_record_type(&mut self) -> Result<authored::TypeDeclarationBody, MagError> {
+        self.expect_punct('{')?;
+        Ok(authored::TypeDeclarationBody::Fields(
+            self.parse_fields(Self::parse_type)?,
+        ))
+    }
+
+    /// Parses the alternatives of a type. An inline record payload becomes a
+    /// record type of its own, `Type.Constructor`.
+    fn parse_adt_declaration(
+        &mut self,
+        name: String,
+        params: Vec<String>,
+    ) -> Result<Vec<authored::Form>, MagError> {
         let mut variants = Vec::new();
         let mut helper_forms = Vec::new();
         loop {
@@ -606,7 +543,7 @@ impl<'a> Parser<'a> {
             let constructor = self.expect_name()?;
             let mut payloadless = false;
             let payload = if self.eat_punct('(') {
-                let items = self.parse_type_list(')')?;
+                let items = self.parse_type_list()?;
                 match items.as_slice() {
                     [] => {
                         return Err(self.here(format!(
@@ -617,7 +554,7 @@ impl<'a> Parser<'a> {
                     _ => authored::Type::Product(items),
                 }
             } else if self.eat_punct('{') {
-                let fields = self.parse_type_fields('}')?;
+                let fields = self.parse_fields(Self::parse_type)?;
                 let helper = format!("{name}.{constructor}");
                 helper_forms.push(authored::Form::Type(authored::TypeDeclaration {
                     name: helper.clone(),
@@ -661,20 +598,26 @@ impl<'a> Parser<'a> {
         Ok(helper_forms)
     }
 
-    fn parse_type_fields(&mut self, end: char) -> Result<Vec<(String, authored::Type)>, MagError> {
+    /// Parses `name: value` pairs through the closing brace; a comma or a line
+    /// break ends each. The value of a field is a type in a declaration and an
+    /// expression in a construction.
+    fn parse_fields<T>(
+        &mut self,
+        mut parse_value: impl FnMut(&mut Self) -> Result<T, MagError>,
+    ) -> Result<Vec<(String, T)>, MagError> {
         let mut fields = Vec::new();
-        self.separators();
-        while !self.eat_punct(end) {
+        self.newlines();
+        while !self.eat_punct('}') {
             let name = self.expect_name()?;
             self.expect_punct(':')?;
-            fields.push((name, self.parse_type()?));
-            if self.eat_punct(end) {
+            fields.push((name, parse_value(self)?));
+            if self.eat_punct('}') {
                 break;
             }
             if !self.eat_punct(',') && !self.at_newline() {
                 return Err(self.here("expected ',' or newline between fields"));
             }
-            self.separators();
+            self.newlines();
         }
         Ok(fields)
     }
@@ -798,24 +741,13 @@ impl<'a> Parser<'a> {
                 let arguments = self.parse_call_type_arguments()?;
                 if self.eat_punct('(') {
                     let args = self.parse_arguments()?;
-                    if args
-                        .iter()
-                        .any(|argument| matches!(argument, CallArgument::Named(_, _)))
-                    {
-                        return Err(self.here(
-                            "named arguments are only valid for named constructor payloads",
-                        ));
+                    if args.iter().any(|(label, _)| label.is_some()) {
+                        return Err(self.here(MISPLACED_LABEL));
                     }
                     value = authored::Expr::Call {
                         callee: Box::new(authored::Expr::Name(owner)),
                         type_args: Some(arguments),
-                        args: args
-                            .into_iter()
-                            .map(|argument| match argument {
-                                CallArgument::Positional(value) => value,
-                                CallArgument::Named(_, _) => unreachable!(),
-                            })
-                            .collect(),
+                        args: args.into_iter().map(|(_, value)| value).collect(),
                     };
                 } else {
                     let concrete = arguments
@@ -837,7 +769,9 @@ impl<'a> Parser<'a> {
                             let args = self.parse_arguments()?;
                             self.constructor_arguments(args)?
                         } else if self.allow_brace_construct && self.eat_punct('{') {
-                            authored::ConstructorArguments::Named(self.parse_value_fields('}')?)
+                            authored::ConstructorArguments::Named(
+                                self.parse_fields(|parser| parser.parse_expr(None))?,
+                            )
                         } else {
                             authored::ConstructorArguments::Bare
                         };
@@ -849,7 +783,9 @@ impl<'a> Parser<'a> {
                     } else if self.allow_brace_construct && self.eat_punct('{') {
                         value = authored::Expr::Ascribe {
                             target: owner_type,
-                            value: Box::new(authored::Expr::Fields(self.parse_value_fields('}')?)),
+                            value: Box::new(authored::Expr::Fields(
+                                self.parse_fields(|parser| parser.parse_expr(None))?,
+                            )),
                         };
                     } else {
                         return Err(self.here(
@@ -873,7 +809,7 @@ impl<'a> Parser<'a> {
                     _ => return Err(self.here("only a named type can construct braced fields")),
                 };
                 self.bump();
-                let fields = self.parse_value_fields('}')?;
+                let fields = self.parse_fields(|parser| parser.parse_expr(None))?;
                 value = if owner == "artifact" {
                     authored::Expr::Call {
                         callee: Box::new(authored::Expr::Name(owner)),
@@ -909,9 +845,9 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(word) if word == "if" => self.parse_if(expected),
             TokenKind::Ident(word) if word == "match" => self.parse_match(expected),
             TokenKind::Ident(word) if word == "type_tag" => self.parse_type_tag(),
-            TokenKind::Ident(word) => self.parse_name_expression(word, expected),
+            TokenKind::Ident(word) => self.parse_name_expression(word),
             TokenKind::Operator(word) if word == "|" => self.parse_lambda(expected, token.span),
-            TokenKind::Operator(word) => Ok(authored::Expr::Name(self.resolve_name(&word).into())),
+            TokenKind::Operator(word) => Ok(authored::Expr::Name(word.into())),
             TokenKind::Punct('[') => self.parse_list(),
             TokenKind::Punct('{') => self.parse_block_after_open(expected),
             TokenKind::Punct('(') => self.parse_parens(expected),
@@ -919,23 +855,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_name_expression(
-        &mut self,
-        word: String,
-        _expected: Option<&authored::Type>,
-    ) -> Result<authored::Expr, MagError> {
-        let mut segments = if self.is_bound(&word) {
-            vec![word.clone()]
-        } else {
-            self.aliases
-                .get(&word)
-                .map(|path| path.segments().to_vec())
-                .unwrap_or_else(|| vec![word.clone()])
-        };
-        // A lexically bound value owns dot access as field access. Any other
-        // dotted path is kept whole: after imports the checker decides whether
-        // it names a value, a field of a value, or a constructor.
-        if !self.is_bound(&word) && self.at_punct('.') {
+    fn parse_name_expression(&mut self, word: String) -> Result<authored::Expr, MagError> {
+        // A dot after a name bound here reads a field. Any other dotted path is
+        // kept whole: after imports the checker decides whether it names a
+        // value, a field of a value, or a constructor.
+        let bound = self.bound_names.iter().any(|scope| scope.contains(&word));
+        let mut segments = vec![word];
+        if !bound {
             while self.eat_punct('.') {
                 segments.push(self.expect_name()?);
             }
@@ -1013,10 +939,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_block(&mut self) -> Result<Vec<authored::BlockItem>, MagError> {
-        self.bound_names
-            .push(scan_direct_block_lets(&self.tokens, self.cursor));
+        self.bound_names.push(scan_lets(&self.tokens, self.cursor));
         let mut items = Vec::new();
-        self.separators();
+        self.newlines();
         while !self.eat_punct('}') {
             items.push(if self.at_word("let") {
                 self.parse_let()?
@@ -1062,10 +987,9 @@ impl<'a> Parser<'a> {
         expected: Option<&authored::Type>,
     ) -> Result<authored::Expr, MagError> {
         let start = self.tokens[self.cursor.saturating_sub(1)].span;
-        self.bound_names
-            .push(scan_direct_block_lets(&self.tokens, self.cursor));
+        self.bound_names.push(scan_lets(&self.tokens, self.cursor));
         let mut body = Vec::new();
-        self.separators();
+        self.newlines();
         while self.at_word("let") {
             body.push(self.parse_let()?);
             self.require_separator()?;
@@ -1074,7 +998,7 @@ impl<'a> Parser<'a> {
             return Err(self.here("empty block is invalid; write { () }"));
         }
         let result = self.parse_expr(expected)?;
-        self.separators();
+        self.newlines();
         self.expect_punct('}')?;
         self.bound_names.pop();
         if body.is_empty() {
@@ -1108,7 +1032,7 @@ impl<'a> Parser<'a> {
     ) -> Result<authored::Expr, MagError> {
         let value = self.parse_expr_before_block()?;
         self.expect_punct('{')?;
-        self.separators();
+        self.newlines();
         let mut arms = Vec::new();
         while !self.eat_punct('}') {
             self.expect_word("case")?;
@@ -1143,7 +1067,7 @@ impl<'a> Parser<'a> {
                 body: Box::new(body),
             });
             if self.eat_punct(',') {
-                self.separators();
+                self.newlines();
             } else if !self.at_punct('}') {
                 self.require_separator()?;
             }
@@ -1229,17 +1153,20 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_arguments(&mut self) -> Result<Vec<CallArgument>, MagError> {
+    /// Parses the arguments of a call, each with the label it has as a
+    /// constructor argument: `C(label: value)`.
+    fn parse_arguments(&mut self) -> Result<Vec<Argument>, MagError> {
         self.comma_separated(Closer::Punct(')'), "argument", |parser| {
-            if matches!(parser.peek().kind, TokenKind::Ident(_))
-                && parser.peek_n(1).kind == TokenKind::Punct(':')
-            {
+            let labelled = matches!(parser.peek().kind, TokenKind::Ident(_))
+                && parser.peek_n(1).kind == TokenKind::Punct(':');
+            let label = if labelled {
                 let name = parser.expect_name()?;
                 parser.expect_punct(':')?;
-                Ok(CallArgument::Named(name, parser.parse_expr(None)?))
+                Some(name)
             } else {
-                Ok(CallArgument::Positional(parser.parse_expr(None)?))
-            }
+                None
+            };
+            Ok((label, parser.parse_expr(None)?))
         })
     }
 
@@ -1248,24 +1175,15 @@ impl<'a> Parser<'a> {
     /// a call: only the checker knows, after imports, whether its path names a
     /// function or a constructor.
     fn lower_call(
-        &mut self,
+        &self,
         callee: authored::Expr,
-        args: Vec<CallArgument>,
+        args: Vec<Argument>,
     ) -> Result<authored::Expr, MagError> {
-        if args
-            .iter()
-            .all(|argument| matches!(argument, CallArgument::Positional(_)))
-        {
+        if args.iter().all(|(label, _)| label.is_none()) {
             return Ok(authored::Expr::Call {
                 callee: Box::new(callee),
                 type_args: None,
-                args: args
-                    .into_iter()
-                    .filter_map(|argument| match argument {
-                        CallArgument::Positional(value) => Some(value),
-                        CallArgument::Named(_, _) => None,
-                    })
-                    .collect(),
+                args: args.into_iter().map(|(_, value)| value).collect(),
             });
         }
         let owner = match &callee {
@@ -1273,7 +1191,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         let Some((owner, constructor)) = owner else {
-            return Err(self.here("named arguments are only valid for named constructor payloads"));
+            return Err(self.here(MISPLACED_LABEL));
         };
         Ok(authored::Expr::Construct {
             owner: authored::Type::Name(owner),
@@ -1284,14 +1202,14 @@ impl<'a> Parser<'a> {
 
     fn constructor_arguments(
         &self,
-        args: Vec<CallArgument>,
+        args: Vec<Argument>,
     ) -> Result<authored::ConstructorArguments, MagError> {
         let mut positional = Vec::new();
         let mut named = Vec::new();
-        for argument in args {
-            match argument {
-                CallArgument::Positional(value) => positional.push(value),
-                CallArgument::Named(name, value) => named.push((name, value)),
+        for (label, value) in args {
+            match label {
+                None => positional.push(value),
+                Some(name) => named.push((name, value)),
             }
         }
         match (positional.is_empty(), named.is_empty()) {
@@ -1303,32 +1221,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_value_fields(&mut self, end: char) -> Result<Vec<(String, authored::Expr)>, MagError> {
-        let mut fields = Vec::new();
-        self.separators();
-        while !self.eat_punct(end) {
-            let name = self.expect_name()?;
-            self.expect_punct(':')?;
-            fields.push((name, self.parse_expr(None)?));
-            if self.eat_punct(end) {
-                break;
-            }
-            if !self.eat_punct(',') && !self.at_newline() {
-                return Err(self.here("expected ',' or newline between fields"));
-            }
-            self.separators();
-        }
-        Ok(fields)
-    }
-
     fn parse_type(&mut self) -> Result<authored::Type, MagError> {
-        self.parse_arrow_type()
-    }
-
-    fn parse_arrow_type(&mut self) -> Result<authored::Type, MagError> {
-        let left = self.parse_sum_type()?;
+        let left = self.parse_type_atom()?;
+        if self.at_operator("|") || self.at_operator("+") {
+            return Err(
+                self.here("infix sum and product types are unsupported; use an ADT or tuple type")
+            );
+        }
         if self.eat_arrow() {
-            let result = self.parse_arrow_type()?;
+            let result = self.parse_type()?;
             let params = if matches!(&left, authored::Type::Product(items) if items.is_empty()) {
                 Vec::new()
             } else {
@@ -1343,29 +1244,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_sum_type(&mut self) -> Result<authored::Type, MagError> {
-        let value = self.parse_type_atom()?;
-        if self.at_operator("|") || self.at_operator("+") {
-            return Err(
-                self.here("infix sum and product types are unsupported; use an ADT or tuple type")
-            );
-        }
-        Ok(value)
-    }
-
     fn parse_type_atom(&mut self) -> Result<authored::Type, MagError> {
         self.newlines();
         if self.eat_word("fn") {
             self.expect_punct('(')?;
-            let params = self.parse_type_list(')')?;
+            let params = self.parse_type_list()?;
             self.expect_arrow()?;
             return Ok(authored::Type::Function {
                 params,
-                result: Box::new(self.parse_arrow_type()?),
+                result: Box::new(self.parse_type()?),
             });
         }
         if self.eat_punct('(') {
-            let mut params = self.parse_type_list(')')?;
+            let mut params = self.parse_type_list()?;
             if params.len() == 1 {
                 return Ok(params.remove(0));
             }
@@ -1401,8 +1292,8 @@ impl<'a> Parser<'a> {
         self.comma_separated(Closer::Operator(">"), "type argument", Self::parse_type)
     }
 
-    fn parse_type_list(&mut self, end: char) -> Result<Vec<authored::Type>, MagError> {
-        self.comma_separated(Closer::Punct(end), "type", Self::parse_type)
+    fn parse_type_list(&mut self) -> Result<Vec<authored::Type>, MagError> {
+        self.comma_separated(Closer::Punct(')'), "type", Self::parse_type)
     }
 
     /// Parses the elements of a comma-separated sequence whose opening
@@ -1455,35 +1346,37 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Turns `a + b * c` into calls, as the fixities of the operators say.
     fn reassociate(
         &self,
         operands: Vec<authored::Expr>,
         operators: Vec<(String, ByteSpan)>,
     ) -> Result<authored::Expr, MagError> {
-        if operators.is_empty() {
-            return operands
-                .into_iter()
-                .next()
-                .ok_or_else(|| self.here("internal parser error: expression has no operand"));
-        }
-        let first = operands
-            .first()
-            .cloned()
-            .ok_or_else(|| self.here("internal parser error: infix expression has no operand"))?;
-        let mut values = vec![first];
+        let internal = |what: &str| self.here(format!("internal parser error: {what}"));
+        let mut operands = operands.into_iter();
+        let mut operand = || operands.next().ok_or_else(|| internal("missing operand"));
+        let mut values = vec![operand()?];
         let mut stack: Vec<(String, Fixity)> = Vec::new();
-        for (index, (operator, span)) in operators.iter().enumerate() {
-            let fixity = self.fixities.get(operator).copied().unwrap_or(Fixity {
+        for (operator, span) in operators {
+            let fixity = self.fixities.get(&operator).copied().unwrap_or(Fixity {
                 precedence: 9,
                 associativity: Associativity::Left,
-                span: *span,
+                span,
             });
-            while let Some((top_name, top)) = stack.last().cloned() {
+            while let Some((top_name, top)) = stack.last() {
                 if top.precedence == fixity.precedence
                     && (top.associativity != fixity.associativity
                         || top.associativity == Associativity::None)
                 {
-                    return Err(self.error("MAG2010", format!("conflicting fixities for '{top_name}' and '{operator}' at precedence {}", fixity.precedence), *span, Some((format!("'{top_name}' fixity declared here"), top.span))));
+                    return Err(self.error(
+                        "MAG2010",
+                        format!(
+                            "conflicting fixities for '{top_name}' and '{operator}' at precedence {}",
+                            fixity.precedence
+                        ),
+                        span,
+                        Some((format!("'{top_name}' fixity declared here"), top.span)),
+                    ));
                 }
                 let reduce = top.precedence > fixity.precedence
                     || (top.precedence == fixity.precedence
@@ -1491,34 +1384,24 @@ impl<'a> Parser<'a> {
                 if !reduce {
                     break;
                 }
-                stack.pop();
-                reduce_operator(&mut values, top_name).ok_or_else(|| {
-                    self.here("internal parser error: incomplete infix expression")
-                })?;
+                reduce_operator(&mut values, &mut stack);
             }
-            stack.push((operator.clone(), fixity));
-            let operand = operands
-                .get(index + 1)
-                .cloned()
-                .ok_or_else(|| self.here("internal parser error: missing right operand"))?;
-            values.push(operand);
+            stack.push((operator, fixity));
+            values.push(operand()?);
         }
-        while let Some((operator, _)) = stack.pop() {
-            reduce_operator(&mut values, operator)
-                .ok_or_else(|| self.here("internal parser error: incomplete infix expression"))?;
+        while !stack.is_empty() {
+            reduce_operator(&mut values, &mut stack);
         }
-        values
-            .pop()
-            .ok_or_else(|| self.here("internal parser error: infix expression produced no value"))
+        values.pop().ok_or_else(|| internal("no value"))
     }
 
     fn take_infix_operator(&mut self) -> Result<Option<(String, ByteSpan)>, MagError> {
         let token = self.peek().clone();
         let (name, symbolic) = match &token.kind {
             TokenKind::Operator(op) if !matches!(op.as_str(), "=" | "|" | ">" | "<") => {
-                (self.resolve_name(op), true)
+                (op.clone(), true)
             }
-            TokenKind::Arrow => (self.resolve_name("->"), true),
+            TokenKind::Arrow => ("->".to_owned(), true),
             // A name directly before a closing delimiter, a comma or a colon
             // has no right operand, so it is the next element of a sequence
             // that lacks its separator, not an infix operator.
@@ -1531,7 +1414,7 @@ impl<'a> Parser<'a> {
                     TokenKind::Punct(')' | ']' | '}' | ',' | ':') | TokenKind::Eof
                 ) =>
             {
-                (self.resolve_name(name), name.bytes().all(is_operator_byte))
+                (name.clone(), name.bytes().all(is_operator_byte))
             }
             _ => return Ok(None),
         };
@@ -1654,27 +1537,8 @@ impl<'a> Parser<'a> {
         leading_pipe || self.tokens.get(following).is_some_and(is_pipe)
     }
 
-    fn is_bound(&self, name: &str) -> bool {
-        self.bound_names.iter().any(|scope| scope.contains(name))
-    }
-
-    fn resolve_name(&mut self, name: &str) -> String {
-        if self.is_bound(name) {
-            return name.to_owned();
-        }
-        self.aliases
-            .get(name)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| name.to_owned())
-    }
-
     fn expect_name_path(&mut self) -> Result<authored::NamePath, MagError> {
-        let first = self.expect_name()?;
-        let mut segments = self
-            .aliases
-            .get(&first)
-            .map(|path| path.segments().to_vec())
-            .unwrap_or_else(|| vec![first]);
+        let mut segments = vec![self.expect_name()?];
         while self.eat_punct('.') {
             segments.push(self.expect_name()?);
         }
@@ -1683,7 +1547,7 @@ impl<'a> Parser<'a> {
 
     fn require_separator(&mut self) -> Result<(), MagError> {
         if self.at_newline() {
-            self.separators();
+            self.newlines();
             return Ok(());
         }
         if self.at_eof() || self.at_punct('}') {
@@ -1691,18 +1555,10 @@ impl<'a> Parser<'a> {
         }
         Err(self.here("expected newline"))
     }
-    fn separators(&mut self) {
-        while self.at_newline() {
-            self.bump();
-        }
-    }
     fn newlines(&mut self) {
         while self.at_newline() {
             self.bump();
         }
-    }
-    fn at_separator(&self) -> bool {
-        self.at_newline() || self.at_punct(';')
     }
     fn at_newline(&self) -> bool {
         matches!(self.peek().kind, TokenKind::Newline)
@@ -1851,15 +1707,25 @@ impl<'a> Parser<'a> {
         span: ByteSpan,
         related: Option<(String, ByteSpan)>,
     ) -> MagError {
-        MagError::Syntax(Box::new(SyntaxDiagnostic::new(
-            code,
-            "parser",
-            message.into(),
-            self.source,
-            span,
-            related,
-        )))
+        parser_error(self.source, code, message, span, related)
     }
+}
+
+fn parser_error(
+    source: &SourceSnapshot,
+    code: &'static str,
+    message: impl Into<String>,
+    span: ByteSpan,
+    related: Option<(String, ByteSpan)>,
+) -> MagError {
+    MagError::Syntax(Box::new(SyntaxDiagnostic::new(
+        code,
+        "parser",
+        message.into(),
+        source,
+        span,
+        related,
+    )))
 }
 
 /// The token that closes a comma-separated sequence.
@@ -1878,11 +1744,10 @@ impl std::fmt::Display for Closer {
     }
 }
 
-#[derive(Debug)]
-enum CallArgument {
-    Positional(authored::Expr),
-    Named(String, authored::Expr),
-}
+/// An argument with its label, if it has one.
+type Argument = (Option<String>, authored::Expr);
+
+const MISPLACED_LABEL: &str = "named arguments are only valid for named constructor payloads";
 
 fn obvious_expr_type(expression: &authored::Expr) -> Option<authored::Type> {
     match expression {
@@ -1896,74 +1761,41 @@ fn obvious_expr_type(expression: &authored::Expr) -> Option<authored::Type> {
     }
 }
 
-fn reduce_operator(values: &mut Vec<authored::Expr>, operator: String) -> Option<()> {
-    let right = values.pop()?;
-    let left = values.pop()?;
-    values.push(authored::Expr::Call {
-        callee: Box::new(authored::Expr::Name(operator.into())),
-        type_args: None,
-        args: vec![left, right],
-    });
-    Some(())
-}
-
-fn scan_direct_block_lets(tokens: &[Token], cursor: usize) -> HashSet<String> {
-    let mut names = HashSet::new();
-    let mut depth = 0usize;
-    let mut index = cursor;
-    while index < tokens.len() {
-        match &tokens[index].kind {
-            TokenKind::Punct('}') if depth == 0 => break,
-            TokenKind::Punct('{') => depth += 1,
-            TokenKind::Punct('}') => depth = depth.saturating_sub(1),
-            TokenKind::Ident(word) if word == "let" && depth == 0 => {
-                match tokens.get(index + 1).map(|token| &token.kind) {
-                    Some(TokenKind::Ident(name) | TokenKind::Operator(name)) => {
-                        names.insert(name.clone());
-                    }
-                    Some(TokenKind::Punct('(')) => {
-                        if let Some(TokenKind::Operator(name)) =
-                            tokens.get(index + 2).map(|token| &token.kind)
-                        {
-                            names.insert(name.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        index += 1;
+/// Applies the last operator to the last two values.
+fn reduce_operator(values: &mut Vec<authored::Expr>, operators: &mut Vec<(String, Fixity)>) {
+    if let (Some((operator, _)), Some(right), Some(left)) =
+        (operators.pop(), values.pop(), values.pop())
+    {
+        values.push(authored::Expr::Call {
+            callee: Box::new(authored::Expr::Name(operator.into())),
+            type_args: None,
+            args: vec![left, right],
+        });
     }
-    names
 }
 
-fn scan_top_level_lets(tokens: &[Token]) -> HashSet<String> {
+/// The names that `let` binds directly in the block, or the program, that the
+/// tokens from `cursor` on are in.
+fn scan_lets(tokens: &[Token], cursor: usize) -> HashSet<String> {
     let mut names = HashSet::new();
     let mut depth = 0usize;
-    let mut index = 0usize;
-    while index + 1 < tokens.len() {
-        match tokens[index].kind {
+    for (index, token) in tokens.iter().enumerate().skip(cursor) {
+        match &token.kind {
+            TokenKind::Punct('}') if depth == 0 => break,
             TokenKind::Punct('(' | '[' | '{') => depth += 1,
             TokenKind::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
-            TokenKind::Ident(ref word) if word == "let" && depth == 0 => {
-                match tokens.get(index + 1).map(|token| &token.kind) {
-                    Some(TokenKind::Ident(name) | TokenKind::Operator(name)) => {
+            TokenKind::Ident(word) if word == "let" && depth == 0 => {
+                let after = |offset: usize| Some(&tokens.get(index + offset)?.kind);
+                match (after(1), after(2)) {
+                    (Some(TokenKind::Ident(name) | TokenKind::Operator(name)), _)
+                    | (Some(TokenKind::Punct('(')), Some(TokenKind::Operator(name))) => {
                         names.insert(name.clone());
-                    }
-                    Some(TokenKind::Punct('(')) => {
-                        if let Some(TokenKind::Operator(name)) =
-                            tokens.get(index + 2).map(|token| &token.kind)
-                        {
-                            names.insert(name.clone());
-                        }
                     }
                     _ => {}
                 }
             }
             _ => {}
         }
-        index += 1;
     }
     names
 }
@@ -1996,13 +1828,11 @@ fn scan_fixities(
     source: &SourceSnapshot,
     tokens: &[Token],
 ) -> Result<HashMap<String, Fixity>, MagError> {
+    let invalid = |message: &str, span| parser_error(source, "MAG2002", message, span, None);
     let mut fixities = HashMap::new();
     let mut index = 0;
     while index < tokens.len() {
-        while matches!(
-            tokens[index].kind,
-            TokenKind::Newline | TokenKind::Punct(';')
-        ) {
+        while matches!(tokens[index].kind, TokenKind::Newline) {
             index += 1;
         }
         let start = tokens.get(index).map_or(
@@ -2040,39 +1870,20 @@ fn scan_fixities(
             ..
         }) = tokens.get(cursor)
         else {
-            return Err(MagError::Syntax(Box::new(SyntaxDiagnostic::new(
-                "MAG2002",
-                "parser",
-                "fixity declaration requires precedence 0..9".into(),
-                source,
+            return Err(invalid(
+                "fixity declaration requires precedence 0..9",
                 start,
-                None,
-            ))));
+            ));
         };
         let precedence = u8::try_from(*precedence)
             .ok()
             .filter(|value| *value <= 9)
-            .ok_or_else(|| {
-                MagError::Syntax(Box::new(SyntaxDiagnostic::new(
-                    "MAG2002",
-                    "parser",
-                    "fixity precedence must be 0..9".into(),
-                    source,
-                    tokens[cursor].span,
-                    None,
-                )))
-            })?;
+            .ok_or_else(|| invalid("fixity precedence must be 0..9", tokens[cursor].span))?;
         cursor += 1;
         loop {
             let (operator, span, next) = fixity_name_at(tokens, cursor).ok_or_else(|| {
-                MagError::Syntax(Box::new(SyntaxDiagnostic::new(
-                    "MAG2002",
-                    "parser",
-                    "fixity declaration requires a term name".into(),
-                    source,
-                    tokens.get(cursor).map_or(start, |token| token.span),
-                    None,
-                )))
+                let span = tokens.get(cursor).map_or(start, |token| token.span);
+                invalid("fixity declaration requires a term name", span)
             })?;
             let fixity = Fixity {
                 precedence,
@@ -2080,14 +1891,13 @@ fn scan_fixities(
                 span,
             };
             if let Some(previous) = fixities.insert(operator.clone(), fixity) {
-                return Err(MagError::Syntax(Box::new(SyntaxDiagnostic::new(
-                    "MAG2003",
-                    "parser",
-                    format!("duplicate fixity declaration for '{operator}'"),
+                return Err(parser_error(
                     source,
+                    "MAG2003",
+                    format!("duplicate fixity declaration for '{operator}'"),
                     span,
                     Some(("previous declaration".into(), previous.span)),
-                ))));
+                ));
             }
             cursor = next;
             if tokens
