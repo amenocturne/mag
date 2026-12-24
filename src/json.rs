@@ -6,7 +6,9 @@ use crate::types::MagType;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-pub(crate) fn json_number_to_i64(number: &serde_json::Number) -> Option<i64> {
+/// The `Int` a JSON number stands for: `3.0` is 3, while a fraction or a number
+/// outside the range of `Int` is none.
+pub fn json_number_to_i64(number: &serde_json::Number) -> Option<i64> {
     number.as_i64().or_else(|| {
         number
             .as_f64()
