@@ -2525,3 +2525,38 @@ fn a_generic_call_inside_its_own_argument_has_type_arguments_of_its_own() {
     assert!(error.contains("expected (List Item), got Int"), "{error}");
     assert!(!error.contains('\0'), "{error}");
 }
+
+#[test]
+fn an_empty_list_takes_its_element_type_from_the_other_branches() {
+    let root = workspace("empty-list-branches");
+    let artifact = compile(
+        r#"
+type Size = None | One(Int) | Unknown
+let sizes: fn(Size) -> Int = |size| => count(match size { case None => [], case One(value) => [value], case Unknown => [] })
+let then_branch = if true then [1] else []
+let else_branch = if true then [] else [1]
+let nested = if true then [[]] else [[1]]
+let elements = [[], [1], []]
+let arms = match Size.One(2) { case None => [], case One(value) => [value, 1], case Unknown => [] }
+artifact {sizes: sizes(Size.One(1)), then_branch: then_branch, else_branch: else_branch, nested: nested, elements: elements, arms: arms}
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({
+            "sizes": 1, "then_branch": [1], "else_branch": [], "nested": [[]],
+            "elements": [[], [1], []], "arms": [2, 1],
+        })
+    );
+
+    for source in [
+        "artifact(if true then [1] else [\"one\"])",
+        "let values = if true then [] else 1\nartifact(values)",
+        "let values = [[], [1], [\"one\"]]\nartifact(values)",
+    ] {
+        let error = compile(source, &root).unwrap_err().to_string();
+        assert!(error.contains("type"), "{source}: {error}");
+    }
+}

@@ -327,12 +327,11 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
             if right == MagType::Never {
                 return Ok(left);
             }
-            compatible_shapes(env, &left, &right).map_err(|_| {
+            common_shape(env, &left, &right).map_err(|_| {
                 MagError::Type(format!(
                     "if branches must return one compatible type, got {left} and {right}"
                 ))
-            })?;
-            Ok(more_determined(left, right))
+            })
         }
         Expr::Construct {
             owner,
@@ -407,8 +406,7 @@ fn infer_list(env: &Env, locals: &[CheckedScope], items: &[Expr]) -> Result<MagT
     let mut first = infer(env, locals, &items[0])?;
     for item in &items[1..] {
         let ty = infer(env, locals, item)?;
-        compatible_shapes(env, &ty, &first).map_err(MagError::Type)?;
-        first = more_determined(ty, first);
+        first = common_shape(env, &ty, &first).map_err(MagError::Type)?;
     }
     Ok(MagType::List(Box::new(first)))
 }
@@ -420,6 +418,46 @@ fn compatible_shapes(env: &Env, actual: &MagType, expected: &MagType) -> Result<
         compatible_with_bindable(env, actual, expected, &mut HashMap::new(), &HashSet::new())
             .map_err(|_| error)
     })
+}
+
+/// The type of a value that is one of `left` and `right`: branches of an `if` or
+/// `match`, or list elements. Either may be the one that says less, such as an
+/// empty list. Fails with the reason `left` is not a `right`.
+fn common_shape(env: &Env, left: &MagType, right: &MagType) -> Result<MagType, String> {
+    compatible_shapes(env, left, right)
+        .map(|()| more_determined(left.clone(), right.clone()))
+        .or_else(|error| {
+            compatible_shapes(env, right, left)
+                .map(|()| more_determined(right.clone(), left.clone()))
+                .map_err(|_| error)
+        })
+}
+
+/// [`common_shape`] for checked values, whose inference variables the other
+/// type can determine.
+fn common_type(env: &Env, left: &MagType, right: &MagType) -> Result<MagType, String> {
+    let covered = |actual: &MagType, expected: &MagType| {
+        let mut substitution = HashMap::new();
+        compatible_static(env, actual, expected, &mut substitution)
+            .map(|()| substitute_fully(expected, &substitution))
+    };
+    covered(left, right).or_else(|error| covered(right, left).map_err(|_| error))
+}
+
+/// Whether a type leaves something for its context to say: an undetermined
+/// type argument, or the element type of an empty list.
+fn leaves_type_open(ty: &MagType) -> bool {
+    match ty {
+        MagType::EmptyList => true,
+        MagType::Var(name) => name.starts_with('\0'),
+        MagType::Named(_, items) | MagType::Product(items) => items.iter().any(leaves_type_open),
+        MagType::List(item) | MagType::Set(item) | MagType::TypeTag(item) => leaves_type_open(item),
+        MagType::Map(key, value) => leaves_type_open(key) || leaves_type_open(value),
+        MagType::Function(params, result) => {
+            params.iter().any(leaves_type_open) || leaves_type_open(result)
+        }
+        _ => false,
+    }
 }
 
 /// Of two compatible types, the one without open inference variables;
@@ -1100,12 +1138,12 @@ fn infer_match(
         if result.as_ref() == Some(&MagType::Never) && body_type != MagType::Never {
             result = Some(body_type);
         } else if let Some(current) = &result {
-            compatible_shapes(env, &body_type, current).map_err(|_| {
+            let shape = common_shape(env, &body_type, current).map_err(|_| {
                 MagError::Type(format!(
                     "match arms must return one compatible type, got {current} and {body_type}"
                 ))
             })?;
-            result = Some(more_determined(body_type, current.clone()));
+            result = Some(shape);
         } else {
             result = Some(body_type);
         }
@@ -3023,12 +3061,13 @@ fn compile_vector(
             compatible_static(env, &value.ty, ty, &mut substitution).map_err(MagError::Type)?;
             item_type = expected_item.map(|ty| substitute(ty, &substitution));
         } else if let Some(current) = &item_type {
-            compatible_static(env, &value.ty, current, &mut HashMap::new()).map_err(|_| {
+            let common = common_type(env, &value.ty, current).map_err(|_| {
                 MagError::Type(format!(
                     "list elements must have one compatible type, got {current} and {}",
                     value.ty
                 ))
             })?;
+            item_type = Some(common);
         } else {
             item_type = Some(value.ty.clone());
         }
@@ -3398,16 +3437,23 @@ fn compile_match(
         let mut arm_scopes = scopes.to_vec();
         arm_scopes.push(arm_scope);
         let arm_expected = result.as_ref().filter(|ty| **ty != MagType::Never);
-        let body = compile_expr(env, &arm_scopes, &arm_expression.body, arm_expected)?;
+        let body = match compile_expr(env, &arm_scopes, &arm_expression.body, arm_expected) {
+            // The arms before may say less than this one: `[]`, then `[1]`.
+            Err(error) if expected.is_none() && arm_expected.is_some_and(leaves_type_open) => {
+                compile_expr(env, &arm_scopes, &arm_expression.body, None).map_err(|_| error)?
+            }
+            body => body?,
+        };
         if result.as_ref() == Some(&MagType::Never) && body.ty != MagType::Never {
             result = Some(body.ty.clone());
         } else if let Some(current) = &result {
-            compatible_static(env, &body.ty, current, &mut HashMap::new()).map_err(|_| {
+            let common = common_type(env, &body.ty, current).map_err(|_| {
                 MagError::Type(format!(
                     "match arms must return one compatible type, got {current} and {}",
                     body.ty
                 ))
             })?;
+            result = Some(common);
         } else {
             result = Some(body.ty.clone());
         }
@@ -3656,15 +3702,12 @@ fn compile_if(
     } else if else_branch.ty == MagType::Never {
         then_branch.ty.clone()
     } else {
-        compatible_static(env, &then_branch.ty, &else_branch.ty, &mut HashMap::new()).map_err(
-            |_| {
-                MagError::Type(format!(
-                    "if branches must return one compatible type, got {} and {}",
-                    then_branch.ty, else_branch.ty
-                ))
-            },
-        )?;
-        else_branch.ty.clone()
+        common_type(env, &then_branch.ty, &else_branch.ty).map_err(|_| {
+            MagError::Type(format!(
+                "if branches must return one compatible type, got {} and {}",
+                then_branch.ty, else_branch.ty
+            ))
+        })?
     };
     Ok(checked(
         ty,
