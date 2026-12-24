@@ -1,10 +1,10 @@
 pub(crate) mod authored;
-pub mod checked;
+mod checked;
 mod checker;
 pub mod diagnostic;
-pub mod env;
+mod env;
 pub mod error;
-pub mod eval;
+mod eval;
 pub mod json;
 pub mod observation;
 pub mod profile;
@@ -105,7 +105,7 @@ pub fn compile(
         options,
     } = request;
     let _fuel = eval::fuel::install(options.limits);
-    let env = Env::new_with_stdlib_source_dir_module_roots_profiler_and_limits(
+    let env = Env::for_program(
         source_dir,
         module_roots.to_vec(),
         profiler.cloned(),
@@ -144,7 +144,7 @@ pub(crate) fn compile_file_observing(
         .map_err(|e| MagError::Eval(format!("cannot read program {}: {e}", path.display())))?;
     drop(phase);
 
-    let mut env = Env::new_with_stdlib_source_dir_module_roots_profiler_and_limits(
+    let mut env = Env::for_program(
         source_dir,
         module_roots.to_vec(),
         profiler.cloned(),

@@ -106,7 +106,7 @@ pub struct JsonValidationError {
 }
 
 impl TypeSchema {
-    pub fn reify(env: &Env, ty: &MagType) -> Result<Self, MagError> {
+    pub(crate) fn reify(env: &Env, ty: &MagType) -> Result<Self, MagError> {
         Self::from_concrete(&crate::types::ConcreteType::resolve(env, ty)?)
     }
 

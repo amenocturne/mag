@@ -6,7 +6,7 @@ use crate::profile::{CompileProfiler, Phase, ProfileTimer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 const FRAME_COLLECTION_THRESHOLD: usize = 1_024;
 
@@ -48,10 +48,7 @@ impl PartialEq for MemoArg {
             (Value::List(left), Value::List(right))
             | (Value::Product(left), Value::Product(right))
             | (Value::Set(left), Value::Set(right)) => Arc::ptr_eq(left, right),
-            (Value::Fields(left), Value::Fields(right))
-            | (Value::ModuleNamespace(left), Value::ModuleNamespace(right)) => {
-                Arc::ptr_eq(left, right)
-            }
+            (Value::Fields(left), Value::Fields(right)) => Arc::ptr_eq(left, right),
             (Value::Map(left), Value::Map(right)) => Arc::ptr_eq(left, right),
             (Value::Fn(left), Value::Fn(right)) => Arc::ptr_eq(left, right),
             (Value::Type(left), Value::Type(right)) => left == right,
@@ -95,7 +92,7 @@ impl Hash for MemoArg {
             Value::List(value) | Value::Product(value) | Value::Set(value) => {
                 Arc::as_ptr(value).hash(state)
             }
-            Value::Fields(value) | Value::ModuleNamespace(value) => Arc::as_ptr(value).hash(state),
+            Value::Fields(value) => Arc::as_ptr(value).hash(state),
             Value::Map(value) => Arc::as_ptr(value).hash(state),
             Value::Fn(value) => Arc::as_ptr(value).hash(state),
             Value::Type(value) => value.hash(state),
@@ -157,7 +154,6 @@ fn capturing_part(value: &Value) -> Option<&Value> {
         | Value::List(_)
         | Value::Product(_)
         | Value::Fields(_)
-        | Value::ModuleNamespace(_)
         | Value::Map(_)
         | Value::Set(_) => Some(value),
         _ => None,
@@ -218,21 +214,17 @@ pub struct BindingMetadata {
     pub ty: Option<crate::types::MagType>,
 }
 
-#[derive(Debug, Clone)]
-pub struct BindingHandle {
-    pub id: BindingId,
-    pub frame: Scope,
-    state: Weak<Mutex<CompilationState>>,
-    profiler: Option<CompileProfiler>,
+/// A binding in the activation that holds its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveBinding {
+    id: BindingId,
+    frame: Scope,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum BindingForce {
     Ready(Value),
-    Initialize {
-        handle: BindingHandle,
-        initializer: Arc<CheckedExpr>,
-    },
+    Initialize(Arc<CheckedExpr>),
 }
 
 /// Where a module's types are named `module.Type`, the program's own types are
@@ -272,27 +264,6 @@ pub struct Env {
     pending_import_collisions: Arc<BTreeMap<String, String>>,
 }
 
-impl Clone for Env {
-    fn clone(&self) -> Self {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            for frame in &self.scopes {
-                *state.frame_roots.entry(*frame).or_default() += 1;
-            }
-        }
-        Self {
-            observer: self.observer.clone(),
-            scopes: self.scopes.clone(),
-            source_dir: self.source_dir.clone(),
-            module_roots: self.module_roots.clone(),
-            module: self.module.clone(),
-            state: self.state.clone(),
-            profiler: self.profiler.clone(),
-            pending_import_collisions: self.pending_import_collisions.clone(),
-        }
-    }
-}
-
 impl Drop for Env {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -311,6 +282,19 @@ impl Default for Env {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn binding_slot(
+    state: &mut CompilationState,
+    binding: ActiveBinding,
+) -> Result<&mut BindingSlot, MagError> {
+    state
+        .frames
+        .get_mut(&binding.frame)
+        .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?
+        .slots
+        .get_mut(&binding.id)
+        .ok_or_else(|| MagError::Unresolved(format!("binding#{}", binding.id.0)))
 }
 
 impl Env {
@@ -385,31 +369,7 @@ impl Env {
         *state.frame_roots.entry(id).or_default() += 1;
         id
     }
-    pub fn new_with_stdlib() -> Self {
-        Self::new()
-    }
-    pub fn new_with_stdlib_and_source_dir(path: &Path) -> Self {
-        Self::new_with_stdlib_source_dir_and_module_roots(path, vec![path.to_path_buf()])
-    }
-    pub fn new_with_stdlib_source_dir_and_module_roots(
-        path: &Path,
-        module_roots: Vec<PathBuf>,
-    ) -> Self {
-        Self::new_with_stdlib_source_dir_module_roots_and_profiler(path, module_roots, None)
-    }
-    pub fn new_with_stdlib_source_dir_module_roots_and_profiler(
-        path: &Path,
-        module_roots: Vec<PathBuf>,
-        profiler: Option<CompileProfiler>,
-    ) -> Self {
-        Self::new_with_stdlib_source_dir_module_roots_profiler_and_limits(
-            path,
-            module_roots,
-            profiler,
-            crate::CompilerLimits::default(),
-        )
-    }
-    pub(crate) fn new_with_stdlib_source_dir_module_roots_profiler_and_limits(
+    pub(crate) fn for_program(
         path: &Path,
         module_roots: Vec<PathBuf>,
         profiler: Option<CompileProfiler>,
@@ -437,9 +397,6 @@ impl Env {
     }
     pub fn module_roots(&self) -> &[PathBuf] {
         &self.module_roots
-    }
-    pub fn module(&self) -> &str {
-        &self.module
     }
     pub fn qualify(&self, local: &str) -> String {
         type_name(&self.module, local)
@@ -577,29 +534,6 @@ impl Env {
             .filter(|id| seen.insert(*id))
             .collect()
     }
-    pub fn lookup_handles(&self, name: &str) -> Vec<BindingHandle> {
-        let mut seen = HashSet::new();
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        self.scopes
-            .iter()
-            .rev()
-            .flat_map(|scope| {
-                let ids = state
-                    .frames
-                    .get(scope)
-                    .and_then(|frame| frame.names.get(name))
-                    .cloned()
-                    .unwrap_or_default();
-                ids.into_iter().map(|id| BindingHandle {
-                    id,
-                    frame: *scope,
-                    state: Arc::downgrade(&self.state),
-                    profiler: self.profiler.clone(),
-                })
-            })
-            .filter(|handle| seen.insert(handle.id))
-            .collect()
-    }
     fn frame_for_binding(&self, id: BindingId) -> Option<Scope> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         self.scopes.iter().rev().find_map(|scope| {
@@ -610,189 +544,74 @@ impl Env {
                 .then_some(*scope)
         })
     }
-    pub fn binding_handle(&self, id: BindingId) -> Result<BindingHandle, MagError> {
+    pub fn active_binding(&self, id: BindingId) -> Result<ActiveBinding, MagError> {
         let frame = self
             .frame_for_binding(id)
             .ok_or_else(|| MagError::Unresolved(format!("binding#{}", id.0)))?;
-        Ok(BindingHandle {
-            id,
-            frame,
-            state: Arc::downgrade(&self.state),
-            profiler: self.profiler.clone(),
-        })
+        Ok(ActiveBinding { id, frame })
     }
 
-    pub(crate) fn profile_force_cycle(handle: &BindingHandle) {
-        if let Some(profiler) = &handle.profiler {
-            profiler.update_counters(|counters| {
-                counters.binding_force_cycles = counters.binding_force_cycles.saturating_add(1);
-            });
-        }
+    pub fn profile_force_cycle(&self) {
+        self.profile_counters(|counters| {
+            counters.binding_force_cycles = counters.binding_force_cycles.saturating_add(1);
+        });
     }
-    pub fn begin_binding_force(&self, id: BindingId) -> Result<BindingForce, MagError> {
-        Self::begin_handle_force(&self.binding_handle(id)?)
-    }
-    pub fn begin_handle_force(handle: &BindingHandle) -> Result<BindingForce, MagError> {
-        let state = handle
-            .state
-            .upgrade()
-            .ok_or_else(|| MagError::Eval("binding program has been dropped".into()))?;
-        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-        let frame = state
-            .frames
-            .get_mut(&handle.frame)
-            .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?;
-        match frame.slots.get_mut(&handle.id) {
-            Some(BindingSlot::Ready(value)) => {
-                if let Some(profiler) = &handle.profiler {
-                    profiler.update_counters(|counters| {
-                        counters.binding_force_ready_hits =
-                            counters.binding_force_ready_hits.saturating_add(1)
-                    });
-                }
-                Ok(BindingForce::Ready(value.clone()))
+
+    /// The value of a binding, or the initializer that the caller evaluates and
+    /// passes the result of to [`Env::end_force`].
+    pub fn begin_force(&self, binding: ActiveBinding) -> Result<BindingForce, MagError> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let slot = binding_slot(&mut state, binding)?;
+        match slot {
+            BindingSlot::Ready(value) => {
+                let value = value.clone();
+                self.profile_counters(|counters| {
+                    counters.binding_force_ready_hits =
+                        counters.binding_force_ready_hits.saturating_add(1);
+                });
+                Ok(BindingForce::Ready(value))
             }
-            Some(slot @ BindingSlot::Uninitialized(_)) => {
-                if let Some(profiler) = &handle.profiler {
-                    profiler.update_counters(|counters| {
-                        counters.binding_force_initializations =
-                            counters.binding_force_initializations.saturating_add(1)
-                    });
-                }
-                let BindingSlot::Uninitialized(initializer) =
-                    std::mem::replace(slot, BindingSlot::Initializing)
-                else {
-                    unreachable!()
-                };
-                Ok(BindingForce::Initialize {
-                    handle: handle.clone(),
-                    initializer,
-                })
+            BindingSlot::Uninitialized(initializer) => {
+                let initializer = initializer.clone();
+                *slot = BindingSlot::Initializing;
+                self.profile_counters(|counters| {
+                    counters.binding_force_initializations =
+                        counters.binding_force_initializations.saturating_add(1);
+                });
+                Ok(BindingForce::Initialize(initializer))
             }
-            Some(BindingSlot::Initializing) => {
-                if let Some(profiler) = &handle.profiler {
-                    profiler.update_counters(|counters| {
-                        counters.binding_force_cycles =
-                            counters.binding_force_cycles.saturating_add(1)
-                    });
-                }
+            BindingSlot::Initializing => {
+                self.profile_force_cycle();
                 Err(MagError::Eval(format!(
                     "binding initialization cycle at binding#{}",
-                    handle.id.0
+                    binding.id.0
                 )))
             }
-            None => Err(MagError::Unresolved(format!("binding#{}", handle.id.0))),
         }
     }
-    pub fn complete_binding_force(&self, id: BindingId, value: Value) -> Result<(), MagError> {
-        let frame = self
-            .frame_for_binding(id)
-            .ok_or_else(|| MagError::Unresolved(format!("binding#{}", id.0)))?;
-        Self::complete_handle_force(
-            &BindingHandle {
-                id,
-                frame,
-                state: Arc::downgrade(&self.state),
-                profiler: self.profiler.clone(),
-            },
-            value,
-        )
-    }
-    pub fn complete_handle_force(handle: &BindingHandle, value: Value) -> Result<(), MagError> {
-        let state = handle
-            .state
-            .upgrade()
-            .ok_or_else(|| MagError::Eval("binding program has been dropped".into()))?;
-        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-        let frame = state
-            .frames
-            .get_mut(&handle.frame)
-            .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?;
-        match frame.slots.get_mut(&handle.id) {
-            Some(slot @ BindingSlot::Initializing) => {
-                *slot = BindingSlot::Ready(value);
-                Ok(())
-            }
-            Some(_) => Err(MagError::Eval(format!(
-                "binding#{} completed outside initialization",
-                handle.id.0
-            ))),
-            None => Err(MagError::Unresolved(format!("binding#{}", handle.id.0))),
-        }
-    }
-    pub fn reset_binding_force(
-        &self,
-        id: BindingId,
-        initializer: Arc<CheckedExpr>,
-    ) -> Result<(), MagError> {
-        let frame = self
-            .frame_for_binding(id)
-            .ok_or_else(|| MagError::Unresolved(format!("binding#{}", id.0)))?;
+
+    /// Ends what [`Env::begin_force`] started: `Ready` with the value, or
+    /// `Uninitialized` again when the initializer failed.
+    pub fn end_force(&self, binding: ActiveBinding, end: BindingSlot) -> Result<(), MagError> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let frame = state
-            .frames
-            .get_mut(&frame)
-            .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?;
-        match frame.slots.get_mut(&id) {
-            Some(slot @ BindingSlot::Initializing) => {
-                *slot = BindingSlot::Uninitialized(initializer);
+        match binding_slot(&mut state, binding)? {
+            slot @ BindingSlot::Initializing => {
+                *slot = end;
                 Ok(())
             }
-            Some(_) => Err(MagError::Eval(format!(
-                "binding#{} reset outside initialization",
-                id.0
+            _ => Err(MagError::Eval(format!(
+                "binding#{} completed outside initialization",
+                binding.id.0
             ))),
-            None => Err(MagError::Unresolved(format!("binding#{}", id.0))),
         }
     }
-    pub fn reset_handle_force(
-        handle: &BindingHandle,
-        initializer: Arc<CheckedExpr>,
-    ) -> Result<(), MagError> {
-        let state = handle
-            .state
-            .upgrade()
-            .ok_or_else(|| MagError::Eval("binding program has been dropped".into()))?;
-        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-        let frame = state
-            .frames
-            .get_mut(&handle.frame)
-            .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?;
-        match frame.slots.get_mut(&handle.id) {
-            Some(slot @ BindingSlot::Initializing) => {
-                *slot = BindingSlot::Uninitialized(initializer);
-                Ok(())
-            }
-            Some(_) => Err(MagError::Eval(format!(
-                "binding#{} reset outside initialization",
-                handle.id.0
-            ))),
-            None => Err(MagError::Unresolved(format!("binding#{}", handle.id.0))),
-        }
-    }
-    pub fn ready_handle(handle: &BindingHandle) -> Result<Value, MagError> {
-        match Self::begin_handle_force(handle)? {
-            BindingForce::Ready(value) => Ok(value),
-            BindingForce::Initialize {
-                handle,
-                initializer,
-            } => {
-                Self::reset_handle_force(&handle, initializer)?;
-                Err(MagError::Eval(format!(
-                    "binding#{} has not been initialized",
-                    handle.id.0
-                )))
-            }
-        }
-    }
+
     pub fn ready_binding(&self, id: BindingId) -> Result<Value, MagError> {
-        match self.begin_binding_force(id)? {
+        let binding = self.active_binding(id)?;
+        match self.begin_force(binding)? {
             BindingForce::Ready(value) => Ok(value),
-            BindingForce::Initialize {
-                handle,
-                initializer,
-            } => {
-                Self::reset_handle_force(&handle, initializer)?;
+            BindingForce::Initialize(initializer) => {
+                self.end_force(binding, BindingSlot::Uninitialized(initializer))?;
                 Err(MagError::Eval(format!(
                     "binding#{} has not been initialized",
                     id.0
@@ -800,6 +619,7 @@ impl Env {
             }
         }
     }
+
     pub fn define(&mut self, name: &str, value: Value) {
         if let Value::TypeDecl(declaration) = &value {
             self.state
@@ -812,20 +632,6 @@ impl Env {
         let ty = crate::checker::value_type(&value);
         let id = self.allocate_binding_id(name, ty);
         self.define_ready(id, name, value);
-    }
-    pub fn define_binding(&mut self, name: &str, value: Value) -> Result<(), MagError> {
-        if let Some(candidate_type) = crate::checker::canonical_value_type(&value) {
-            for existing in self.lookup_candidates(name) {
-                if crate::checker::canonical_value_type(&existing).as_ref() == Some(&candidate_type)
-                {
-                    return Err(MagError::Type(format!(
-                        "duplicate visible overload {name}: {candidate_type}"
-                    )));
-                }
-            }
-        }
-        self.define(name, value);
-        Ok(())
     }
     pub fn lookup_candidates(&self, name: &str) -> Vec<Value> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -942,7 +748,8 @@ impl Env {
         });
         snapshot
     }
-    pub fn live_frame_count(&self) -> usize {
+    #[cfg(test)]
+    fn live_frame_count(&self) -> usize {
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1013,7 +820,7 @@ impl Env {
                     {
                         pending_values.extend(values.iter());
                     }
-                    Value::Fields(values) | Value::ModuleNamespace(values)
+                    Value::Fields(values)
                         if visited_values.insert(Arc::as_ptr(values).cast::<()>()) =>
                     {
                         pending_values.extend(values.values());
@@ -1133,14 +940,6 @@ impl Env {
         });
         cached
     }
-    pub fn module_defs(&self, name: &str) -> Option<BTreeMap<String, Vec<Value>>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .loaded
-            .get(name)
-            .cloned()
-    }
     pub fn begin_module(&self, name: &str) -> Result<(), MagError> {
         let mut m = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = m.loading.iter().position(|x| x == name) {
@@ -1252,7 +1051,12 @@ impl Env {
             })
             .cloned();
         self.profile_counters(|counters| {
-            let name = function.name.as_deref().unwrap_or("<anonymous>").to_owned();
+            let name = function
+                .checked
+                .name
+                .as_deref()
+                .unwrap_or("<anonymous>")
+                .to_owned();
             if cached.is_some() {
                 counters.memoized_call_hits = counters.memoized_call_hits.saturating_add(1);
                 *counters.memoized_call_hits_by_name.entry(name).or_default() += 1;
@@ -1362,10 +1166,6 @@ mod frame_arena_tests {
 
     fn closure(captures: Vec<Scope>) -> Value {
         Value::Fn(Arc::new(FnValue {
-            name: None,
-            type_params: vec![],
-            equality_params: vec![],
-            params: vec![],
             param_types: vec![],
             return_type: crate::types::MagType::Unit,
             checked: Arc::new(crate::checked::CheckedFn {
@@ -1375,7 +1175,6 @@ mod frame_arena_tests {
                 params: vec![],
                 result: crate::types::MagType::Unit,
                 body: Arc::new(crate::checked::CheckedBlock {
-                    frame_layout: vec![],
                     bindings: vec![],
                     expressions: vec![],
                 }),
@@ -1469,19 +1268,5 @@ mod frame_arena_tests {
         assert_eq!(env.collect_frames(std::slice::from_ref(&shared)), 0);
         assert_eq!(env.live_frame_count(), baseline + 1);
         assert_eq!(env.collect_frames(&[]), 1);
-    }
-
-    #[test]
-    fn binding_handles_do_not_keep_a_dropped_program_alive() {
-        let handle = {
-            let mut env = Env::new();
-            env.define("answer", Value::Int(42));
-            env.lookup_handles("answer").pop().unwrap()
-        };
-
-        assert!(matches!(
-            Env::ready_handle(&handle),
-            Err(MagError::Eval(message)) if message == "binding program has been dropped"
-        ));
     }
 }

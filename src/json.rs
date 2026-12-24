@@ -21,7 +21,7 @@ pub fn json_number_to_i64(number: &serde_json::Number) -> Option<i64> {
     })
 }
 
-pub fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Value, MagError> {
+pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Value, MagError> {
     match value {
         Value::Unit => Ok(serde_json::Value::Null),
         Value::Str(v) => Ok(v.clone().into()),
@@ -555,43 +555,15 @@ pub(crate) fn project_json_value(value: &serde_json::Value) -> Value {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RecordDecode {
-    Exact,
-    Projection,
-}
-
-pub fn json_to_typed_value(
-    env: &Env,
-    value: &serde_json::Value,
-    ty: &MagType,
-) -> Result<Value, MagError> {
-    decode_typed_value(env, value, ty, RecordDecode::Exact)
-}
-
-pub(crate) fn project_typed_value(
-    env: &Env,
-    value: &serde_json::Value,
-    ty: &MagType,
-) -> Result<Value, MagError> {
-    decode_typed_value(env, value, ty, RecordDecode::Projection)
-}
-
 fn decode_field_values(
     env: &Env,
     value: &serde_json::Value,
     fields: &BTreeMap<String, MagType>,
-    mode: RecordDecode,
     owner: &MagType,
 ) -> Result<Value, MagError> {
     let object = value
         .as_object()
         .ok_or_else(|| MagError::Type(format!("expected {owner}")))?;
-    if matches!(mode, RecordDecode::Exact) && object.len() != fields.len() {
-        return Err(MagError::Type(format!(
-            "expected exact named fields for {owner}"
-        )));
-    }
     Ok(Value::Fields(Arc::new(
         fields
             .iter()
@@ -599,20 +571,18 @@ fn decode_field_values(
                 let field = object
                     .get(key)
                     .ok_or_else(|| MagError::Type(format!("missing field {key} for {owner}")))?;
-                Ok((
-                    key.clone(),
-                    decode_typed_value(env, field, field_type, mode)?,
-                ))
+                Ok((key.clone(), decode_typed_value(env, field, field_type)?))
             })
             .collect::<Result<BTreeMap<_, _>, MagError>>()?,
     )))
 }
 
-fn decode_typed_value(
+/// Reads JSON data as a value of type `ty`. Fields that a record type doesn't
+/// have are left out.
+pub(crate) fn decode_typed_value(
     env: &Env,
     value: &serde_json::Value,
     ty: &MagType,
-    mode: RecordDecode,
 ) -> Result<Value, MagError> {
     let decoded = match ty {
         MagType::Named(name, args) => {
@@ -637,7 +607,6 @@ fn decode_typed_value(
                             .iter()
                             .map(|(name, field)| (name.clone(), substitute(field, &substitutions)))
                             .collect(),
-                        mode,
                         ty,
                     )?),
                     ty.clone(),
@@ -648,7 +617,6 @@ fn decode_typed_value(
                         env,
                         value,
                         &substitute(&body, &substitutions),
-                        mode,
                     )?),
                     ty.clone(),
                 ),
@@ -686,7 +654,6 @@ fn decode_typed_value(
                                 .get("value")
                                 .ok_or_else(|| MagError::Type("ADT envelope needs value".into()))?,
                             &payload_type,
-                            mode,
                         )?),
                     }
                 }
@@ -702,7 +669,7 @@ fn decode_typed_value(
                 .as_array()
                 .ok_or_else(|| MagError::Type(format!("expected {ty}")))?
                 .iter()
-                .map(|entry| decode_typed_value(env, entry, item, mode))
+                .map(|entry| decode_typed_value(env, entry, item))
                 .collect::<Result<_, _>>()?,
         )),
         MagType::Set(item) => {
@@ -713,7 +680,7 @@ fn decode_typed_value(
                 .ok_or_else(|| MagError::Type(format!("set items must be an array for {ty}")))?;
             let decoded = values
                 .iter()
-                .map(|entry| decode_typed_value(env, entry, item, mode))
+                .map(|entry| decode_typed_value(env, entry, item))
                 .collect::<Result<Vec<_>, _>>()?;
             reject_duplicate_values(env, &decoded, "set item")?;
             Value::Set(Arc::new(decoded))
@@ -726,7 +693,7 @@ fn decode_typed_value(
                 .map(|(key, entry)| {
                     Ok((
                         Value::Str(key.clone()),
-                        decode_typed_value(env, entry, item, mode)?,
+                        decode_typed_value(env, entry, item)?,
                     ))
                 })
                 .collect::<Result<Vec<_>, MagError>>()?,
@@ -748,8 +715,8 @@ fn decode_typed_value(
                                 MagError::Type(format!("map entry must be [key, value] for {ty}"))
                             })?;
                     Ok((
-                        decode_typed_value(env, &pair[0], key, mode)?,
-                        decode_typed_value(env, &pair[1], item, mode)?,
+                        decode_typed_value(env, &pair[0], key)?,
+                        decode_typed_value(env, &pair[1], item)?,
                     ))
                 })
                 .collect::<Result<Vec<_>, MagError>>()?;
@@ -771,7 +738,7 @@ fn decode_typed_value(
                 values
                     .iter()
                     .zip(components)
-                    .map(|(position, component)| decode_typed_value(env, position, component, mode))
+                    .map(|(position, component)| decode_typed_value(env, position, component))
                     .collect::<Result<_, _>>()?,
             ))
         }
@@ -841,14 +808,14 @@ mod tests {
     fn typed_int_accepts_provider_integer_notation_and_rejects_non_ints() {
         let env = Env::new();
         assert!(matches!(
-            json_to_typed_value(&env, &serde_json::json!(1.0), &MagType::Int).unwrap(),
+            decode_typed_value(&env, &serde_json::json!(1.0), &MagType::Int).unwrap(),
             Value::Int(1)
         ));
         for value in [
             serde_json::json!(1.5),
             serde_json::from_str::<serde_json::Value>("9223372036854775808.0").unwrap(),
         ] {
-            assert!(json_to_typed_value(&env, &value, &MagType::Int).is_err());
+            assert!(decode_typed_value(&env, &value, &MagType::Int).is_err());
         }
     }
 
@@ -857,7 +824,7 @@ mod tests {
         let env = env_with_fields("Item", BTreeMap::from([("value".into(), MagType::Int)]));
         let ty = MagType::List(Box::new(MagType::Named("main.Item".into(), vec![])));
         let value = serde_json::json!([{"value": 1.0}]);
-        let decoded = json_to_typed_value(&env, &value, &ty).unwrap();
+        let decoded = decode_typed_value(&env, &value, &ty).unwrap();
         let Value::List(items) = decoded else {
             panic!("expected typed list");
         };
@@ -878,7 +845,7 @@ mod tests {
             (serde_json::json!(true), MagType::String),
             (serde_json::json!({}), MagType::Unit),
         ] {
-            assert!(json_to_typed_value(&env, &value, &ty).is_err());
+            assert!(decode_typed_value(&env, &value, &ty).is_err());
         }
 
         let env = env_with_fields(
@@ -895,7 +862,7 @@ mod tests {
             serde_json::json!([{"enabled":true,"label":7,"marker":null}]),
             serde_json::json!([{"enabled":true,"label":"ok","marker":false}]),
         ] {
-            assert!(json_to_typed_value(&env, &value, &nested).is_err());
+            assert!(decode_typed_value(&env, &value, &nested).is_err());
         }
     }
 
@@ -1007,7 +974,7 @@ mod tests {
         );
 
         let duplicate_map = serde_json::json!({"$mag":"map","entries":[[1,"a"],[1,"b"]]});
-        assert!(json_to_typed_value(
+        assert!(decode_typed_value(
             &env,
             &duplicate_map,
             &MagType::Map(Box::new(MagType::Int), Box::new(MagType::String))
@@ -1015,17 +982,90 @@ mod tests {
         .is_err());
         let duplicate_set = serde_json::json!({"$mag":"set","items":[1,1]});
         assert!(
-            json_to_typed_value(&env, &duplicate_set, &MagType::Set(Box::new(MagType::Int)))
+            decode_typed_value(&env, &duplicate_set, &MagType::Set(Box::new(MagType::Int)))
                 .is_err()
         );
     }
 
     #[test]
-    fn typed_named_fields_reject_extra_fields() {
+    fn fields_that_a_record_type_lacks_are_left_out() {
         let env = env_with_fields("Payload", BTreeMap::from([("value".into(), MagType::Int)]));
         let ty = MagType::Named("main.Payload".into(), vec![]);
+        let decoded =
+            decode_typed_value(&env, &serde_json::json!({"value": 1, "extra": 2}), &ty).unwrap();
+        assert_eq!(
+            value_to_json(&env, &decoded).unwrap(),
+            serde_json::json!({"value": 1})
+        );
+    }
+
+    #[test]
+    fn native_collection_wire_and_schema_agree_recursively() {
+        let env = Env::new();
+        let cases = [
+            (
+                MagType::Map(Box::new(MagType::Int), Box::new(MagType::String)),
+                serde_json::json!({"$mag":"map","entries":[]}),
+            ),
+            (
+                MagType::Map(Box::new(MagType::String), Box::new(MagType::Int)),
+                serde_json::json!({}),
+            ),
+            (
+                MagType::Set(Box::new(MagType::Int)),
+                serde_json::json!({"$mag":"set","items":[]}),
+            ),
+            (
+                MagType::Map(
+                    Box::new(MagType::Set(Box::new(MagType::Int))),
+                    Box::new(MagType::Bool),
+                ),
+                serde_json::json!({"$mag":"map","entries":[[{"$mag":"set","items":[1,2]},true]]}),
+            ),
+        ];
+        for (ty, wire) in cases {
+            let schema = crate::schema::TypeSchema::reify(&env, &ty).unwrap();
+            assert!(schema.validate_json(&wire.to_string()).ok, "{ty}: {wire}");
+            let value = decode_typed_value(&env, &wire, &ty).unwrap();
+            assert_eq!(value_to_json(&env, &value).unwrap(), wire, "{ty}");
+        }
+        for (ty, wire) in [
+            (
+                MagType::Set(Box::new(MagType::Set(Box::new(MagType::Int)))),
+                serde_json::json!({"$mag":"set","items":[{"$mag":"set","items":[1,2]},{"$mag":"set","items":[2,1]}]}),
+            ),
+            (
+                MagType::Map(
+                    Box::new(MagType::Set(Box::new(MagType::Int))),
+                    Box::new(MagType::Bool),
+                ),
+                serde_json::json!({"$mag":"map","entries":[[{"$mag":"set","items":[1,2]},true],[{"$mag":"set","items":[2,1]},false]]}),
+            ),
+            (
+                MagType::Set(Box::new(MagType::Float)),
+                serde_json::json!({"$mag":"set","items":[1,1.0]}),
+            ),
+        ] {
+            assert!(
+                decode_typed_value(&env, &wire, &ty).is_err(),
+                "decoder accepted {wire}"
+            );
+            assert!(
+                !crate::schema::TypeSchema::reify(&env, &ty)
+                    .unwrap()
+                    .validate_json(&wire.to_string())
+                    .ok,
+                "schema accepted {wire}"
+            );
+        }
+        let signed_zeros = serde_json::json!({"$mag":"set","items":[0.0,-0.0]});
+        let ty = MagType::Set(Box::new(MagType::Float));
+        assert!(decode_typed_value(&env, &signed_zeros, &ty).is_ok());
         assert!(
-            json_to_typed_value(&env, &serde_json::json!({"value": 1, "extra": 2}), &ty,).is_err()
+            crate::schema::TypeSchema::reify(&env, &ty)
+                .unwrap()
+                .validate_json(&signed_zeros.to_string())
+                .ok
         );
     }
 }

@@ -1,17 +1,26 @@
 use crate::authored::{Form, Module, TypeDeclaration, TypeDeclarationBody};
 use crate::checked::{
-    BindingId, CheckedBlock, CheckedExpr, CheckedExprKind, ConstructorDecl,
-    ConstructorDeclarationId, FnValue, FrameId, TypeDecl, TypeDeclBody, Value,
+    BindingId, BindingSlot, CheckedBlock, CheckedExpr, CheckedExprKind, ConstructorDecl,
+    ConstructorDeclarationId, FnValue, TypeDecl, TypeDeclBody, Value,
 };
-use crate::env::{BindingForce, BindingHandle, Env};
+use crate::env::{ActiveBinding, BindingForce, Env};
 use crate::error::MagError;
 use crate::profile::Phase;
 use crate::resolver::resolve_workspace_path;
 use crate::types::{ConcreteType, MagType};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+struct ForceEntry {
+    binding: ActiveBinding,
+    name: String,
+    /// Whether the binding is being initialized, and not called.
+    initializing: bool,
+}
+
 thread_local! {
-    static FORCE_STACK: std::cell::RefCell<Vec<(FrameId, BindingId, String, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The bindings under evaluation, for the names in the error about a cycle.
+    static FORCE_STACK: RefCell<Vec<ForceEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 struct ForceStackGuard;
@@ -24,24 +33,26 @@ impl Drop for ForceStackGuard {
     }
 }
 
-fn enter_force(env: &Env, handle: &BindingHandle) -> Result<ForceStackGuard, MagError> {
-    let id = handle.id;
-    let frame = handle.frame;
-    let name = env
-        .binding_metadata(id)
-        .map(|binding| binding.name)
-        .unwrap_or_else(|| format!("binding#{}", id.0));
+fn binding_name(env: &Env, id: BindingId) -> String {
+    env.binding_metadata(id)
+        .map_or_else(|| format!("binding#{}", id.0), |binding| binding.name)
+}
+
+fn enter_force(
+    env: &Env,
+    id: BindingId,
+    binding: ActiveBinding,
+) -> Result<ForceStackGuard, MagError> {
+    let name = binding_name(env, id);
     FORCE_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
         if let Some(start) = stack
             .iter()
-            .position(|(active_frame, active, _, initializing)| {
-                *active_frame == frame && *active == id && *initializing
-            })
+            .position(|entry| entry.binding == binding && entry.initializing)
         {
             let mut cycle = stack[start..]
                 .iter()
-                .map(|(_, _, name, _)| name.clone())
+                .map(|entry| entry.name.clone())
                 .collect::<Vec<_>>();
             cycle.push(name);
             return Err(MagError::Eval(format!(
@@ -49,18 +60,22 @@ fn enter_force(env: &Env, handle: &BindingHandle) -> Result<ForceStackGuard, Mag
                 cycle.join(" -> ")
             )));
         }
-        stack.push((frame, id, name, true));
+        stack.push(ForceEntry {
+            binding,
+            name,
+            initializing: true,
+        });
         Ok(ForceStackGuard)
     })
 }
 
 fn enter_call_binding(env: &Env, id: BindingId) -> Result<ForceStackGuard, MagError> {
-    let handle = env.binding_handle(id)?;
-    let name = env
-        .binding_metadata(id)
-        .map(|binding| binding.name)
-        .unwrap_or_else(|| format!("binding#{}", id.0));
-    FORCE_STACK.with(|stack| stack.borrow_mut().push((handle.frame, id, name, false)));
+    let entry = ForceEntry {
+        binding: env.active_binding(id)?,
+        name: binding_name(env, id),
+        initializing: false,
+    };
+    FORCE_STACK.with(|stack| stack.borrow_mut().push(entry));
     Ok(ForceStackGuard)
 }
 
@@ -330,30 +345,22 @@ fn eval_checked_block(env: &mut Env, block: &CheckedBlock) -> Result<Value, MagE
     Ok(result)
 }
 
-fn force_binding(env: &mut Env, id: crate::checked::BindingId) -> Result<Value, MagError> {
-    let handle = env.binding_handle(id)?;
-    let _force = match enter_force(env, &handle) {
-        Ok(force) => force,
-        Err(error) => {
-            Env::profile_force_cycle(&handle);
-            return Err(error);
-        }
+fn force_binding(env: &mut Env, id: BindingId) -> Result<Value, MagError> {
+    let binding = env.active_binding(id)?;
+    let _force = enter_force(env, id, binding).inspect_err(|_| env.profile_force_cycle())?;
+    let initializer = match env.begin_force(binding)? {
+        BindingForce::Ready(value) => return Ok(value),
+        BindingForce::Initialize(initializer) => initializer,
     };
-    match Env::begin_handle_force(&handle)? {
-        BindingForce::Ready(value) => Ok(value),
-        BindingForce::Initialize {
-            handle,
-            initializer,
-        } => match eval_checked_expr(env, &initializer) {
-            Ok(value) => {
-                Env::complete_handle_force(&handle, value.clone())?;
-                Ok(value)
-            }
-            Err(error) => {
-                Env::reset_handle_force(&handle, initializer)?;
-                Err(error)
-            }
-        },
+    match eval_checked_expr(env, &initializer) {
+        Ok(value) => {
+            env.end_force(binding, BindingSlot::Ready(value.clone()))?;
+            Ok(value)
+        }
+        Err(error) => {
+            env.end_force(binding, BindingSlot::Uninitialized(initializer))?;
+            Err(error)
+        }
     }
 }
 
@@ -475,14 +482,6 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             Ok(with_checked_type(env, value, &expression.ty))
         }
         CheckedExprKind::Function(function) => Ok(Value::Fn(std::sync::Arc::new(FnValue {
-            name: function.name.clone(),
-            type_params: function.type_params.clone(),
-            equality_params: function.equality_params.clone(),
-            params: function
-                .params
-                .iter()
-                .map(|parameter| parameter.name.clone())
-                .collect(),
             param_types: function
                 .params
                 .iter()
@@ -797,16 +796,23 @@ fn apply_with_signature(
             counters.user_function_calls = counters.user_function_calls.saturating_add(1);
             *counters
                 .user_function_calls_by_name
-                .entry(function.name.as_deref().unwrap_or("<anonymous>").to_owned())
+                .entry(
+                    function
+                        .checked
+                        .name
+                        .as_deref()
+                        .unwrap_or("<anonymous>")
+                        .to_owned(),
+                )
                 .or_default() += 1;
         }
     });
     match raw(f) {
         Value::Fn(fun) => {
             let _call_depth = fuel::enter_call()?;
-            if args.len() != fun.params.len() {
+            if args.len() != fun.checked.params.len() {
                 return Err(MagError::Arity {
-                    expected: fun.params.len(),
+                    expected: fun.checked.params.len(),
                     got: args.len(),
                 });
             }
@@ -816,7 +822,7 @@ fn apply_with_signature(
                 }
                 None => crate::checker::check_call(caller, fun, args),
             }
-            .map_err(|error| match &fun.name {
+            .map_err(|error| match &fun.checked.name {
                 Some(name) => MagError::Type(format!("calling {name}: {error}")),
                 None => error,
             })?;
@@ -832,7 +838,13 @@ fn apply_with_signature(
             caller.profile_counters(|counters| {
                 *counters
                     .user_function_executions_by_name
-                    .entry(fun.name.as_deref().unwrap_or("<anonymous>").to_owned())
+                    .entry(
+                        fun.checked
+                            .name
+                            .as_deref()
+                            .unwrap_or("<anonymous>")
+                            .to_owned(),
+                    )
                     .or_default() += 1;
             });
             let mut env = caller.child_for_call(&fun.closure);
@@ -845,7 +857,7 @@ fn apply_with_signature(
                 }
                 let out = eval_checked_block(&mut env, &fun.checked.body)?;
                 validate_value(caller, &out, &expected_return).map_err(|error| {
-                    match &fun.name {
+                    match &fun.checked.name {
                         Some(name) => MagError::Type(format!("returning from {name}: {error}")),
                         None => error,
                     }
@@ -884,27 +896,6 @@ fn apply_with_signature(
         }
         Value::BuiltinFn(name) => builtin(caller, name, args),
         _ => Err(MagError::Eval(format!("cannot call {}", f.type_name()))),
-    }
-}
-
-pub fn apply_named(env: &Env, name: &str, arg: Value) -> Result<Value, MagError> {
-    let matching = env
-        .lookup_candidates(name)
-        .into_iter()
-        .filter(|candidate| match candidate {
-            Value::Fn(function) => {
-                crate::checker::check_call(env, function, std::slice::from_ref(&arg)).is_ok()
-            }
-            Value::BuiltinFn(_) => true,
-            _ => false,
-        })
-        .collect::<Vec<_>>();
-    match matching.as_slice() {
-        [function] => apply(env, function, &[arg]),
-        [] => Err(MagError::Type(format!("no overload {name} matches call"))),
-        _ => Err(MagError::Type(format!(
-            "ambiguous overload {name} for call"
-        ))),
     }
 }
 
@@ -1138,7 +1129,7 @@ fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
         "function_name" => {
             arity(args, 1)?;
             match raw(&args[0]) {
-                Value::Fn(function) => function.name.clone().map(Value::Str).ok_or_else(|| {
+                Value::Fn(function) => function.checked.name.clone().map(Value::Str).ok_or_else(|| {
                     MagError::Eval(
                         "function_name requires a function bound by let; anonymous closures have no authored identity"
                             .into(),
@@ -1294,7 +1285,7 @@ fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
             let value = inputs
                 .get(key)
                 .ok_or_else(|| MagError::Type(format!("host input {key:?} is not present")))?;
-            crate::json::project_typed_value(env, value, &expected.to_mag_type())
+            crate::json::decode_typed_value(env, value, &expected.to_mag_type())
                 .map_err(|error| MagError::Type(format!("host input {key:?}: {error}")))
         }
         "type_evidence" => {
@@ -1449,8 +1440,7 @@ fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
         "value_type_id" => {
             arity(args, 2)?;
             let declared = declared_value_type(&args[1])?;
-            let selected = selected_value_type(env, &args[0], declared)?;
-            Ok(Value::SemanticTypeId(selected.stable_id()))
+            Ok(Value::SemanticTypeId(declared.stable_id()))
         }
         "value_type_evidence" => {
             arity(args, 2)?;
@@ -1459,9 +1449,7 @@ fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
                     "value_type_evidence expects a TypeDescriptor".into(),
                 ));
             };
-            Ok(Value::TypeDescriptor(selected_value_type(
-                env, &args[0], declared,
-            )?))
+            Ok(Value::TypeDescriptor(declared.clone()))
         }
         "pack" => {
             arity(args, 1)?;
@@ -2301,14 +2289,6 @@ fn declared_value_type(value: &Value) -> Result<&ConcreteType, MagError> {
     }
 }
 
-fn selected_value_type(
-    _env: &Env,
-    _value: &Value,
-    declared: &ConcreteType,
-) -> Result<ConcreteType, MagError> {
-    Ok(declared.clone())
-}
-
 /// A module's direct exports by name; `true` marks a type declaration.
 fn direct_module_exports(env: &Env, name: &str) -> Result<BTreeMap<String, bool>, MagError> {
     let resolve_phase = env.profile_phase(Phase::ModuleResolve);
@@ -2605,11 +2585,7 @@ fn eval_imports(
     let mut modules = BTreeMap::new();
     for import in imports {
         if !modules.contains_key(&import.module) {
-            eval_module(env, &import.module)?;
-            let defs = env.module_defs(&import.module).ok_or_else(|| {
-                MagError::Eval(format!("module {} did not enter the cache", import.module))
-            })?;
-            modules.insert(import.module.clone(), defs);
+            modules.insert(import.module.clone(), eval_module(env, &import.module)?);
         }
     }
 
@@ -2708,11 +2684,9 @@ fn eval_imports(
     Ok(())
 }
 
-fn eval_module(env: &mut Env, name: &str) -> Result<Value, MagError> {
+fn eval_module(env: &mut Env, name: &str) -> Result<BTreeMap<String, Vec<Value>>, MagError> {
     if let Some(defs) = env.module_cached(name) {
-        return Ok(Value::ModuleNamespace(std::sync::Arc::new(
-            module_value_map(&defs),
-        )));
+        return Ok(defs);
     }
     env.begin_module(name)?;
     let resolve_phase = env.profile_phase(Phase::ModuleResolve);
@@ -2736,41 +2710,38 @@ fn eval_module(env: &mut Env, name: &str) -> Result<Value, MagError> {
     )?;
     let mut module = env.module_env(name);
     let eval_phase = env.profile_phase(Phase::ModuleEvaluate);
-    let result = eval_program(&mut module, &authored);
+    eval_program(&mut module, &authored)?;
     drop(eval_phase);
-    match result {
-        Ok(_) => {
-            let direct_names = authored
-                .forms
-                .iter()
-                .filter_map(|form| match form {
-                    Form::Type(declaration) if !declaration.name.contains('.') => {
-                        Some(declaration.name.clone())
-                    }
-                    Form::Block(crate::authored::BlockItem::Let { name, .. }) => Some(name.clone()),
-                    _ => None,
-                })
-                .collect::<HashSet<_>>();
-            let defs = module.user_defs(&direct_names);
-            env.finish_module(name, defs.clone());
-            Ok(Value::ModuleNamespace(std::sync::Arc::new(
-                module_value_map(&defs),
-            )))
-        }
-        Err(e) => Err(e),
-    }
-}
-
-fn module_value_map(defs: &BTreeMap<String, Vec<Value>>) -> BTreeMap<String, Value> {
-    defs.iter()
-        .filter_map(|(name, values)| values.first().cloned().map(|value| (name.clone(), value)))
-        .collect()
+    let direct_names = authored
+        .forms
+        .iter()
+        .filter_map(|form| match form {
+            Form::Type(declaration) if !declaration.name.contains('.') => {
+                Some(declaration.name.clone())
+            }
+            Form::Block(crate::authored::BlockItem::Let { name, .. }) => Some(name.clone()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let defs = module.user_defs(&direct_names);
+    env.finish_module(name, defs.clone());
+    Ok(defs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authored::{BlockItem, Expr, Function, Parameter, Type};
 
+    /// The value of a function literal, with what `env` holds captured.
+    fn function(env: &mut Env, function: Function) -> Result<Value, MagError> {
+        let _fuel = fuel::ensure(crate::CompilerLimits::default());
+        let block = [BlockItem::Expr(Expr::Function(function))];
+        let checked = crate::checker::compile_block(env, &block)?;
+        eval_checked_block(env, &checked)
+    }
+
+    /// `fn() -> Int` that returns the binding `name`.
     fn constant_function(
         env: &Env,
         name: &str,
@@ -2780,29 +2751,14 @@ mod tests {
         for (name, value) in closure {
             captured.define(&name, value);
         }
-        let body = vec![crate::authored::BlockItem::Expr(
-            crate::authored::Expr::Name(name.into()),
-        )];
-        let checked = crate::checker::compile_resolved_function(
-            &captured,
-            None,
-            &[],
-            &[],
-            &[],
-            &MagType::Int,
-            &body,
-        )?;
-        let closure = captured.snapshot();
-        Ok(Value::Fn(std::sync::Arc::new(FnValue {
-            name: None,
+        captured.define("Int", Value::Type(MagType::Int));
+        let literal = Function {
             type_params: vec![],
-            equality_params: vec![],
             params: vec![],
-            param_types: vec![],
-            return_type: MagType::Int,
-            checked: std::sync::Arc::new(checked),
-            closure,
-        })))
+            result: Type::Name("Int".into()),
+            body: vec![BlockItem::Expr(Expr::Name(name.into()))],
+        };
+        function(&mut captured, literal)
     }
 
     fn typed_int(value: Value) -> i64 {
@@ -2827,7 +2783,7 @@ mod tests {
 
     #[test]
     fn group_by_defensively_rejects_a_runtime_non_string_key() {
-        let env = Env::new_with_stdlib();
+        let env = Env::new();
         let values = Value::List(std::sync::Arc::new(vec![Value::List(std::sync::Arc::new(
             vec![Value::Int(1)],
         ))]));
@@ -2907,34 +2863,17 @@ mod tests {
 
     #[test]
     fn value_parameters_override_same_named_generic_bindings() {
-        let env = Env::new();
-        let type_params = vec!["T".into()];
-        let params = vec!["T".into()];
-        let param_types = vec![MagType::Var("T".into())];
-        let result = MagType::Var("T".into());
-        let body = vec![crate::authored::BlockItem::Expr(
-            crate::authored::Expr::Name("T".into()),
-        )];
-        let checked = crate::checker::compile_resolved_function(
-            &env,
-            None,
-            &type_params,
-            &params,
-            &param_types,
-            &result,
-            &body,
-        )
-        .unwrap();
-        let function = Value::Fn(std::sync::Arc::new(FnValue {
-            name: None,
-            type_params,
-            equality_params: vec![],
-            params,
-            param_types,
-            return_type: result,
-            checked: std::sync::Arc::new(checked),
-            closure: vec![],
-        }));
+        let mut env = Env::new();
+        let literal = Function {
+            type_params: vec!["T".into()],
+            params: vec![Parameter {
+                name: "T".into(),
+                ty: Type::Name("T".into()),
+            }],
+            result: Type::Name("T".into()),
+            body: vec![BlockItem::Expr(Expr::Name("T".into()))],
+        };
+        let function = function(&mut env, literal).unwrap();
         let _fuel = fuel::install(100);
 
         assert_eq!(
@@ -3012,7 +2951,7 @@ mod tests {
         let module =
             crate::syntax::parse_source(&source, None, crate::syntax::SourceRole::Entry).unwrap();
         // Memoization keeps results of its own.
-        let mut env = Env::new_with_stdlib_source_dir_module_roots_profiler_and_limits(
+        let mut env = Env::for_program(
             std::path::Path::new("."),
             vec![],
             None,

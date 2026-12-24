@@ -36,80 +36,6 @@ fn record_equality_variables(variables: impl IntoIterator<Item = String>) {
     });
 }
 
-#[cfg(test)]
-pub(crate) fn compile_resolved_function(
-    env: &Env,
-    name: Option<&str>,
-    type_params: &[String],
-    params: &[String],
-    param_types: &[MagType],
-    result: &MagType,
-    body: &[BlockItem],
-) -> Result<CheckedFn, MagError> {
-    let mut parameter_scope = CheckedScope::default();
-    if !type_params.is_empty() {
-        Arc::make_mut(&mut parameter_scope).insert(
-            TYPE_BINDER_SCOPE_KEY.into(),
-            vec![CheckedCandidate {
-                id: BindingId(u64::MAX),
-                ty: MagType::Product(type_params.iter().cloned().map(MagType::Var).collect()),
-                generic_binders: vec![],
-                parameter_names: None,
-                contributes_type_vars: true,
-            }],
-        );
-    }
-    let mut checked_params = Vec::with_capacity(params.len());
-    for (parameter_name, ty) in params.iter().zip(param_types) {
-        let id = env.allocate_binding_id(parameter_name, Some(ty.clone()));
-        insert_checked_candidate(
-            env,
-            &[],
-            &mut parameter_scope,
-            parameter_name,
-            CheckedCandidate {
-                id,
-                ty: ty.clone(),
-                generic_binders: vec![],
-                parameter_names: None,
-                contributes_type_vars: false,
-            },
-        )?;
-        checked_params.push(CheckedParam {
-            id,
-            name: parameter_name.clone(),
-            ty: ty.clone(),
-        });
-    }
-    let (checked_body, equality_variables) = with_equality_obligation_scope(|| {
-        compile_block_in(env, &[parameter_scope], body, Some(result), true)
-    })?;
-    let equality_params = type_params
-        .iter()
-        .filter(|parameter| equality_variables.contains(*parameter))
-        .cloned()
-        .collect::<Vec<_>>();
-    let actual = checked_body
-        .expressions
-        .last()
-        .map(|expression| expression.ty.clone())
-        .unwrap_or(MagType::Unit);
-    compatible_static(env, &actual, result, &mut HashMap::new()).map_err(|message| {
-        MagError::Type(format!(
-            "function {}returns {actual}, declared {result}: {message}",
-            name.map(|name| format!("{name} ")).unwrap_or_default()
-        ))
-    })?;
-    Ok(CheckedFn {
-        name: name.map(str::to_owned),
-        type_params: type_params.to_vec(),
-        equality_params,
-        params: checked_params,
-        result: result.clone(),
-        body: Arc::new(checked_body),
-    })
-}
-
 fn direct_let(item: &BlockItem) -> Option<(&str, &Expr)> {
     match item {
         BlockItem::Let { name, value } => Some((name, value)),
@@ -204,16 +130,7 @@ pub fn check_call(
         let expected = substitute(&function.param_types[index], &subst);
         compatible(env, actual, &expected, &mut subst).map_err(MagError::Type)?;
     }
-    validate_equality_requirements(
-        env,
-        &function
-            .equality_params
-            .iter()
-            .cloned()
-            .map(MagType::Var)
-            .collect::<Vec<_>>(),
-        &subst,
-    )?;
+    validate_equality_requirements(env, &function.equality_requirements(), &subst)?;
     Ok((substitute(&function.return_type, &subst), subst))
 }
 
@@ -248,16 +165,7 @@ pub fn check_resolved_call(
     }
     let expected_result = substitute(&function.return_type, &substitution);
     compatible(env, result, &expected_result, &mut substitution).map_err(MagError::Type)?;
-    validate_equality_requirements(
-        env,
-        &function
-            .equality_params
-            .iter()
-            .cloned()
-            .map(MagType::Var)
-            .collect::<Vec<_>>(),
-        &substitution,
-    )?;
+    validate_equality_requirements(env, &function.equality_requirements(), &substitution)?;
     Ok((result.as_ref().clone(), substitution))
 }
 
@@ -307,7 +215,8 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
             }
             _ => {
                 let value = env.lookup(name).ok();
-                if matches!(&value, Some(Value::Fn(function)) if !function.type_params.is_empty()) {
+                if matches!(&value, Some(Value::Fn(function)) if !function.checked.type_params.is_empty())
+                {
                     return Err(InferError::NeedsChecking);
                 }
                 if let Some(ty) = value.and_then(|value| value_type(&value)) {
@@ -567,8 +476,8 @@ fn infer_call(
                 return None;
             };
             Some((
-                function.type_params.is_empty(),
-                function.type_params.clone(),
+                function.checked.type_params.is_empty(),
+                function.checked.type_params.clone(),
                 function.param_types.clone(),
                 function.return_type.clone(),
             ))
@@ -2487,12 +2396,7 @@ fn resolved_binding_requirements(env: &Env, id: BindingId, resolved: &MagType) -
     let mut requirements = env.equality_requirements(id);
     if requirements.is_empty() {
         if let Ok(Value::Fn(function)) = env.ready_binding(id) {
-            requirements = function
-                .equality_params
-                .iter()
-                .cloned()
-                .map(MagType::Var)
-                .collect();
+            requirements = function.equality_requirements();
         }
     }
     if requirements.is_empty() {
@@ -2800,7 +2704,6 @@ fn compile_block_in(
             .saturating_add(bindings.len() as u64);
     });
     Ok(CheckedBlock {
-        frame_layout: bindings.iter().map(|binding| binding.id).collect(),
         bindings,
         expressions: checked_expressions,
     })
@@ -2961,9 +2864,17 @@ fn env_candidates(env: &Env, name: &str) -> Vec<CheckedCandidate> {
                 .and_then(|metadata| metadata.ty)
                 .map(|ty| {
                     let (generic_binders, parameter_names) = match env.ready_binding(id) {
-                        Ok(Value::Fn(function)) => {
-                            (function.type_params.clone(), Some(function.params.clone()))
-                        }
+                        Ok(Value::Fn(function)) => (
+                            function.checked.type_params.clone(),
+                            Some(
+                                function
+                                    .checked
+                                    .params
+                                    .iter()
+                                    .map(|parameter| parameter.name.clone())
+                                    .collect(),
+                            ),
+                        ),
                         _ => (vec![], None),
                     };
                     CheckedCandidate {
@@ -6072,12 +5983,7 @@ fn instantiated_equality_requirements(
     let mut requirements = env.equality_requirements(candidate.id);
     if requirements.is_empty() {
         if let Ok(Value::Fn(function)) = env.ready_binding(candidate.id) {
-            requirements = function
-                .equality_params
-                .iter()
-                .cloned()
-                .map(MagType::Var)
-                .collect();
+            requirements = function.equality_requirements();
         }
     }
     requirements
@@ -6247,7 +6153,7 @@ pub(crate) fn value_type(value: &Value) -> Option<MagType> {
         Value::Product(v) => Some(MagType::Product(
             v.iter().map(value_type).collect::<Option<Vec<_>>>()?,
         )),
-        Value::Fields(_) | Value::ModuleNamespace(_) => None,
+        Value::Fields(_) => None,
         Value::Map(entries) => {
             let (key, value) = entries.first()?;
             Some(MagType::Map(
@@ -6287,6 +6193,7 @@ pub(crate) fn canonical_value_type(value: &Value) -> Option<String> {
     }
     if let Value::Fn(function) = value {
         let substitutions = function
+            .checked
             .type_params
             .iter()
             .enumerate()
@@ -6301,7 +6208,7 @@ pub(crate) fn canonical_value_type(value: &Value) -> Option<String> {
         let result = substitute(&function.return_type, &substitutions);
         return Some(format!(
             "forall[{}].Fn({params})->{result}",
-            function.type_params.len()
+            function.checked.type_params.len()
         ));
     }
     value_type(value).map(|ty| ty.to_string())
@@ -6643,7 +6550,7 @@ mod builtin_signature_tests {
 
     #[test]
     fn every_visible_builtin_has_collision_signatures() {
-        let env = Env::new_with_stdlib();
+        let env = Env::new();
         for &name in BUILTIN_NAMES {
             let signatures = if name == "str" {
                 let representative =
@@ -6679,7 +6586,7 @@ mod builtin_signature_tests {
 
     #[test]
     fn generic_product_components_are_inferred_positionally() {
-        let env = Env::new_with_stdlib();
+        let env = Env::new();
         let actual = MagType::Product(vec![MagType::String, MagType::String]);
         let expected = MagType::Product(vec![MagType::Var("A".into()), MagType::Var("B".into())]);
         let bindable = HashSet::from(["A".into(), "B".into()]);

@@ -131,7 +131,7 @@ impl fmt::Display for SemanticTypeId {
 }
 
 impl ConcreteType {
-    pub fn resolve(env: &Env, ty: &MagType) -> Result<Self, MagError> {
+    pub(crate) fn resolve(env: &Env, ty: &MagType) -> Result<Self, MagError> {
         env.profile_counters(|counters| {
             counters.concrete_type_resolution_requests =
                 counters.concrete_type_resolution_requests.saturating_add(1);

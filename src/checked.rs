@@ -68,7 +68,6 @@ pub struct CheckedMatchArm {
 
 #[derive(Debug, Clone)]
 pub struct CheckedBlock {
-    pub frame_layout: Vec<BindingId>,
     pub bindings: Vec<CheckedBinding>,
     pub expressions: Vec<CheckedExpr>,
 }
@@ -115,14 +114,18 @@ pub type Scope = FrameId;
 
 #[derive(Debug, Clone)]
 pub struct FnValue {
-    pub name: Option<String>,
-    pub type_params: Vec<String>,
-    pub equality_params: Vec<String>,
-    pub params: Vec<String>,
     pub param_types: Vec<MagType>,
     pub return_type: MagType,
     pub checked: Arc<CheckedFn>,
     pub closure: Vec<Scope>,
+}
+
+impl FnValue {
+    /// The type parameters that must support equality.
+    pub fn equality_requirements(&self) -> Vec<MagType> {
+        let parameters = self.checked.equality_params.iter().cloned();
+        parameters.map(MagType::Var).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -154,6 +157,7 @@ pub struct FieldTypes {
 
 impl FieldTypes {
     /// Fields whose declared order is their name order.
+    #[cfg(test)]
     pub fn sorted(types: BTreeMap<String, MagType>) -> Self {
         Self {
             declared_order: types.keys().cloned().collect(),
@@ -190,7 +194,6 @@ pub enum Value {
     /// own trusted type and constructor evidence.
     Product(Arc<Vec<Value>>),
     Fields(Arc<BTreeMap<String, Value>>),
-    ModuleNamespace(Arc<BTreeMap<String, Value>>),
     Map(Arc<Vec<(Value, Value)>>),
     Set(Arc<Vec<Value>>),
     Fn(Arc<FnValue>),
@@ -231,7 +234,6 @@ impl Value {
             Self::List(_) => "list",
             Self::Product(_) => "product",
             Self::Fields(_) => "named-fields",
-            Self::ModuleNamespace(_) => "module-namespace",
             Self::Map(_) => "map",
             Self::Set(_) => "set",
             Self::Fn(_) => "fn",
