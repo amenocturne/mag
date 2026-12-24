@@ -695,37 +695,25 @@ fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError
             _ => false,
         },
         MagType::Named(name, args) => env.type_decl(name).is_some_and(|decl| {
-            let substitutions = decl
-                .params
-                .iter()
-                .cloned()
-                .zip(args.iter().cloned())
-                .collect();
-            match decl.body {
+            let substitution = decl.substitution(args);
+            match &decl.body {
                 TypeDeclBody::Fields(crate::checked::FieldTypes { types: fields, .. }) => {
                     match value {
                         Value::Fields(map) => {
                             map.len() == fields.len()
                                 && fields.iter().all(|(key, field)| {
                                     map.get(key).is_some_and(|value| {
-                                        validate_value(
-                                            env,
-                                            value,
-                                            &crate::checker::substitute(field, &substitutions),
-                                        )
-                                        .is_ok()
+                                        validate_value(env, value, &field.substitute(&substitution))
+                                            .is_ok()
                                     })
                                 })
                         }
                         _ => false,
                     }
                 }
-                TypeDeclBody::TransparentAlias(body) | TypeDeclBody::Alias(body) => validate_value(
-                    env,
-                    value,
-                    &crate::checker::substitute(&body, &substitutions),
-                )
-                .is_ok(),
+                TypeDeclBody::TransparentAlias(body) | TypeDeclBody::Alias(body) => {
+                    validate_value(env, value, &body.substitute(&substitution)).is_ok()
+                }
                 TypeDeclBody::Adt(_) => matches!(
                     value,
                     Value::Adt { owner, .. } if owner == ty

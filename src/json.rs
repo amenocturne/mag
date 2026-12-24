@@ -1,9 +1,8 @@
-use crate::checked::Value;
-use crate::checker::substitute;
+use crate::checked::{FieldTypes, TypeDeclBody, Value};
 use crate::env::Env;
 use crate::error::MagError;
 use crate::types::MagType;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The `Int` a JSON number stands for: `3.0` is 3, while a fraction or a number
@@ -126,7 +125,7 @@ fn map_to_json(
     }
 }
 
-fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.into_iter().map(canonicalize_json).collect())
@@ -200,7 +199,9 @@ fn reject_duplicate_map_keys(env: &Env, entries: &[(Value, Value)]) -> Result<()
     Ok(())
 }
 
-fn json_object<const N: usize>(fields: [(&str, serde_json::Value); N]) -> serde_json::Value {
+pub(crate) fn json_object<const N: usize>(
+    fields: [(&str, serde_json::Value); N],
+) -> serde_json::Value {
     let mut object = serde_json::Map::new();
     for (name, value) in fields {
         object.insert(name.to_owned(), value);
@@ -589,38 +590,29 @@ pub(crate) fn decode_typed_value(
             let decl = env
                 .type_decl(name)
                 .ok_or_else(|| MagError::Type(format!("unknown nominal type {name}")))?;
-            let substitutions: HashMap<_, _> = decl
-                .params
-                .iter()
-                .cloned()
-                .zip(args.iter().cloned())
-                .collect();
+            let substitution = decl.substitution(args);
             match decl.body {
-                crate::checked::TypeDeclBody::Fields(crate::checked::FieldTypes {
-                    types: fields,
-                    ..
-                }) => Value::Typed(
+                TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => Value::Typed(
                     std::sync::Arc::new(decode_field_values(
                         env,
                         value,
                         &fields
                             .iter()
-                            .map(|(name, field)| (name.clone(), substitute(field, &substitutions)))
+                            .map(|(name, field)| (name.clone(), field.substitute(&substitution)))
                             .collect(),
                         ty,
                     )?),
                     ty.clone(),
                 ),
-                crate::checked::TypeDeclBody::TransparentAlias(body)
-                | crate::checked::TypeDeclBody::Alias(body) => Value::Typed(
+                TypeDeclBody::TransparentAlias(body) | TypeDeclBody::Alias(body) => Value::Typed(
                     std::sync::Arc::new(decode_typed_value(
                         env,
                         value,
-                        &substitute(&body, &substitutions),
+                        &body.substitute(&substitution),
                     )?),
                     ty.clone(),
                 ),
-                crate::checked::TypeDeclBody::Adt(constructors) => {
+                TypeDeclBody::Adt(constructors) => {
                     let object = value
                         .as_object()
                         .ok_or_else(|| MagError::Type(format!("expected ADT envelope for {ty}")))?;
@@ -644,7 +636,7 @@ pub(crate) fn decode_typed_value(
                                 "constructor {constructor_name} is not a member of {ty}"
                             ))
                         })?;
-                    let payload_type = substitute(&constructor.payload, &substitutions);
+                    let payload_type = constructor.payload.substitute(&substitution);
                     Value::Adt {
                         owner: ty.clone(),
                         constructor: constructor.id,
@@ -657,7 +649,7 @@ pub(crate) fn decode_typed_value(
                         )?),
                     }
                 }
-                crate::checked::TypeDeclBody::Native => {
+                TypeDeclBody::Native => {
                     return Err(MagError::Type(format!(
                         "native type {name} cannot be decoded as a nominal value"
                     )))
@@ -796,9 +788,7 @@ mod tests {
             Value::TypeDecl(crate::checked::TypeDecl {
                 name: format!("main.{name}"),
                 params: vec![],
-                body: crate::checked::TypeDeclBody::Fields(crate::checked::FieldTypes::sorted(
-                    fields,
-                )),
+                body: TypeDeclBody::Fields(FieldTypes::sorted(fields)),
             }),
         );
         env

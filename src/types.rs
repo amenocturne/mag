@@ -1,5 +1,7 @@
+use crate::checked::{FieldTypes, TypeDeclBody};
 use crate::env::Env;
 use crate::error::MagError;
+use crate::json::json_object;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -29,6 +31,72 @@ pub enum MagType {
     Map(Box<MagType>, Box<MagType>),
     Product(Vec<MagType>),
     Function(Vec<MagType>, Box<MagType>),
+}
+
+impl MagType {
+    /// The types that this one is directly made of.
+    fn parts(&self) -> impl Iterator<Item = &MagType> {
+        let (many, one, other): (&[MagType], Option<&MagType>, Option<&MagType>) = match self {
+            Self::Named(_, items) | Self::Product(items) => (items, None, None),
+            Self::Function(params, result) => (params, Some(result), None),
+            Self::Map(key, value) => (&[], Some(key), Some(value)),
+            Self::List(item) | Self::Set(item) | Self::TypeTag(item) => (&[], Some(item), None),
+            _ => (&[], None, None),
+        };
+        many.iter().chain(one).chain(other)
+    }
+
+    /// Whether this type or one inside it passes `test`.
+    pub(crate) fn any(&self, test: &impl Fn(&MagType) -> bool) -> bool {
+        test(self) || self.parts().any(|part| part.any(test))
+    }
+
+    pub(crate) fn collect_variables(&self, variables: &mut HashSet<String>) {
+        if let Self::Var(name) = self {
+            variables.insert(name.clone());
+        }
+        for part in self.parts() {
+            part.collect_variables(variables);
+        }
+    }
+
+    /// The type with each variable replaced by what `replace` has for its name.
+    pub(crate) fn replace_variables(
+        &self,
+        replace: &mut impl FnMut(&str) -> Option<MagType>,
+    ) -> MagType {
+        let mut boxed = |ty: &MagType| Box::new(ty.replace_variables(replace));
+        match self {
+            Self::List(item) => Self::List(boxed(item)),
+            Self::Set(item) => Self::Set(boxed(item)),
+            Self::TypeTag(item) => Self::TypeTag(boxed(item)),
+            Self::Map(key, value) => Self::Map(boxed(key), boxed(value)),
+            Self::Var(name) => replace(name).unwrap_or_else(|| self.clone()),
+            Self::Named(name, items) => {
+                Self::Named(name.clone(), replace_all_variables(items, replace))
+            }
+            Self::Product(items) => Self::Product(replace_all_variables(items, replace)),
+            Self::Function(params, result) => {
+                let params = replace_all_variables(params, replace);
+                Self::Function(params, Box::new(result.replace_variables(replace)))
+            }
+            _ => self.clone(),
+        }
+    }
+
+    pub(crate) fn substitute(&self, substitution: &HashMap<String, MagType>) -> MagType {
+        self.replace_variables(&mut |name| substitution.get(name).cloned())
+    }
+}
+
+fn replace_all_variables(
+    types: &[MagType],
+    replace: &mut impl FnMut(&str) -> Option<MagType>,
+) -> Vec<MagType> {
+    types
+        .iter()
+        .map(|ty| ty.replace_variables(replace))
+        .collect()
 }
 
 /// The single runtime-safe semantic type representation. Unlike `MagType`,
@@ -139,6 +207,35 @@ impl ConcreteType {
         resolve(env, ty, &mut HashSet::new())
     }
 
+    /// The types that this one is directly made of: type arguments first, then
+    /// what the declaration says.
+    pub(crate) fn parts(&self) -> Vec<&ConcreteType> {
+        match self {
+            Self::Named {
+                arguments, body, ..
+            } => match body {
+                ConcreteNamedBody::Fields { fields } => {
+                    arguments.iter().chain(fields.values()).collect()
+                }
+                ConcreteNamedBody::Alias { ty } => arguments.iter().chain([ty.as_ref()]).collect(),
+            },
+            Self::Adt {
+                arguments,
+                constructors,
+                ..
+            } => {
+                let payloads = constructors.iter().map(|constructor| &constructor.payload);
+                arguments.iter().chain(payloads).collect()
+            }
+            Self::List { item } | Self::Set { item } => vec![item],
+            Self::Map { key, value } => vec![key, value],
+            Self::Product { items } => items.iter().collect(),
+            Self::JsonValue | Self::Unit | Self::Bool | Self::Int | Self::Float | Self::String => {
+                vec![]
+            }
+        }
+    }
+
     pub fn to_mag_type(&self) -> MagType {
         match self {
             Self::JsonValue => MagType::JsonValue,
@@ -230,45 +327,8 @@ impl ConcreteType {
             return Ok(());
         }
         declarations.insert(id, self.clone());
-        match self {
-            Self::Named {
-                arguments, body, ..
-            } => {
-                for argument in arguments {
-                    argument.collect_declarations(declarations)?;
-                }
-                match body {
-                    ConcreteNamedBody::Fields { fields } => {
-                        for field in fields.values() {
-                            field.collect_declarations(declarations)?;
-                        }
-                    }
-                    ConcreteNamedBody::Alias { ty } => ty.collect_declarations(declarations)?,
-                }
-            }
-            Self::Adt {
-                arguments,
-                constructors,
-                ..
-            } => {
-                for argument in arguments {
-                    argument.collect_declarations(declarations)?;
-                }
-                for constructor in constructors {
-                    constructor.payload.collect_declarations(declarations)?;
-                }
-            }
-            Self::List { item } | Self::Set { item } => item.collect_declarations(declarations)?,
-            Self::Map { key, value } => {
-                key.collect_declarations(declarations)?;
-                value.collect_declarations(declarations)?;
-            }
-            Self::Product { items } => {
-                for item in items {
-                    item.collect_declarations(declarations)?;
-                }
-            }
-            Self::JsonValue | Self::Unit | Self::Bool | Self::Int | Self::Float | Self::String => {}
+        for part in self.parts() {
+            part.collect_declarations(declarations)?;
         }
         Ok(())
     }
@@ -403,15 +463,6 @@ impl ConcreteType {
             .iter()
             .any(|handler| handler.accepts_edge_source(self))
     }
-}
-
-fn json_object<const N: usize>(fields: [(&str, serde_json::Value); N]) -> serde_json::Value {
-    serde_json::Value::Object(
-        fields
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect(),
-    )
 }
 
 fn legacy_identity_json(ty: &ConcreteType) -> Option<serde_json::Value> {
@@ -563,17 +614,9 @@ fn resolve(
                     "recursive semantic type {name} is unsupported"
                 )));
             }
-            let substitutions: HashMap<_, _> = decl
-                .params
-                .iter()
-                .cloned()
-                .zip(args.iter().cloned())
-                .collect();
+            let substitution = decl.substitution(args);
             let concrete = match decl.body {
-                crate::checked::TypeDeclBody::Fields(crate::checked::FieldTypes {
-                    types: fields,
-                    ..
-                }) => ConcreteType::Named {
+                TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => ConcreteType::Named {
                     name: name.clone(),
                     arguments,
                     body: ConcreteNamedBody::Fields {
@@ -582,33 +625,23 @@ fn resolve(
                             .map(|(field, ty)| {
                                 Ok((
                                     field.clone(),
-                                    resolve(
-                                        env,
-                                        &crate::checker::substitute(ty, &substitutions),
-                                        resolving,
-                                    )?,
+                                    resolve(env, &ty.substitute(&substitution), resolving)?,
                                 ))
                             })
                             .collect::<Result<_, MagError>>()?,
                     },
                 },
-                crate::checked::TypeDeclBody::TransparentAlias(body) => resolve(
-                    env,
-                    &crate::checker::substitute(&body, &substitutions),
-                    resolving,
-                )?,
-                crate::checked::TypeDeclBody::Alias(body) => ConcreteType::Named {
+                TypeDeclBody::TransparentAlias(body) => {
+                    resolve(env, &body.substitute(&substitution), resolving)?
+                }
+                TypeDeclBody::Alias(body) => ConcreteType::Named {
                     name: name.clone(),
                     arguments,
                     body: ConcreteNamedBody::Alias {
-                        ty: Box::new(resolve(
-                            env,
-                            &crate::checker::substitute(&body, &substitutions),
-                            resolving,
-                        )?),
+                        ty: Box::new(resolve(env, &body.substitute(&substitution), resolving)?),
                     },
                 },
-                crate::checked::TypeDeclBody::Adt(mut constructors) => {
+                TypeDeclBody::Adt(mut constructors) => {
                     constructors.sort_by(|left, right| left.id.name.cmp(&right.id.name));
                     ConcreteType::Adt {
                         name: name.clone(),
@@ -620,10 +653,7 @@ fn resolve(
                                     name: constructor.id.name,
                                     payload: resolve(
                                         env,
-                                        &crate::checker::substitute(
-                                            &constructor.payload,
-                                            &substitutions,
-                                        ),
+                                        &constructor.payload.substitute(&substitution),
                                         resolving,
                                     )?,
                                 })
@@ -631,7 +661,7 @@ fn resolve(
                             .collect::<Result<Vec<_>, MagError>>()?,
                     }
                 }
-                crate::checked::TypeDeclBody::Native => {
+                TypeDeclBody::Native => {
                     return Err(MagError::Type(format!(
                         "native type {} did not lower to its concrete representation",
                         decl.name
@@ -736,9 +766,7 @@ mod tests {
                 Value::TypeDecl(TypeDecl {
                     name: format!("main.{local}"),
                     params: vec![],
-                    body: crate::checked::TypeDeclBody::Fields(crate::checked::FieldTypes::sorted(
-                        fields,
-                    )),
+                    body: TypeDeclBody::Fields(FieldTypes::sorted(fields)),
                 }),
             );
         }

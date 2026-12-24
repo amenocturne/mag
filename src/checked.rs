@@ -120,6 +120,65 @@ pub struct FnValue {
     pub closure: Vec<Scope>,
 }
 
+impl CheckedBlock {
+    /// The type of the value a block returns.
+    pub fn result_type(&self) -> MagType {
+        let returned = self.expressions.last();
+        returned.map_or(MagType::Unit, |expression| expression.ty.clone())
+    }
+}
+
+impl TypeDecl {
+    /// The type parameters, each with the argument it has in a use of the type.
+    pub fn substitution(&self, arguments: &[MagType]) -> HashMap<String, MagType> {
+        let parameters = self.params.iter().cloned();
+        parameters.zip(arguments.iter().cloned()).collect()
+    }
+}
+
+impl CheckedExpr {
+    /// Visits the expressions that this one is directly made of.
+    pub fn for_each_part(&self, visit: &mut dyn FnMut(&CheckedExpr)) {
+        match &self.kind {
+            CheckedExprKind::Unit
+            | CheckedExprKind::Str(_)
+            | CheckedExprKind::Int(_)
+            | CheckedExprKind::Float(_)
+            | CheckedExprKind::Bool(_)
+            | CheckedExprKind::BindingRef(_)
+            | CheckedExprKind::TypeTag(_) => {}
+            CheckedExprKind::Vector(items) => items.iter().for_each(visit),
+            CheckedExprKind::Fields(fields) => fields.iter().for_each(|(_, value)| visit(value)),
+            CheckedExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                visit(condition);
+                visit(then_branch);
+                visit(else_branch);
+            }
+            CheckedExprKind::Field { value, .. }
+            | CheckedExprKind::Ascribe { value, .. }
+            | CheckedExprKind::Construct { payload: value, .. } => visit(value),
+            CheckedExprKind::Match { value, arms } => {
+                visit(value);
+                arms.iter().for_each(|arm| visit(&arm.body));
+            }
+            CheckedExprKind::Call { callee, args, .. } => {
+                visit(callee);
+                args.iter().for_each(visit);
+            }
+            CheckedExprKind::Function(function) => {
+                for binding in &function.body.bindings {
+                    visit(&binding.initializer);
+                }
+                function.body.expressions.iter().for_each(visit);
+            }
+        }
+    }
+}
+
 impl FnValue {
     /// The type parameters that must support equality.
     pub fn equality_requirements(&self) -> Vec<MagType> {
