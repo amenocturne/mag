@@ -3350,6 +3350,21 @@ fn a_function_that_asks_for_a_type_nothing_says_names_the_call() {
 }
 
 #[test]
+fn a_builtin_takes_no_other_value_for_one_of_a_type_parameter() {
+    let root = workspace("builtin-type-parameter");
+    for function in [
+        "fn(Map<String, T>) -> Map<String, T> = |values| => __map_put(values, \"a\", 1)",
+        "fn(Map<String, T>) -> T = |values| => __map_get_or(values, \"a\", 1)",
+        "fn(Set<T>) -> Set<T> = |values| => __set_insert(values, 1)",
+        "fn(T) -> Bool = |value| => (=)(1, value)",
+    ] {
+        let source = format!("let run<T>: {function}\nartifact(1)");
+        let error = compile(&source, &root).unwrap_err().to_string();
+        assert!(error.contains("expected T, got Int"), "{function}: {error}");
+    }
+}
+
+#[test]
 fn nested_constructor_fields_that_end_in_a_lambda_are_checked_once() {
     let root = workspace("nested-lambda-fields");
     // Checking each of these blocks twice at every level would take minutes.

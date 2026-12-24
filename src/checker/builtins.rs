@@ -1,6 +1,6 @@
 //! The builtin functions: their names, types and calls.
 
-use super::compatible::{common_type, compatible, compatible_with_bindable, settle};
+use super::compatible::{common_type, compatible_static, compatible_with_bindable, settle};
 use super::equality::require_equality_admissible;
 use super::function::resulting_lambda;
 use super::messages::written_type;
@@ -160,7 +160,7 @@ pub(super) fn infer_builtin<E: From<MagError>>(
         }
     };
     let fits = |actual: &MagType, expected: &MagType| {
-        compatible(env, actual, expected, &mut HashMap::new()).map_err(MagError::Type)
+        compatible_static(env, actual, expected, &mut HashMap::new()).map_err(MagError::Type)
     };
     let expects = |what: &str, actual: &MagType| {
         MagError::Type(format!("{name} expects {what}, got {actual}"))
