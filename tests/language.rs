@@ -3118,3 +3118,20 @@ artifact {{step: (step: fn(Int) -> Int)(3), from_id: from_id((4: Id)), ids: ids}
     .unwrap();
     assert_eq!(artifact, json!({"step": 6, "from_id": 4, "ids": [1]}));
 }
+
+#[test]
+fn a_type_argument_cannot_contain_itself() {
+    let root = workspace("infinite-type-argument");
+    let error = compile(
+        r#"
+let twin<T>: fn(T) -> (T, T) = |value| => (value, value)
+let repeat<T>: fn(fn(T) -> T) -> Int = |f| => 1
+artifact(repeat(twin))
+        "#,
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("no overload repeat matches"), "{error}");
+    assert!(!error.contains('\0'), "{error}");
+}

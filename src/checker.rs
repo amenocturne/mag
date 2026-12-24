@@ -6366,6 +6366,44 @@ fn compatible_with_bindable(
     compatible_in(env, actual, expected, subst, Some(&active))
 }
 
+/// Binds an inference variable. A type that contains the variable itself would
+/// have no end: `fn(T) -> (T, T)` is no `fn(A) -> A`.
+fn bind_variable(
+    name: &str,
+    ty: &MagType,
+    subst: &mut HashMap<String, MagType>,
+) -> Result<(), String> {
+    if name.starts_with('\0') {
+        let mut target = ty;
+        while let MagType::Var(variable) = target {
+            if variable == name {
+                return Ok(());
+            }
+            // A declared name may be bound to a caller's parameter of that name.
+            let bound = subst.get(variable);
+            let Some(bound) = bound.filter(|_| variable.starts_with('\0')) else {
+                break;
+            };
+            target = bound;
+        }
+        let mut seen = HashSet::new();
+        let mut open = internal_type_variables(target)
+            .into_iter()
+            .collect::<Vec<_>>();
+        while let Some(variable) = open.pop() {
+            if variable == name {
+                return Err(format!("{name} cannot be {ty}, which contains it"));
+            }
+            if let Some(bound) = subst.get(&variable).filter(|_| !seen.contains(&variable)) {
+                open.extend(internal_type_variables(bound));
+            }
+            seen.insert(variable);
+        }
+    }
+    subst.insert(name.to_owned(), ty.clone());
+    Ok(())
+}
+
 fn compatible_in(
     env: &Env,
     actual: &MagType,
@@ -6383,8 +6421,7 @@ fn compatible_in(
                 return compatible_in(env, actual, &bound, subst, bindable)
                     .map_err(|_| format!("{name} was {bound}, got {actual}"));
             }
-            subst.insert(name.clone(), actual.clone());
-            return Ok(());
+            return bind_variable(name, actual, subst);
         }
         if actual == expected {
             return Ok(());
@@ -6397,8 +6434,7 @@ fn compatible_in(
                 return compatible_in(env, &bound, expected, subst, bindable)
                     .map_err(|_| format!("{name} was {bound}, expected {expected}"));
             }
-            subst.insert(name.clone(), expected.clone());
-            return Ok(());
+            return bind_variable(name, expected, subst);
         }
     }
     if matches!(expected, MagType::Var(_)) {
