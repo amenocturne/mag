@@ -4840,16 +4840,14 @@ impl CallSite<'_> {
         &self,
         index: usize,
         substitution: &HashMap<String, MagType>,
-        types: &mut HashMap<usize, Option<MagType>>,
+        types: &mut BTreeMap<usize, Result<MagType, MagError>>,
     ) -> bool {
         let (env, scopes) = self.context;
         let parameter = substitute_fully(&self.params[index], substitution);
         let actual = types.entry(index).or_insert_with(|| {
-            compile_expr(env, scopes, &self.expressions[index], None)
-                .ok()
-                .map(|argument| argument.ty)
+            compile_expr(env, scopes, &self.expressions[index], None).map(|argument| argument.ty)
         });
-        actual.as_ref().is_none_or(|actual| {
+        actual.as_ref().map_or(true, |actual| {
             compatible_with_bindable(
                 env,
                 actual,
@@ -4997,7 +4995,7 @@ struct CallAttempt<'a> {
 
 impl CallAttempt<'_> {
     /// Whether everything known before the lambdas are checked fits.
-    fn may_match(&self, types: &mut HashMap<usize, Option<MagType>>) -> bool {
+    fn may_match(&self, types: &mut BTreeMap<usize, Result<MagType, MagError>>) -> bool {
         let Some(call) = &self.started else {
             return false;
         };
@@ -5035,7 +5033,7 @@ fn choose_before_lambdas(
     };
     let is_generic =
         |attempt: &CallAttempt<'_>| !attempt.origin.candidate.generic_binders.is_empty();
-    let mut types = HashMap::new();
+    let mut types = BTreeMap::new();
     let fits = attempts
         .iter()
         .map(|attempt| attempt.may_match(&mut types))
@@ -5051,6 +5049,10 @@ fn choose_before_lambdas(
         let mut fits = fits.into_iter();
         attempts.retain(|attempt| !(fits.next().unwrap_or(false) && is_generic(attempt)));
         return Ok(());
+    }
+    // An argument without a type of its own is what leaves the overload open.
+    if let Some(error) = types.into_values().find_map(Result::err) {
+        return Err(error);
     }
     let signatures = fitting()
         .map(|attempt| written_type(&attempt.origin.candidate.ty))
