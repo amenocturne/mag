@@ -21,7 +21,7 @@ use crate::env::{BindingForce, BindingSlot, Env};
 use crate::error::MagError;
 use crate::profile::Phase;
 use crate::types::{ConcreteType, MagType};
-use call::apply_with_signature;
+use call::{apply_with_signature, open_call_error};
 use conformance::checked_typed_value;
 use force::{enter_call_binding, enter_force, force_stack_active};
 use imports::eval_imports;
@@ -271,7 +271,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 .iter()
                 .map(|argument| eval_checked_expr(env, argument))
                 .collect::<Result<Vec<_>, _>>()?;
-            let type_bindings = type_bindings
+            let runtime_types = type_bindings
                 .iter()
                 .map(|(name, ty)| (name.clone(), runtime_type(env, ty)))
                 .collect::<BTreeMap<_, _>>();
@@ -287,8 +287,9 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 &function,
                 &args,
                 Some(&resolved_signature),
-                &type_bindings,
-            )?;
+                &runtime_types,
+            )
+            .map_err(|error| open_call_error(env, error, callee, &function, type_bindings))?;
             Ok(with_checked_type(env, value, &expression.ty))
         }
         CheckedExprKind::Function(function) => Ok(Value::Fn(Arc::new(FnValue {
@@ -344,6 +345,10 @@ fn binding_initialization_error(name: &str, error: MagError) -> MagError {
     match error {
         MagError::Type(message) => MagError::Type(format!("initializing {name}: {message}")),
         MagError::Eval(message) => MagError::Eval(format!("initializing {name}: {message}")),
+        MagError::OpenType { variable, within } => MagError::OpenType {
+            variable,
+            within: format!("initializing {name}: {within}"),
+        },
         other => other,
     }
 }

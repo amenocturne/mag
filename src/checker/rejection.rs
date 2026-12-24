@@ -48,7 +48,7 @@ impl CallRejection<'_> {
 
     /// The reason, for a call of `name`.
     fn message(&self, name: &str) -> String {
-        let message = match &self.reason {
+        match &self.reason {
             CallRejectionReason::TypeArguments(error)
             | CallRejectionReason::Holes(error)
             | CallRejectionReason::Equality(error) => error.clone(),
@@ -61,13 +61,7 @@ impl CallRejection<'_> {
                 actual,
                 error,
             } => format!("result expected {expected}, got {actual}: {error}"),
-        };
-        let CallCandidate {
-            instance,
-            candidate,
-            ..
-        } = self.origin;
-        instance.name_variables(candidate, &message)
+        }
     }
 }
 

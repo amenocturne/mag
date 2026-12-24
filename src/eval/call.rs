@@ -5,11 +5,11 @@ use super::conformance::{checked_typed_value, validate_value};
 use super::eval_checked_block;
 use super::fuel;
 use super::values::raw;
-use crate::checked::{FnValue, Value};
+use crate::checked::{CheckedExpr, CheckedExprKind, FnValue, Value};
 use crate::checker;
 use crate::env::{Env, MemoCall};
 use crate::error::MagError;
-use crate::types::MagType;
+use crate::types::{declared_parameter, MagType};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -97,6 +97,15 @@ fn call_function(
             .map_err(|error| named("returning from", error))?;
         checked_typed_value(caller, value, expected_return)
     });
+    let evaluated = evaluated.map_err(|error| match (error, &checked.name) {
+        (MagError::OpenType { variable, within }, Some(name))
+            if within.is_empty() || checked.type_params.contains(&variable) =>
+        {
+            let within = format!("calling {name}: ");
+            MagError::OpenType { variable, within }
+        }
+        (error, _) => error,
+    });
     drop(env);
     if let (Ok(result), Some(call)) = (&evaluated, memo) {
         caller.memoize_call(call, result);
@@ -108,4 +117,42 @@ fn call_function(
         caller.collect_frames(&roots);
     }
     evaluated
+}
+
+/// The error of a call, which names the function if this is the call that left open
+/// the type that was asked for. `types` are the type arguments as the caller has them.
+pub(super) fn open_call_error(
+    env: &Env,
+    error: MagError,
+    callee: &CheckedExpr,
+    function: &Value,
+    types: &BTreeMap<String, MagType>,
+) -> MagError {
+    let (
+        MagError::OpenType { variable, .. },
+        CheckedExprKind::BindingRef(callee),
+        Value::Fn(function),
+    ) = (&error, &callee.kind, raw(function))
+    else {
+        return error;
+    };
+    // One with its declared name is of a function that a builtin was given.
+    if declared_parameter(variable).is_none() {
+        return error;
+    }
+    let is_variable = |ty: &MagType| matches!(ty, MagType::Var(name) if name == variable);
+    let mut open = types.iter().filter(|(_, ty)| ty.any(&is_variable));
+    let (Some((parameter, _)), Some(callee)) = (open.next(), env.binding_metadata(*callee)) else {
+        return error;
+    };
+    let name = callee.name;
+    let written = function.checked.type_params.iter().map(|parameter| {
+        let ty = types.get(parameter);
+        ty.map_or_else(|| "_".into(), checker::written_type)
+    });
+    MagError::Type(format!(
+        "nothing in this call of {name} says its type parameter {parameter}; write {name}<{}>({}) with a type for each _",
+        written.collect::<Vec<_>>().join(", "),
+        if function.param_types.is_empty() { "" } else { "..." },
+    ))
 }

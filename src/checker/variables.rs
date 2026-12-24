@@ -2,7 +2,7 @@
 //! inference makes up, whose names start with `\0`.
 
 use super::names::CheckedCandidate;
-use crate::types::{MagType, UNKNOWN_PREFIX};
+use crate::types::{declared_parameter, MagType, UNKNOWN_PREFIX};
 use std::collections::{HashMap, HashSet};
 
 /// Whether a type leaves something for its context to say: an undetermined
@@ -98,22 +98,14 @@ impl Instance {
     }
 
     pub(super) fn variable(&self, index: usize, binder: &str) -> String {
-        // The last character keeps one name from being a prefix of another, and
-        // says whether it is a variable of an open value.
+        // The last character says whether it is a variable of an open value.
         let end = if binder.starts_with(UNKNOWN_PREFIX) {
             UNKNOWN_PREFIX
         } else {
             '.'
         };
-        let binder = Self::binder(binder).unwrap_or(binder);
+        let binder = declared_parameter(binder).unwrap_or(binder);
         format!("\0use{}.{index}.{binder}{end}", self.0)
-    }
-
-    /// The name a variable's parameter has in the declaration.
-    fn binder(variable: &str) -> Option<&str> {
-        let variable = variable.strip_prefix(['\0', UNKNOWN_PREFIX])?;
-        let mut parts = variable.strip_prefix("use")?.splitn(3, '.');
-        parts.nth(2)?.strip_suffix(['.', UNKNOWN_PREFIX])
     }
 
     /// The type parameters of `candidate` paired with this use's variables.
@@ -124,18 +116,6 @@ impl Instance {
             .enumerate()
             .map(|(index, binder)| (binder.clone(), MagType::Var(self.variable(index, binder))))
             .collect()
-    }
-
-    /// Writes this use's variables under the names their parameters have in
-    /// the declaration.
-    pub(super) fn name_variables(&self, candidate: &CheckedCandidate, message: &str) -> String {
-        candidate
-            .generic_binders
-            .iter()
-            .enumerate()
-            .fold(message.to_owned(), |message, (index, binder)| {
-                message.replace(&self.variable(index, binder), binder)
-            })
     }
 }
 

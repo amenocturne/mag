@@ -428,7 +428,7 @@ fn error_class(error: &MagError) -> &'static str {
         MagError::Syntax(_) => "syntax",
         MagError::Eval(_) => "eval",
         MagError::Budget(_) => "budget",
-        MagError::Type(_) => "type",
+        MagError::Type(_) | MagError::OpenType { .. } => "type",
         MagError::Unresolved(_) => "unresolved",
         MagError::Arity { .. } => "arity",
     }

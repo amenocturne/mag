@@ -23,7 +23,7 @@ pub(super) fn located_error(
 }
 
 /// A type as a program writes it, with `_` for what is not known.
-pub(super) fn written_type(ty: &MagType) -> String {
+pub(crate) fn written_type(ty: &MagType) -> String {
     let list = |types: &[MagType]| {
         types
             .iter()

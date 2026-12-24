@@ -37,6 +37,24 @@ pub enum MagType {
 /// parameter of a program has such a name.
 pub(crate) const UNKNOWN_PREFIX: char = '?';
 
+/// The type parameter that a variable made up for one use of its function stands
+/// for, or that an unknown one stood for: `\0use5.0.T.`.
+pub(crate) fn declared_parameter(variable: &str) -> Option<&str> {
+    let variable = variable.strip_prefix(['\0', UNKNOWN_PREFIX])?;
+    let mut parts = variable.strip_prefix("use")?.splitn(3, '.');
+    parts.nth(2)?.strip_suffix(['.', UNKNOWN_PREFIX])
+}
+
+/// A variable in the text of an error, with `_` for what nothing says.
+fn written_variable(name: &str) -> &str {
+    let is_unknown = name.starts_with(UNKNOWN_PREFIX) || name.ends_with(UNKNOWN_PREFIX);
+    match declared_parameter(name) {
+        Some(parameter) if !is_unknown => parameter,
+        None if !name.starts_with('\0') && !is_unknown => name,
+        _ => "_",
+    }
+}
+
 impl MagType {
     /// The types that this one is directly made of.
     fn parts(&self) -> impl Iterator<Item = &MagType> {
@@ -675,9 +693,10 @@ fn resolve(
             concrete
         }
         MagType::Var(name) => {
-            return Err(MagError::Type(format!(
-                "unresolved type variable {name} cannot enter a concrete descriptor"
-            )))
+            return Err(MagError::OpenType {
+                variable: name.clone(),
+                within: String::new(),
+            })
         }
         MagType::EmptyList => {
             return Err(MagError::Type(
@@ -718,8 +737,7 @@ impl fmt::Display for MagType {
             Self::Int => write!(f, "Int"),
             Self::Float => write!(f, "Float"),
             Self::String => write!(f, "String"),
-            Self::Var(name) if name.starts_with(UNKNOWN_PREFIX) => write!(f, "_"),
-            Self::Var(name) => write!(f, "{name}"),
+            Self::Var(name) => write!(f, "{}", written_variable(name)),
             Self::Named(name, args) if args.is_empty() => write!(f, "{name}"),
             Self::Named(name, args) => write!(f, "({name} {})", join(args)),
             Self::TypeTag(ty) => write!(f, "(TypeTag {ty})"),

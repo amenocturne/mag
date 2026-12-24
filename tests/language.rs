@@ -3308,9 +3308,44 @@ fn the_name_of_a_type_parameter_does_not_matter() {
         )
         .unwrap_err();
         assert!(
-            error.contains("initializing found: unresolved type variable"),
+            error.contains(
+                "nothing in this call of tagged says its type parameter T; write tagged<_>(...)"
+            ),
             "{name}: {error}"
         );
+    }
+}
+
+#[test]
+fn a_function_that_asks_for_a_type_nothing_says_names_the_call() {
+    let root = workspace("asked-types");
+    std::fs::write(
+        root.join("tags.mag"),
+        format!("{OPEN_VALUES}let value_of<A, B>: fn(A) -> Int = |item| => {{\n  let found = tagged<B>(1)\n  found.value\n}}\n"),
+    )
+    .unwrap();
+    let compile = |body: &str| {
+        let source = format!("import tags.{{tagged, value_of}}\nlet maybe<T>: fn(Bool) -> Int = |ask| => if ask then tagged<T>(1).value else 0\nlet returns<T>: fn() -> fn(Int) -> Int = | | => |n| => tagged<T>(n).value\nlet returned = returns()\n{body}");
+        compile(&source, &root).map_err(|error| error.to_string())
+    };
+    for (body, message) in [
+        ("artifact(tagged(1).value)", "nothing in this call of tagged says its type parameter T; write tagged<_>(...)"),
+        ("let found = tagged(1)\nartifact(1)", "initializing found: nothing in this call of tagged says its type parameter T; write tagged<_>(...)"),
+        ("artifact(value_of(\"a\"))", "nothing in this call of value_of says its type parameter B; write value_of<String, _>(...)"),
+        ("artifact(maybe(true))", "nothing in this call of maybe says its type parameter T; write maybe<_>(...)"),
+        ("artifact(returned(1))", "calling tagged: nothing says what the type parameter T is"),
+        ("artifact(map(value_of, [1]))", "calling value_of: nothing says what the type parameter B is"),
+        ("artifact(count(map(tagged, [1])))", "calling tagged: nothing says what the type parameter T is"),
+    ] {
+        let error = compile(body).unwrap_err();
+        assert!(error.contains(message), "{body}: {error}");
+    }
+    // A function that doesn't ask needs no answer.
+    for body in [
+        "artifact(maybe(false))",
+        "artifact(if false then tagged(1).value else 0)",
+    ] {
+        assert_eq!(compile(body), Ok(json!(0)), "{body}");
     }
 }
 

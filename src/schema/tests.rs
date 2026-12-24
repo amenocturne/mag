@@ -143,7 +143,10 @@ fn unresolved_variables_cannot_cross_the_schema_boundary() {
     let error = TypeSchema::reify(&Env::new(), &MagType::Var("T".into()))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("unresolved type variable T"), "{error}");
+    assert!(
+        error.contains("nothing says what the type parameter T is"),
+        "{error}"
+    );
 }
 
 #[test]

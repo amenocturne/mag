@@ -246,9 +246,10 @@ fn mag_diagnostic(error: MagError) -> Diagnostic {
     }
     let (code, stage) = match error {
         MagError::Syntax(_) => unreachable!("handled above"),
-        MagError::Type(_) | MagError::Unresolved(_) | MagError::Arity { .. } => {
-            ("type_error", "typecheck")
-        }
+        MagError::Type(_)
+        | MagError::OpenType { .. }
+        | MagError::Unresolved(_)
+        | MagError::Arity { .. } => ("type_error", "typecheck"),
         MagError::Budget(_) => ("evaluation_budget", "evaluate"),
         MagError::Eval(_) => ("evaluation_error", "evaluate"),
     };

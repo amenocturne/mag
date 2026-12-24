@@ -48,6 +48,7 @@ use constructors::{
 use equality::check_equality_specialization;
 use function::{compile_function, compile_lambda, function_signature};
 use lists::{compile_tuple, compile_vector, infer_list};
+pub(crate) use messages::written_type;
 use names::{
     all_candidates, check_ascribed_overload, compile_symbol, dotted_reference, infer_name,
     mentioned_type_variables, visible_type_variables, CheckedScope, DottedReference,

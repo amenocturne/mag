@@ -155,7 +155,8 @@ fn bind_variable(
         let mut open = inference_variables(target).into_iter().collect::<Vec<_>>();
         while let Some(variable) = open.pop() {
             if variable == name {
-                return Err(format!("{name} cannot be {ty}, which contains it"));
+                let variable = MagType::Var(name.to_owned());
+                return Err(format!("{variable} cannot be {ty}, which contains it"));
             }
             if let Some(bound) = subst.get(&variable).filter(|_| !seen.contains(&variable)) {
                 open.extend(inference_variables(bound));
@@ -182,7 +183,7 @@ pub(super) fn compatible_in(
             if let Some(bound) = subst.get(name) {
                 let bound = bound.clone();
                 return compatible_in(env, actual, &bound, subst, bindable)
-                    .map_err(|_| format!("{name} was {bound}, got {actual}"));
+                    .map_err(|_| format!("{expected} was {bound}, got {actual}"));
             }
             return bind_variable(name, actual, subst);
         }
@@ -192,7 +193,7 @@ pub(super) fn compatible_in(
             if let Some(bound) = subst.get(name) {
                 let bound = bound.clone();
                 return compatible_in(env, &bound, expected, subst, bindable)
-                    .map_err(|_| format!("{name} was {bound}, expected {expected}"));
+                    .map_err(|_| format!("{actual} was {bound}, expected {expected}"));
             }
             return bind_variable(name, expected, subst);
         }
