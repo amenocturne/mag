@@ -1,0 +1,364 @@
+//! Blocks: the bindings of a function body or of a program, and its result.
+
+use super::equality::finalize_block_equality_requirements;
+use super::function::{compile_function, function_signature, needs_context};
+use super::names::{
+    all_candidates, insert_checked_candidate, instantiate_candidate, is_function,
+    visible_type_variables, CheckedCandidate, CheckedScope,
+};
+use super::variables::{has_open_variables, inference_variables, Instance};
+use super::{compile_expr, infer, resolve_checked_types, InferError};
+use crate::authored::{BlockItem, ConstructorArguments, Expr, NamePath};
+use crate::checked::{BindingId, CheckedBinding, CheckedBlock, CheckedExpr};
+use crate::env::Env;
+use crate::error::MagError;
+use crate::types::MagType;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+pub(super) fn block_expr(item: &BlockItem) -> Option<&Expr> {
+    match item {
+        BlockItem::Expr(expression) => Some(expression),
+        BlockItem::Let { .. } => None,
+    }
+}
+
+fn function_parameter_names(expression: &Expr) -> Option<Vec<String>> {
+    match expression {
+        Expr::Function(function) => {
+            let names = function.params.iter().map(|parameter| &parameter.name);
+            Some(names.cloned().collect())
+        }
+        Expr::Lambda(lambda) => {
+            let names = lambda.params.iter().map(|parameter| &parameter.name);
+            Some(names.cloned().collect())
+        }
+        Expr::Ascribe { value, .. } | Expr::Annotate { value, .. } => {
+            function_parameter_names(value)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a source block into typed expressions whose authored references
+/// point at stable binding identities. Evaluation never has to repeat name or
+/// overload resolution.
+pub fn compile_block(env: &Env, expressions: &[BlockItem]) -> Result<CheckedBlock, MagError> {
+    compile_block_in(env, &[], expressions, None, false)
+}
+
+/// `declared` says that `result_expected` is the declared type of a function. A
+/// mismatch is then reported by the caller, as what the function returns.
+pub(super) fn compile_block_in(
+    env: &Env,
+    outer: &[CheckedScope],
+    items: &[BlockItem],
+    result_expected: Option<&MagType>,
+    declared: bool,
+) -> Result<CheckedBlock, MagError> {
+    let lets = items
+        .iter()
+        .filter_map(|item| match item {
+            BlockItem::Let { name, value } => Some(LetItem {
+                name,
+                initializer: value,
+                id: env.allocate_binding_id(name, None),
+            }),
+            BlockItem::Expr(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let (names, mut checked_early) = infer_binding_types(env, outer, &lets)?;
+    let mut scopes = outer.to_vec();
+    scopes.push(names.clone());
+
+    let mut bindings = Vec::with_capacity(lets.len());
+    for LetItem {
+        name,
+        initializer,
+        id,
+    } in lets
+    {
+        let ty = names
+            .bindings
+            .get(name)
+            .and_then(|candidates| candidates.iter().find(|candidate| candidate.id == id))
+            .map(|candidate| &candidate.ty)
+            .ok_or_else(|| MagError::Unresolved(name.into()))?;
+        let checked = if let Expr::Function(function) = initializer {
+            compile_function(env, &scopes, Some(name), function, Some(ty), Some(id))?
+        } else if let Some(checked) = checked_early.remove(&id) {
+            checked
+        } else {
+            compile_expr(env, &scopes, initializer, Some(ty))?
+        };
+        if has_open_variables(ty) {
+            return Err(MagError::Type(format!(
+                "cannot infer the type of {name}: {} has an undetermined type argument; annotate the binding",
+                checked.ty
+            )));
+        }
+        bindings.push(CheckedBinding {
+            id,
+            name: name.into(),
+            ty: ty.clone(),
+            initializer: Arc::new(checked),
+        });
+    }
+    finalize_block_equality_requirements(env, &mut bindings)?;
+
+    let last = items.iter().rposition(|item| block_expr(item).is_some());
+    let mut expressions = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(expression) = block_expr(item) else {
+            continue;
+        };
+        let expected = result_expected.filter(|_| Some(index) == last);
+        let checked = compile_expr(env, &scopes, expression, expected).or_else(|error| {
+            if !declared || expected.is_none() {
+                return Err(error);
+            }
+            compile_expr(env, &scopes, expression, None).map_err(|retry| {
+                if needs_context(&retry) {
+                    error
+                } else {
+                    retry
+                }
+            })
+        })?;
+        expressions.push(checked);
+    }
+    env.profile_counters(|counters| {
+        counters.checked_bindings += bindings.len() as u64;
+    });
+    Ok(CheckedBlock {
+        bindings,
+        expressions,
+    })
+}
+
+/// A binding of a block, before it has a type.
+#[derive(Clone, Copy)]
+struct LetItem<'a> {
+    name: &'a str,
+    initializer: &'a Expr,
+    id: BindingId,
+}
+
+/// The names of a block with their types, and the initializers that had to be
+/// checked to get one.
+///
+/// Function bodies are not visited here: the signatures of all functions are known
+/// before any body is checked. Other initializers are inferred again and again,
+/// until all the bindings they depend on have a type.
+fn infer_binding_types(
+    env: &Env,
+    outer: &[CheckedScope],
+    lets: &[LetItem<'_>],
+) -> Result<(CheckedScope, HashMap<BindingId, CheckedExpr>), MagError> {
+    let mut names = CheckedScope::default();
+    let insert = |names: &mut CheckedScope, item: LetItem<'_>, ty, generic_binders| {
+        let candidate = CheckedCandidate {
+            id: item.id,
+            ty,
+            generic_binders,
+            parameter_names: function_parameter_names(item.initializer),
+        };
+        insert_checked_candidate(env, outer, names, item.name, candidate)
+    };
+    let with_names = |names: &CheckedScope| {
+        let mut scopes = outer.to_vec();
+        scopes.push(names.clone());
+        scopes
+    };
+    let mut pending = Vec::new();
+    for item in lets {
+        if let Expr::Function(function) = item.initializer {
+            let ty = function_signature(env, visible_type_variables(outer), function)?;
+            insert(&mut names, *item, ty, function.type_params.clone())?;
+        } else {
+            pending.push(*item);
+        }
+    }
+    let is_peer = |symbol: &str| lets.iter().any(|item| item.name == symbol);
+    let mut lambda_dependent = Vec::new();
+    let mut checked_early = HashMap::new();
+    while !pending.is_empty() || !lambda_dependent.is_empty() {
+        let mut next = Vec::new();
+        let mut progressed = false;
+        for item in pending {
+            // `scopes` is gone before the insertion, which copies `names` while
+            // anything else holds it.
+            let inferred = {
+                let scopes = with_names(&names);
+                infer_initializer(env, &scopes, item.initializer)
+            };
+            match inferred {
+                Ok(ty) => {
+                    insert(&mut names, item, ty, vec![])?;
+                    progressed = true;
+                }
+                Err(InferError::NeedsChecking) => lambda_dependent.push(item),
+                Err(InferError::Failed(MagError::Unresolved(symbol))) if is_peer(&symbol) => {
+                    next.push(item);
+                }
+                Err(InferError::Failed(error)) => return Err(error),
+            }
+        }
+        pending = next;
+        if !progressed {
+            // Checking an initializer needs the types of all the peers it
+            // names, so the ones inference can type go first.
+            let untyped = || {
+                pending
+                    .iter()
+                    .chain(&lambda_dependent)
+                    .map(|item| item.name)
+            };
+            let untyped_names = untyped().collect::<HashSet<_>>();
+            let ready = lambda_dependent
+                .iter()
+                .position(|item| !names_any(item.initializer, &untyped_names, &mut Vec::new()));
+            let Some(ready) = ready else {
+                let untyped = untyped().collect::<Vec<_>>();
+                return Err(MagError::Type(format!(
+                    "cannot infer recursive strict bindings: {}",
+                    untyped.join(", ")
+                )));
+            };
+            let item = lambda_dependent.remove(ready);
+            let checked = {
+                let scopes = with_names(&names);
+                compile_untyped_initializer(env, &scopes, item.initializer)?
+            };
+            insert(&mut names, item, checked.ty.clone(), vec![])?;
+            checked_early.insert(item.id, checked);
+        }
+    }
+    Ok((names, checked_early))
+}
+
+fn infer_initializer(
+    env: &Env,
+    scopes: &[CheckedScope],
+    initializer: &Expr,
+) -> Result<MagType, InferError> {
+    if let Expr::Name(source) = initializer {
+        // Another name of a generic function is one use of it.
+        if let [candidate] = all_candidates(env, scopes, source).as_slice() {
+            if !candidate.is_concrete() {
+                return Ok(instantiate_candidate(candidate, Instance::fresh()).0);
+            }
+        }
+    }
+    infer(env, scopes, initializer)
+}
+
+/// Checks an initializer that has no type before it is checked.
+fn compile_untyped_initializer(
+    env: &Env,
+    scopes: &[CheckedScope],
+    initializer: &Expr,
+) -> Result<CheckedExpr, MagError> {
+    let mut checked = compile_expr(env, scopes, initializer, None)?;
+    // The value exists once, so no use of it can still settle what its type
+    // leaves open: that keeps the name it has in the declaration of the generic
+    // function. A function gets its type arguments in each call.
+    if !is_function(&checked.ty) {
+        let unknown = inference_variables(&checked.ty)
+            .into_iter()
+            .map(|name| {
+                let binder = Instance::binder(&name).unwrap_or("_").to_owned();
+                (name, MagType::Var(binder))
+            })
+            .collect();
+        resolve_checked_types(&mut checked, &unknown);
+    }
+    Ok(checked)
+}
+
+/// Whether an expression refers to one of `names`; `bound` holds the names bound
+/// inside the expression around the part being read.
+fn names_any<'a>(expr: &'a Expr, names: &HashSet<&str>, bound: &mut Vec<&'a str>) -> bool {
+    fn in_block<'a>(
+        parameters: impl Iterator<Item = &'a str>,
+        body: &'a [BlockItem],
+        names: &HashSet<&str>,
+        bound: &mut Vec<&'a str>,
+    ) -> bool {
+        let outside = bound.len();
+        bound.extend(parameters);
+        bound.extend(body.iter().filter_map(|item| match item {
+            BlockItem::Let { name, .. } => Some(name.as_str()),
+            BlockItem::Expr(_) => None,
+        }));
+        let found = body.iter().any(|item| match item {
+            BlockItem::Let { value, .. } | BlockItem::Expr(value) => names_any(value, names, bound),
+        });
+        bound.truncate(outside);
+        found
+    }
+    let refers = |path: &NamePath, bound: &[&str]| {
+        path.segments()
+            .first()
+            .is_some_and(|name| names.contains(name.as_str()) && !bound.contains(&name.as_str()))
+    };
+    match expr {
+        Expr::Name(path) => refers(path, bound),
+        Expr::Vector(items) | Expr::Tuple(items) => {
+            items.iter().any(|item| names_any(item, names, bound))
+        }
+        Expr::Fields(fields) => fields
+            .iter()
+            .any(|(_, value)| names_any(value, names, bound)),
+        Expr::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => [condition, then_branch, else_branch]
+            .into_iter()
+            .any(|part| names_any(part, names, bound)),
+        Expr::Construct { arguments, .. } => match arguments {
+            ConstructorArguments::Positional(values) => {
+                values.iter().any(|value| names_any(value, names, bound))
+            }
+            ConstructorArguments::Named(fields) => fields
+                .iter()
+                .any(|(_, value)| names_any(value, names, bound)),
+            ConstructorArguments::Bare => false,
+        },
+        Expr::Match { value, arms } => {
+            names_any(value, names, bound)
+                || arms.iter().any(|arm| {
+                    let outside = bound.len();
+                    bound.extend(arm.binding.as_deref());
+                    let found = names_any(&arm.body, names, bound);
+                    bound.truncate(outside);
+                    found
+                })
+        }
+        Expr::Call { callee, args, .. } => {
+            names_any(callee, names, bound) || args.iter().any(|arg| names_any(arg, names, bound))
+        }
+        Expr::Function(function) => in_block(
+            function.params.iter().map(|param| param.name.as_str()),
+            &function.body,
+            names,
+            bound,
+        ),
+        Expr::Lambda(lambda) => in_block(
+            lambda.params.iter().map(|param| param.name.as_str()),
+            &lambda.body,
+            names,
+            bound,
+        ),
+        Expr::Ascribe { value, .. } | Expr::Annotate { value, .. } | Expr::Field { value, .. } => {
+            names_any(value, names, bound)
+        }
+        Expr::Unit
+        | Expr::Str(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::TypeTag(_) => false,
+    }
+}
