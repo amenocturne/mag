@@ -1,12 +1,11 @@
-use crate::checked::{
-    BindingId, BindingSlot, CheckedExpr, FnValue, FrameId, Scope, ScopeFrame, TypeDecl, Value,
-};
+use crate::checked::{BindingId, CheckedExpr, FnValue, FrameId, TypeDecl, Value};
 use crate::error::MagError;
 use crate::profile::{CompileProfiler, Phase, ProfileTimer};
+use crate::types::MagType;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const FRAME_COLLECTION_THRESHOLD: usize = 1_024;
 
@@ -160,12 +159,34 @@ fn capturing_part(value: &Value) -> Option<&Value> {
     }
 }
 
+/// A call of a function, by what decides its result.
 #[derive(Debug, Clone)]
-struct MemoCall {
+pub(crate) struct MemoCall {
     function: Arc<FnValue>,
-    resolved_signature: Option<crate::types::MagType>,
-    type_bindings: BTreeMap<String, crate::types::MagType>,
+    resolved_signature: Option<MagType>,
+    type_bindings: BTreeMap<String, MagType>,
     args: Vec<MemoArg>,
+}
+
+impl MemoCall {
+    /// `None` when an argument is of a kind that is not remembered.
+    pub(crate) fn new(
+        function: &Arc<FnValue>,
+        resolved_signature: Option<&MagType>,
+        type_bindings: &HashMap<String, MagType>,
+        args: &[Value],
+    ) -> Option<Self> {
+        let args = args.iter().map(MemoArg::new).collect::<Option<_>>()?;
+        let bindings = type_bindings.iter();
+        Some(Self {
+            function: function.clone(),
+            resolved_signature: resolved_signature.cloned(),
+            type_bindings: bindings
+                .map(|(name, ty)| (name.clone(), ty.clone()))
+                .collect(),
+            args,
+        })
+    }
 }
 
 impl PartialEq for MemoCall {
@@ -188,6 +209,40 @@ impl Hash for MemoCall {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum BindingSlot {
+    Uninitialized(Arc<CheckedExpr>),
+    Initializing,
+    Ready(Value),
+}
+
+/// The bindings of one activation of a block, a function or a match arm.
+#[derive(Debug, Default)]
+struct ScopeFrame {
+    names: HashMap<String, Vec<BindingId>>,
+    slots: HashMap<BindingId, BindingSlot>,
+}
+
+impl ScopeFrame {
+    /// The values of a name, or `None` when this frame does not declare it.
+    fn ready_values(&self, name: &str) -> Option<Vec<&Value>> {
+        let ids = self.names.get(name)?.iter();
+        let values = ids.filter_map(|id| match self.slots.get(id) {
+            Some(BindingSlot::Ready(value)) => Some(value),
+            _ => None,
+        });
+        Some(values.collect())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ModuleSource {
+    pub(crate) path: PathBuf,
+    pub(crate) text: String,
+    pub(crate) parsed: crate::authored::Module,
+}
+
+/// What all environments of one compilation share.
 #[derive(Debug, Default)]
 struct CompilationState {
     limits: crate::CompilerLimits,
@@ -196,9 +251,10 @@ struct CompilationState {
     frame_allocations_since_collection: usize,
     frame_collection_interval: usize,
     bindings: HashMap<BindingId, BindingMetadata>,
-    equality_requirements: HashMap<BindingId, Vec<crate::types::MagType>>,
+    equality_requirements: HashMap<BindingId, Vec<MagType>>,
     frames: HashMap<FrameId, ScopeFrame>,
     frame_roots: HashMap<FrameId, usize>,
+    module_sources: HashMap<String, Arc<ModuleSource>>,
     loaded: HashMap<String, BTreeMap<String, Vec<Value>>>,
     semantic_types: HashMap<String, TypeDecl>,
     loading: Vec<String>,
@@ -208,17 +264,50 @@ struct CompilationState {
     held: Vec<Value>,
 }
 
+impl CompilationState {
+    fn allocate_frame(&mut self) -> FrameId {
+        let id = FrameId(self.next_frame_id);
+        self.next_frame_id += 1;
+        self.frame_allocations_since_collection += 1;
+        self.frames.insert(id, ScopeFrame::default());
+        self.frame_roots.insert(id, 1);
+        id
+    }
+
+    fn release_frame_root(&mut self, frame: FrameId) {
+        if let Some(count) = self.frame_roots.get_mut(&frame) {
+            *count -= 1;
+            if *count == 0 {
+                self.frame_roots.remove(&frame);
+            }
+        }
+    }
+
+    fn slot(&mut self, binding: ActiveBinding) -> Result<&mut BindingSlot, MagError> {
+        self.frames
+            .get_mut(&binding.frame)
+            .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?
+            .slots
+            .get_mut(&binding.id)
+            .ok_or_else(|| MagError::Unresolved(format!("binding#{}", binding.id.0)))
+    }
+}
+
+fn lock(state: &Mutex<CompilationState>) -> MutexGuard<'_, CompilationState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Debug, Clone)]
 pub struct BindingMetadata {
     pub name: String,
-    pub ty: Option<crate::types::MagType>,
+    pub ty: Option<MagType>,
 }
 
 /// A binding in the activation that holds its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveBinding {
     id: BindingId,
-    frame: Scope,
+    frame: FrameId,
 }
 
 #[derive(Debug)]
@@ -252,7 +341,7 @@ pub(crate) fn inline_payload_name(owner: &str, constructor: &str) -> Option<Stri
 #[derive(Debug)]
 pub struct Env {
     observer: Option<crate::observation::Observer>,
-    scopes: Vec<Scope>,
+    scopes: Vec<FrameId>,
     source_dir: PathBuf,
     module_roots: Vec<PathBuf>,
     module: String,
@@ -266,35 +355,34 @@ pub struct Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = lock(&self.state);
         for frame in &self.scopes {
-            if let Some(count) = state.frame_roots.get_mut(frame) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.frame_roots.remove(frame);
-                }
-            }
+            state.release_frame_root(*frame);
         }
     }
 }
+
+const BUILTIN_GENERIC_TYPES: &[(&str, &[&str])] =
+    &[("List", &["T"]), ("Map", &["K", "V"]), ("Set", &["T"])];
+
+const BUILTIN_TYPES: &[(&str, MagType)] = &[
+    ("Artifact", MagType::Artifact),
+    ("JsonValue", MagType::JsonValue),
+    ("TypeDescriptor", MagType::TypeDescriptor),
+    ("TypeSchema", MagType::TypeSchema),
+    ("SemanticTypeId", MagType::SemanticTypeId),
+    ("PackedValue", MagType::PackedValue),
+    ("Unit", MagType::Unit),
+    ("Bool", MagType::Bool),
+    ("Int", MagType::Int),
+    ("Float", MagType::Float),
+    ("String", MagType::String),
+];
 
 impl Default for Env {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn binding_slot(
-    state: &mut CompilationState,
-    binding: ActiveBinding,
-) -> Result<&mut BindingSlot, MagError> {
-    state
-        .frames
-        .get_mut(&binding.frame)
-        .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?
-        .slots
-        .get_mut(&binding.id)
-        .ok_or_else(|| MagError::Unresolved(format!("binding#{}", binding.id.0)))
 }
 
 impl Env {
@@ -307,6 +395,15 @@ impl Env {
             None,
         )
     }
+
+    /// The names that every module starts with.
+    pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
+        let functions = crate::checker::BUILTIN_NAMES.iter().copied();
+        let generic_types = BUILTIN_GENERIC_TYPES.iter().map(|(name, _)| *name);
+        let types = BUILTIN_TYPES.iter().map(|(name, _)| *name);
+        functions.chain(generic_types).chain(types)
+    }
+
     fn new_in(
         source_dir: &Path,
         module_roots: Vec<PathBuf>,
@@ -314,7 +411,7 @@ impl Env {
         state: Arc<Mutex<CompilationState>>,
         profiler: Option<CompileProfiler>,
     ) -> Self {
-        let root = Self::allocate_frame_in(&state);
+        let root = lock(&state).allocate_frame();
         let mut env = Self {
             observer: None,
             scopes: vec![root],
@@ -328,47 +425,26 @@ impl Env {
         for &name in crate::checker::BUILTIN_NAMES {
             env.define(name, Value::BuiltinFn(name.into()));
         }
-        for (name, params) in [
-            ("List", vec!["T"]),
-            ("Map", vec!["K", "V"]),
-            ("Set", vec!["T"]),
-        ] {
+        for (name, params) in BUILTIN_GENERIC_TYPES {
             env.define(
                 name,
                 Value::TypeDecl(TypeDecl {
                     name: format!("core.{name}"),
-                    params: params.into_iter().map(str::to_owned).collect(),
+                    params: params.iter().map(|&name| name.to_owned()).collect(),
                     body: crate::checked::TypeDeclBody::Native,
                 }),
             );
         }
-        for (name, ty) in [
-            ("Artifact", crate::types::MagType::Artifact),
-            ("JsonValue", crate::types::MagType::JsonValue),
-            ("TypeDescriptor", crate::types::MagType::TypeDescriptor),
-            ("TypeSchema", crate::types::MagType::TypeSchema),
-            ("SemanticTypeId", crate::types::MagType::SemanticTypeId),
-            ("PackedValue", crate::types::MagType::PackedValue),
-            ("Unit", crate::types::MagType::Unit),
-            ("Bool", crate::types::MagType::Bool),
-            ("Int", crate::types::MagType::Int),
-            ("Float", crate::types::MagType::Float),
-            ("String", crate::types::MagType::String),
-        ] {
-            env.define(name, Value::Type(ty));
+        for (name, ty) in BUILTIN_TYPES {
+            env.define(name, Value::Type(ty.clone()));
         }
         env
     }
-    fn allocate_frame_in(state: &Arc<Mutex<CompilationState>>) -> FrameId {
-        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-        let id = FrameId(state.next_frame_id);
-        state.next_frame_id = state.next_frame_id.saturating_add(1);
-        state.frame_allocations_since_collection =
-            state.frame_allocations_since_collection.saturating_add(1);
-        state.frames.insert(id, ScopeFrame::default());
-        *state.frame_roots.entry(id).or_default() += 1;
-        id
+
+    fn state(&self) -> MutexGuard<'_, CompilationState> {
+        lock(&self.state)
     }
+
     pub(crate) fn for_program(
         path: &Path,
         module_roots: Vec<PathBuf>,
@@ -386,93 +462,72 @@ impl Env {
             profiler,
         )
     }
+
     pub(crate) fn compiler_limits(&self) -> crate::CompilerLimits {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .limits
+        self.state().limits
     }
+
     pub fn source_dir(&self) -> &Path {
         &self.source_dir
     }
+
     pub fn module_roots(&self) -> &[PathBuf] {
         &self.module_roots
     }
+
     pub fn qualify(&self, local: &str) -> String {
         type_name(&self.module, local)
     }
+
     pub fn push_scope(&mut self) {
-        self.scopes.push(Self::allocate_frame_in(&self.state));
+        let frame = self.state().allocate_frame();
+        self.scopes.push(frame);
     }
+
     pub fn pop_scope(&mut self) {
         if self.scopes.len() > 1 {
             if let Some(frame) = self.scopes.pop() {
-                self.release_frame_root(frame);
+                self.state().release_frame_root(frame);
             }
         }
     }
-    fn release_frame_root(&self, frame: FrameId) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(count) = state.frame_roots.get_mut(&frame) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                state.frame_roots.remove(&frame);
-            }
-        }
-    }
-    pub fn allocate_binding_id(&self, name: &str, ty: Option<crate::types::MagType>) -> BindingId {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+
+    pub fn allocate_binding_id(&self, name: &str, ty: Option<MagType>) -> BindingId {
+        let mut state = self.state();
         let id = BindingId(state.next_binding_id);
-        state.next_binding_id = state.next_binding_id.saturating_add(1);
-        state.bindings.insert(
-            id,
-            BindingMetadata {
-                name: name.to_owned(),
-                ty,
-            },
-        );
+        state.next_binding_id += 1;
+        let name = name.to_owned();
+        state.bindings.insert(id, BindingMetadata { name, ty });
         id
     }
+
     pub fn binding_metadata(&self, id: BindingId) -> Option<BindingMetadata> {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .bindings
-            .get(&id)
-            .cloned()
+        self.state().bindings.get(&id).cloned()
     }
-    pub fn set_binding_type(&self, id: BindingId, ty: crate::types::MagType) {
-        if let Some(binding) = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .bindings
-            .get_mut(&id)
-        {
+
+    pub fn set_binding_type(&self, id: BindingId, ty: MagType) {
+        if let Some(binding) = self.state().bindings.get_mut(&id) {
             binding.ty = Some(ty);
         }
     }
-    pub(crate) fn set_equality_requirements(
-        &self,
-        id: BindingId,
-        requirements: Vec<crate::types::MagType>,
-    ) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+
+    pub(crate) fn set_equality_requirements(&self, id: BindingId, requirements: Vec<MagType>) {
+        let mut state = self.state();
         if requirements.is_empty() {
             state.equality_requirements.remove(&id);
         } else {
             state.equality_requirements.insert(id, requirements);
         }
     }
-    pub(crate) fn equality_requirements(&self, id: BindingId) -> Vec<crate::types::MagType> {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+
+    pub(crate) fn equality_requirements(&self, id: BindingId) -> Vec<MagType> {
+        self.state()
             .equality_requirements
             .get(&id)
             .cloned()
             .unwrap_or_default()
     }
+
     pub fn declare_binding_slot(
         &mut self,
         id: BindingId,
@@ -483,7 +538,7 @@ impl Env {
             .scopes
             .last()
             .ok_or_else(|| MagError::Eval("binding declaration requires a scope".into()))?;
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state();
         let frame = state
             .frames
             .get_mut(frame)
@@ -500,13 +555,14 @@ impl Env {
             .insert(id, BindingSlot::Uninitialized(initializer));
         drop(state);
         self.profile_counters(|counters| {
-            counters.binding_slots_declared = counters.binding_slots_declared.saturating_add(1);
+            counters.binding_slots_declared += 1;
         });
         Ok(())
     }
+
     pub fn define_ready(&mut self, id: BindingId, name: &str, value: Value) {
         if let Some(frame) = self.scopes.last() {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.state();
             let Some(frame) = state.frames.get_mut(frame) else {
                 return;
             };
@@ -517,57 +573,48 @@ impl Env {
             frame.slots.insert(id, BindingSlot::Ready(value));
         }
     }
+
     pub fn lookup_candidate_ids(&self, name: &str) -> Vec<BindingId> {
         let mut seen = HashSet::new();
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.state();
         self.scopes
             .iter()
             .rev()
-            .flat_map(|scope| {
-                state
-                    .frames
-                    .get(scope)
-                    .and_then(|frame| frame.names.get(name))
-                    .cloned()
-                    .unwrap_or_default()
-            })
+            .filter_map(|scope| state.frames.get(scope)?.names.get(name))
+            .flatten()
+            .copied()
             .filter(|id| seen.insert(*id))
             .collect()
     }
-    fn frame_for_binding(&self, id: BindingId) -> Option<Scope> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        self.scopes.iter().rev().find_map(|scope| {
-            state
-                .frames
-                .get(scope)
-                .is_some_and(|frame| frame.slots.contains_key(&id))
-                .then_some(*scope)
-        })
-    }
+
+    /// The binding in the innermost scope that has it.
     pub fn active_binding(&self, id: BindingId) -> Result<ActiveBinding, MagError> {
-        let frame = self
-            .frame_for_binding(id)
-            .ok_or_else(|| MagError::Unresolved(format!("binding#{}", id.0)))?;
+        let state = self.state();
+        let has_binding = |frame: &&FrameId| {
+            let frame = state.frames.get(frame);
+            frame.is_some_and(|frame| frame.slots.contains_key(&id))
+        };
+        let frame = self.scopes.iter().rev().find(has_binding);
+        let frame = *frame.ok_or_else(|| MagError::Unresolved(format!("binding#{}", id.0)))?;
         Ok(ActiveBinding { id, frame })
     }
 
     pub fn profile_force_cycle(&self) {
         self.profile_counters(|counters| {
-            counters.binding_force_cycles = counters.binding_force_cycles.saturating_add(1);
+            counters.binding_force_cycles += 1;
         });
     }
 
     /// The value of a binding, or the initializer that the caller evaluates and
     /// passes the result of to [`Env::end_force`].
     pub fn begin_force(&self, binding: ActiveBinding) -> Result<BindingForce, MagError> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let slot = binding_slot(&mut state, binding)?;
+        let mut state = self.state();
+        let slot = state.slot(binding)?;
         match slot {
             BindingSlot::Ready(value) => {
                 let value = value.clone();
                 self.profile_counters(|counters| {
-                    counters.binding_force_ready_hits =
-                        counters.binding_force_ready_hits.saturating_add(1);
+                    counters.binding_force_ready_hits += 1;
                 });
                 Ok(BindingForce::Ready(value))
             }
@@ -575,8 +622,7 @@ impl Env {
                 let initializer = initializer.clone();
                 *slot = BindingSlot::Initializing;
                 self.profile_counters(|counters| {
-                    counters.binding_force_initializations =
-                        counters.binding_force_initializations.saturating_add(1);
+                    counters.binding_force_initializations += 1;
                 });
                 Ok(BindingForce::Initialize(initializer))
             }
@@ -593,8 +639,8 @@ impl Env {
     /// Ends what [`Env::begin_force`] started: `Ready` with the value, or
     /// `Uninitialized` again when the initializer failed.
     pub fn end_force(&self, binding: ActiveBinding, end: BindingSlot) -> Result<(), MagError> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        match binding_slot(&mut state, binding)? {
+        let mut state = self.state();
+        match state.slot(binding)? {
             slot @ BindingSlot::Initializing => {
                 *slot = end;
                 Ok(())
@@ -622,9 +668,7 @@ impl Env {
 
     pub fn define(&mut self, name: &str, value: Value) {
         if let Value::TypeDecl(declaration) = &value {
-            self.state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
+            self.state()
                 .semantic_types
                 .entry(declaration.name.clone())
                 .or_insert_with(|| declaration.clone());
@@ -633,85 +677,52 @@ impl Env {
         let id = self.allocate_binding_id(name, ty);
         self.define_ready(id, name, value);
     }
+
     pub fn lookup_candidates(&self, name: &str) -> Vec<Value> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.state();
         self.scopes
             .iter()
             .rev()
-            .flat_map(|scope| {
-                let Some(frame) = state.frames.get(scope) else {
-                    return Vec::new();
-                };
-                frame
-                    .names
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|id| match frame.slots.get(id) {
-                        Some(BindingSlot::Ready(value)) => Some(value.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            })
+            .filter_map(|scope| state.frames.get(scope)?.ready_values(name))
+            .flatten()
+            .cloned()
             .collect()
     }
+
+    /// What a name means in the innermost scope that declares it. A type gives way to
+    /// other values, and functions to the only value that is no function.
     pub fn lookup(&self, name: &str) -> Result<Value, MagError> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let candidates = self
+        let state = self.state();
+        let mut candidates = self
             .scopes
             .iter()
             .rev()
-            .find_map(|scope| {
-                let frame = state.frames.get(scope)?;
-                let values = frame
-                    .names
-                    .get(name)?
-                    .iter()
-                    .filter_map(|id| match frame.slots.get(id) {
-                        Some(BindingSlot::Ready(value)) => Some(value.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                Some(values)
-            })
+            .find_map(|scope| state.frames.get(scope)?.ready_values(name))
             .ok_or_else(|| MagError::Unresolved(name.into()))?;
-        let values = candidates
+        if candidates
             .iter()
-            .filter(|value| !matches!(value, Value::Type(_)))
-            .cloned()
-            .collect::<Vec<_>>();
-        let candidates = if values.is_empty() {
-            candidates
-        } else {
-            values
-        };
-        let data_candidates = candidates
-            .iter()
-            .filter(|value| !matches!(value, Value::Fn(_) | Value::BuiltinFn(_)))
-            .cloned()
-            .collect::<Vec<_>>();
-        if let [value] = data_candidates.as_slice() {
-            return Ok(value.clone());
+            .any(|value| !matches!(value, Value::Type(_)))
+        {
+            candidates.retain(|value| !matches!(value, Value::Type(_)));
         }
+        crate::checker::prefer_only(&mut candidates, |value| {
+            !matches!(value, Value::Fn(_) | Value::BuiltinFn(_))
+        });
         match candidates.as_slice() {
             [] => Err(MagError::Unresolved(name.into())),
-            [value] => Ok(value.clone()),
-            values => Err(MagError::Type(format!(
-                "ambiguous overload {name}; candidates: {}",
-                values
-                    .iter()
-                    .filter_map(crate::checker::value_type)
-                    .map(|ty| ty.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))),
+            [value] => Ok((*value).clone()),
+            values => {
+                let types = values.iter().copied();
+                let types = types.filter_map(crate::checker::value_type);
+                Err(crate::checker::ambiguous_overload(
+                    name,
+                    types.collect::<Vec<_>>().iter(),
+                ))
+            }
         }
     }
-    pub fn lookup_by_type(
-        &self,
-        name: &str,
-        expected: &crate::types::MagType,
-    ) -> Result<Value, MagError> {
+
+    pub fn lookup_by_type(&self, name: &str, expected: &MagType) -> Result<Value, MagError> {
         let matches = self
             .lookup_candidates(name)
             .into_iter()
@@ -727,61 +738,52 @@ impl Env {
             ))),
         }
     }
+
     /// A nominal declaration by its canonical name. The language allows one per
     /// compilation, so scopes play no part.
     pub fn type_decl(&self, canonical: &str) -> Option<TypeDecl> {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .semantic_types
-            .get(canonical)
-            .cloned()
+        self.state().semantic_types.get(canonical).cloned()
     }
 
-    pub fn snapshot(&self) -> Vec<Scope> {
+    pub fn snapshot(&self) -> Vec<FrameId> {
         let snapshot = self.scopes.clone();
         self.profile_counters(|counters| {
-            counters.environment_snapshots = counters.environment_snapshots.saturating_add(1);
-            counters.environment_snapshot_bindings = counters
-                .environment_snapshot_bindings
-                .saturating_add(snapshot.len() as u64);
+            counters.environment_snapshots += 1;
+            counters.environment_snapshot_bindings += snapshot.len() as u64;
         });
         snapshot
     }
+
     #[cfg(test)]
     fn live_frame_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .frames
-            .len()
+        self.state().frames.len()
     }
+
     /// How many results the evaluator holds, for a later [`Env::hold_result`].
     pub(crate) fn held_results(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .held
-            .len()
+        self.state().held.len()
     }
+
     /// Keeps the frames that `result` captured while the evaluator holds it,
     /// and lets go of the results that went into it: those held after the first
     /// `base`. An evaluated argument waiting for the next one is in no frame,
     /// so without this a collection would take the bindings of its closures.
     pub(crate) fn hold_result(&self, base: usize, result: Option<&Value>) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state();
         state.held.truncate(base);
         state.held.extend(result.and_then(capturing_part).cloned());
     }
+
     pub fn frame_collection_due(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.state();
         state.frame_allocations_since_collection
             >= state
                 .frame_collection_interval
                 .max(FRAME_COLLECTION_THRESHOLD)
     }
+
     pub fn collect_frames(&self, extra_values: &[Value]) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state();
         let collection_interval = state
             .frame_collection_interval
             .max(FRAME_COLLECTION_THRESHOLD);
@@ -864,17 +866,17 @@ impl Env {
         };
         reclaimed
     }
+
     /// The environment of a call: a fresh frame on top of the scopes the
     /// function captured.
-    pub fn child_for_call(&self, closure: &[Scope]) -> Self {
+    pub fn child_for_call(&self, closure: &[FrameId]) -> Self {
         let mut scopes = closure.to_vec();
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            for frame in &scopes {
-                *state.frame_roots.entry(*frame).or_default() += 1;
-            }
+        let mut state = self.state();
+        for frame in &scopes {
+            *state.frame_roots.entry(*frame).or_default() += 1;
         }
-        scopes.push(Self::allocate_frame_in(&self.state));
+        scopes.push(state.allocate_frame());
+        drop(state);
         Self {
             observer: self.observer.clone(),
             scopes,
@@ -886,62 +888,47 @@ impl Env {
             pending_import_collisions: self.pending_import_collisions.clone(),
         }
     }
+
     pub(crate) fn set_pending_import_collisions(&mut self, collisions: BTreeMap<String, String>) {
         self.pending_import_collisions = Arc::new(collisions);
     }
+
     /// The import-collision diagnostic for `name` when this module imports a
     /// value under that name and also declares one.
     pub(crate) fn pending_import_collision(&self, name: &str) -> Option<&str> {
         self.pending_import_collisions.get(name).map(String::as_str)
     }
-    pub fn user_defs(&self, direct_names: &HashSet<String>) -> BTreeMap<String, Vec<Value>> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        self.scopes
-            .first()
-            .into_iter()
-            .flat_map(|scope| {
-                let Some(frame) = state.frames.get(scope) else {
-                    return Vec::new();
-                };
-                direct_names
-                    .iter()
-                    .filter_map(|name| {
-                        let ids = frame.names.get(name)?;
-                        let values = ids
-                            .iter()
-                            .filter_map(|id| match frame.slots.get(id) {
-                                Some(BindingSlot::Ready(value))
-                                    if !matches!(value, Value::BuiltinFn(_) | Value::Type(_)) =>
-                                {
-                                    Some(value.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        (!values.is_empty()).then_some((name.clone(), values))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+
+    /// The values of the given names that this module declares.
+    pub fn user_defs(&self, names: &HashSet<String>) -> BTreeMap<String, Vec<Value>> {
+        let state = self.state();
+        let Some(frame) = self.scopes.first().and_then(|root| state.frames.get(root)) else {
+            return BTreeMap::new();
+        };
+        let mut defs = BTreeMap::new();
+        for name in names {
+            let mut values = frame.ready_values(name).unwrap_or_default();
+            values.retain(|value| !matches!(value, Value::BuiltinFn(_) | Value::Type(_)));
+            if !values.is_empty() {
+                defs.insert(name.clone(), values.into_iter().cloned().collect());
+            }
+        }
+        defs
     }
+
     pub fn module_cached(&self, name: &str) -> Option<BTreeMap<String, Vec<Value>>> {
-        let cached = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .loaded
-            .get(name)
-            .cloned();
+        let cached = self.state().loaded.get(name).cloned();
         self.profile_counters(|counters| {
-            counters.module_requests = counters.module_requests.saturating_add(1);
+            counters.module_requests += 1;
             if cached.is_some() {
-                counters.module_cache_hits = counters.module_cache_hits.saturating_add(1);
+                counters.module_cache_hits += 1;
             }
         });
         cached
     }
+
     pub fn begin_module(&self, name: &str) -> Result<(), MagError> {
-        let mut m = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.state();
         if let Some(at) = m.loading.iter().position(|x| x == name) {
             let mut cycle = m.loading[at..].to_vec();
             cycle.push(name.into());
@@ -953,15 +940,17 @@ impl Env {
         m.loading.push(name.into());
         Ok(())
     }
+
     pub fn finish_module(&mut self, name: &str, defs: BTreeMap<String, Vec<Value>>) {
-        let mut m = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.state();
         m.loading.pop();
         m.loaded.insert(name.into(), defs.clone());
         drop(m);
         self.profile_counters(|counters| {
-            counters.modules_loaded = counters.modules_loaded.saturating_add(1);
+            counters.modules_loaded += 1;
         });
     }
+
     pub fn install_module(&mut self, name: &str, defs: BTreeMap<String, Vec<Value>>) {
         for (local, values) in defs {
             for value in values {
@@ -986,7 +975,7 @@ impl Env {
             self.profiler.clone(),
         );
         env.observer = self.observer.clone();
-        if let Ok(inputs) = self.lookup_by_type("inputs", &crate::types::MagType::HostInputs) {
+        if let Ok(inputs) = self.lookup_by_type("inputs", &MagType::HostInputs) {
             env.define("inputs", inputs);
         }
         env
@@ -1007,9 +996,32 @@ impl Env {
         }
     }
 
+    /// A module's file. Every import of the module needs it.
+    pub(crate) fn read_module(&self, name: &str) -> Result<Arc<ModuleSource>, MagError> {
+        if let Some(source) = self.state().module_sources.get(name) {
+            return Ok(source.clone());
+        }
+        let resolve_phase = self.profile_phase(Phase::ModuleResolve);
+        let path = crate::resolver::resolve_module(self.module_roots(), name)?;
+        drop(resolve_phase);
+        let read_phase = self.profile_phase(Phase::ModuleRead);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| MagError::Eval(format!("cannot read module {name}: {error}")))?;
+        drop(read_phase);
+        let parsed = crate::syntax::parse_source(
+            &crate::diagnostic::SourceSnapshot::file(&path, &text),
+            self.profiler.as_ref(),
+            crate::syntax::SourceRole::Module,
+        )?;
+        let source = Arc::new(ModuleSource { path, text, parsed });
+        let mut state = self.state();
+        state.module_sources.insert(name.into(), source.clone());
+        Ok(source)
+    }
+
     pub fn read_file(&self, path: &Path, requested: &str) -> Result<String, MagError> {
         let key = path.to_path_buf();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
         let hit = state.file_reads.contains_key(&key);
         let phase = self.profile_phase(Phase::ModuleRead);
         let result = state.file_reads.entry(key.clone()).or_insert_with(|| {
@@ -1020,48 +1032,25 @@ impl Env {
         drop(state);
         drop(phase);
         self.profile_counters(|counters| {
-            counters.file_read_requests = counters.file_read_requests.saturating_add(1);
+            counters.file_read_requests += 1;
             if hit {
-                counters.file_read_cache_hits = counters.file_read_cache_hits.saturating_add(1);
+                counters.file_read_cache_hits += 1;
             } else {
-                counters.file_read_cache_misses = counters.file_read_cache_misses.saturating_add(1);
+                counters.file_read_cache_misses += 1;
             }
         });
         result
     }
 
-    pub fn memoized_call(
-        &self,
-        function: &Arc<FnValue>,
-        resolved_signature: Option<&crate::types::MagType>,
-        type_bindings: &BTreeMap<String, crate::types::MagType>,
-        args: &[Value],
-    ) -> Option<Value> {
-        let args = args.iter().map(MemoArg::new).collect::<Option<Vec<_>>>()?;
-        let cached = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .memoized_calls
-            .get(&MemoCall {
-                function: function.clone(),
-                resolved_signature: resolved_signature.cloned(),
-                type_bindings: type_bindings.clone(),
-                args,
-            })
-            .cloned();
+    pub(crate) fn memoized_call(&self, call: &MemoCall) -> Option<Value> {
+        let cached = self.state().memoized_calls.get(call).cloned();
         self.profile_counters(|counters| {
-            let name = function
-                .checked
-                .name
-                .as_deref()
-                .unwrap_or("<anonymous>")
-                .to_owned();
+            let name = call.function.profile_name();
             if cached.is_some() {
-                counters.memoized_call_hits = counters.memoized_call_hits.saturating_add(1);
+                counters.memoized_call_hits += 1;
                 *counters.memoized_call_hits_by_name.entry(name).or_default() += 1;
             } else {
-                counters.memoized_call_misses = counters.memoized_call_misses.saturating_add(1);
+                counters.memoized_call_misses += 1;
                 *counters
                     .memoized_call_misses_by_name
                     .entry(name)
@@ -1071,18 +1060,8 @@ impl Env {
         cached
     }
 
-    pub fn memoize_call(
-        &self,
-        function: &Arc<FnValue>,
-        resolved_signature: Option<&crate::types::MagType>,
-        type_bindings: &BTreeMap<String, crate::types::MagType>,
-        args: &[Value],
-        result: &Value,
-    ) {
-        let Some(args) = args.iter().map(MemoArg::new).collect::<Option<Vec<_>>>() else {
-            return;
-        };
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    pub(crate) fn memoize_call(&self, call: MemoCall, result: &Value) {
+        let mut state = self.state();
         let limit = state.limits.memoized_calls;
         if limit == 0 {
             return;
@@ -1092,19 +1071,9 @@ impl Env {
         if state.memoized_calls.len() >= limit {
             state.memoized_calls.clear();
         }
-        state.memoized_calls.insert(
-            MemoCall {
-                function: function.clone(),
-                resolved_signature: resolved_signature.cloned(),
-                type_bindings: type_bindings.clone(),
-                args,
-            },
-            result.clone(),
-        );
+        state.memoized_calls.insert(call, result.clone());
         drop(state);
-        self.profile_counters(|counters| {
-            counters.memoized_call_stores = counters.memoized_call_stores.saturating_add(1);
-        });
+        self.profile_counters(|counters| counters.memoized_call_stores += 1);
     }
 
     pub(crate) fn profile_counters(
@@ -1114,14 +1083,6 @@ impl Env {
         if let Some(profiler) = &self.profiler {
             profiler.update_counters(update);
         }
-    }
-
-    pub(crate) fn profiling_enabled(&self) -> bool {
-        self.profiler.is_some()
-    }
-
-    pub(crate) fn profiler(&self) -> Option<CompileProfiler> {
-        self.profiler.clone()
     }
 
     pub(crate) fn profile_phase(&self, phase: Phase) -> Option<ProfileTimer> {
@@ -1137,7 +1098,7 @@ mod frame_arena_tests {
         super::Value::TypeDecl(super::TypeDecl {
             name: name.into(),
             params: vec![],
-            body: crate::checked::TypeDeclBody::Alias(crate::types::MagType::Int),
+            body: crate::checked::TypeDeclBody::Alias(MagType::Int),
         })
     }
 
@@ -1164,16 +1125,16 @@ mod frame_arena_tests {
 
     use super::*;
 
-    fn closure(captures: Vec<Scope>) -> Value {
+    fn closure(captures: Vec<FrameId>) -> Value {
         Value::Fn(Arc::new(FnValue {
             param_types: vec![],
-            return_type: crate::types::MagType::Unit,
+            return_type: MagType::Unit,
             checked: Arc::new(crate::checked::CheckedFn {
                 name: None,
                 type_params: vec![],
                 equality_params: vec![],
                 params: vec![],
-                result: crate::types::MagType::Unit,
+                result: MagType::Unit,
                 body: Arc::new(crate::checked::CheckedBlock {
                     bindings: vec![],
                     expressions: vec![],

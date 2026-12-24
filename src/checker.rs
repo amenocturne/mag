@@ -152,7 +152,7 @@ fn concrete_first(params: &[MagType]) -> Vec<usize> {
 }
 
 /// Of several matches, keeps the only one that is `preferred`, if it is the only one.
-fn prefer_only<T>(matches: &mut Vec<T>, preferred: impl Fn(&T) -> bool) {
+pub(crate) fn prefer_only<T>(matches: &mut Vec<T>, preferred: impl Fn(&T) -> bool) {
     if matches.iter().filter(|found| preferred(found)).count() == 1 {
         matches.retain(preferred);
     }
@@ -162,7 +162,10 @@ fn is_function(ty: &MagType) -> bool {
     matches!(ty, MagType::Function(_, _))
 }
 
-fn ambiguous_overload<'a>(name: &str, types: impl Iterator<Item = &'a MagType>) -> MagError {
+pub(crate) fn ambiguous_overload<'a>(
+    name: &str,
+    types: impl Iterator<Item = &'a MagType>,
+) -> MagError {
     MagError::Type(format!(
         "ambiguous overload {name}; candidates: {}",
         types
@@ -2170,9 +2173,7 @@ fn compile_block_in(
         expressions.push(checked);
     }
     env.profile_counters(|counters| {
-        counters.checked_bindings = counters
-            .checked_bindings
-            .saturating_add(bindings.len() as u64);
+        counters.checked_bindings += bindings.len() as u64;
     });
     Ok(CheckedBlock {
         bindings,
@@ -2590,7 +2591,7 @@ fn compile_expr(
     }
     check_equality_specialization(env, &value, expected.unwrap_or(&value.ty), &HashMap::new())?;
     env.profile_counters(|counters| {
-        counters.checked_expressions = counters.checked_expressions.saturating_add(1);
+        counters.checked_expressions += 1;
     });
     Ok(value)
 }
@@ -3464,12 +3465,16 @@ struct CallCandidate<'a> {
 }
 
 impl<'a> CallCandidate<'a> {
-    fn reject(self, checked_arguments: usize, reason: CallRejectionReason) -> CallRejection<'a> {
-        CallRejection {
+    fn reject(
+        self,
+        checked_arguments: usize,
+        reason: CallRejectionReason,
+    ) -> Box<CallRejection<'a>> {
+        Box::new(CallRejection {
             origin: self,
             checked_arguments,
             reason,
-        }
+        })
     }
 
     /// The type each type parameter has in this use, and the arguments written `_`.
@@ -3591,7 +3596,7 @@ fn render_call_rejections(
     name: &str,
     value_arity: usize,
     explicit_type_arity: Option<usize>,
-    mut rejections: Vec<CallRejection<'_>>,
+    mut rejections: Vec<Box<CallRejection<'_>>>,
 ) -> MagError {
     rejections.sort_by_key(|rejection| std::cmp::Reverse(rejection.closeness()));
     if let Some(CallRejectionReason::Argument(failure)) =
@@ -3810,6 +3815,9 @@ fn resulting_lambda(expression: &Expr) -> Option<&Lambda> {
         _ => None,
     }
 }
+
+/// The checked arguments of a call, and what its variables stand for.
+type SolvedArgs = (Vec<CheckedExpr>, HashMap<String, MagType>);
 
 /// The arguments of a call checked so far, and what they say about its type
 /// arguments.
@@ -4064,10 +4072,7 @@ impl<'a> CallSite<'a> {
 
     /// Checks the lambdas, whose parameter types come from the other arguments
     /// and then from the expected result type, and completes the call.
-    fn finish(
-        &self,
-        mut call: CallArgs,
-    ) -> Result<(Vec<CheckedExpr>, HashMap<String, MagType>), Box<CallArgumentFailure>> {
+    fn finish(&self, mut call: CallArgs) -> Result<SolvedArgs, Box<CallArgumentFailure>> {
         if self.takes_lambda() {
             self.expect_result(&mut call.substitution);
             let lambdas = (0..self.params.len())
@@ -4166,7 +4171,7 @@ impl StartedCall {
 
 impl<'a> CallAttempt<'a> {
     /// Checks the lambdas and gives the call its type.
-    fn finish(self, name: &str) -> Result<CheckedExpr, CallRejection<'a>> {
+    fn finish(self, name: &str) -> Result<CheckedExpr, Box<CallRejection<'a>>> {
         let Self { site, started } = self;
         let (env, _) = site.context;
         let origin = site.origin;

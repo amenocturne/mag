@@ -1,15 +1,19 @@
-use crate::authored::{Form, Module, TypeDeclaration, TypeDeclarationBody};
-use crate::checked::{
-    BindingId, BindingSlot, CheckedBlock, CheckedExpr, CheckedExprKind, ConstructorDecl,
-    ConstructorDeclarationId, FnValue, TypeDecl, TypeDeclBody, Value,
+use crate::authored::{
+    BlockItem, Form, Import, ImportExposure, Module, TypeDeclaration, TypeDeclarationBody,
 };
-use crate::env::{ActiveBinding, BindingForce, Env};
+use crate::checked::{
+    BindingId, CheckedBlock, CheckedExpr, CheckedExprKind, ConstructorDecl,
+    ConstructorDeclarationId, FieldTypes, FnValue, TypeDecl, TypeDeclBody, Value,
+};
+use crate::checker;
+use crate::env::{ActiveBinding, BindingForce, BindingSlot, Env, MemoCall, ModuleSource};
 use crate::error::MagError;
-use crate::profile::Phase;
+use crate::profile::{OperationCounters, Phase};
 use crate::resolver::resolve_workspace_path;
-use crate::types::{ConcreteType, MagType};
+use crate::types::{ConcreteType, InputAssignmentError, MagType};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 struct ForceEntry {
     binding: ActiveBinding,
@@ -86,6 +90,7 @@ fn force_stack_active() -> bool {
 pub mod fuel {
     use crate::error::MagError;
     use std::cell::Cell;
+    use std::thread::LocalKey;
 
     thread_local! {
         static REMAINING: Cell<Option<u64>> = const { Cell::new(None) };
@@ -95,161 +100,119 @@ pub mod fuel {
         static EXPR_LIMIT: Cell<u16> = const { Cell::new(128) };
     }
 
+    /// Puts back the limits that were there before.
     pub struct Guard {
-        previous: Option<u64>,
-        previous_call_limit: u16,
-        previous_expr_limit: u16,
-        active: bool,
+        previous: Option<(Option<u64>, u16, u16)>,
     }
+
     pub fn install(limits: impl Into<crate::CompilerLimits>) -> Guard {
         let limits = limits.into();
-        let previous = REMAINING.with(|remaining| remaining.replace(Some(limits.evaluation_steps)));
-        let previous_call_limit = CALL_LIMIT.with(|limit| limit.replace(limits.call_depth));
-        let previous_expr_limit = EXPR_LIMIT.with(|limit| limit.replace(limits.expression_depth));
+        let previous = (
+            REMAINING.replace(Some(limits.evaluation_steps)),
+            CALL_LIMIT.replace(limits.call_depth),
+            EXPR_LIMIT.replace(limits.expression_depth),
+        );
         Guard {
-            previous,
-            previous_call_limit,
-            previous_expr_limit,
-            active: true,
+            previous: Some(previous),
         }
     }
+
+    /// [`install`], unless a program around this one has installed its limits.
     pub fn ensure(limits: impl Into<crate::CompilerLimits>) -> Guard {
-        let limits = limits.into();
-        REMAINING.with(|remaining| {
-            if remaining.get().is_some() {
-                Guard {
-                    previous: None,
-                    previous_call_limit: CALL_LIMIT.with(Cell::get),
-                    previous_expr_limit: EXPR_LIMIT.with(Cell::get),
-                    active: false,
-                }
-            } else {
-                remaining.set(Some(limits.evaluation_steps));
-                let previous_call_limit = CALL_LIMIT.with(|limit| limit.replace(limits.call_depth));
-                let previous_expr_limit =
-                    EXPR_LIMIT.with(|limit| limit.replace(limits.expression_depth));
-                Guard {
-                    previous: None,
-                    previous_call_limit,
-                    previous_expr_limit,
-                    active: true,
-                }
-            }
-        })
+        if REMAINING.get().is_some() {
+            Guard { previous: None }
+        } else {
+            install(limits)
+        }
     }
+
     pub fn step() -> Result<(), MagError> {
-        REMAINING.with(|remaining| match remaining.get() {
+        match REMAINING.get() {
             Some(crate::CompilerLimits::UNLIMITED_STEPS) => Ok(()),
             Some(0) => Err(MagError::Budget("expression step limit reached".into())),
             Some(left) => {
-                remaining.set(Some(left - 1));
+                REMAINING.set(Some(left - 1));
                 Ok(())
             }
             None => Err(MagError::Budget(
                 "evaluation started without an installed budget".into(),
             )),
-        })
+        }
     }
 
     #[cfg(test)]
     pub fn remaining() -> Option<u64> {
-        REMAINING.with(Cell::get)
+        REMAINING.get()
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            if self.active {
-                REMAINING.with(|remaining| remaining.set(self.previous));
-                CALL_LIMIT.with(|limit| limit.set(self.previous_call_limit));
-                EXPR_LIMIT.with(|limit| limit.set(self.previous_expr_limit));
+            if let Some((remaining, call_limit, expr_limit)) = self.previous {
+                REMAINING.set(remaining);
+                CALL_LIMIT.set(call_limit);
+                EXPR_LIMIT.set(expr_limit);
             }
         }
     }
 
-    pub struct CallGuard;
-    pub fn enter_call() -> Result<CallGuard, MagError> {
-        CALL_DEPTH.with(|depth| {
-            let current = depth.get();
-            if current >= CALL_LIMIT.with(Cell::get) {
-                Err(MagError::Budget("function call depth limit reached".into()))
-            } else {
-                depth.set(current + 1);
-                Ok(CallGuard)
-            }
-        })
-    }
-    impl Drop for CallGuard {
-        fn drop(&mut self) {
-            CALL_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    type Depth = &'static LocalKey<Cell<u16>>;
+
+    /// One level of nesting, until it is dropped.
+    pub struct Level(Depth);
+
+    fn enter(depth: Depth, limit: Depth, message: &str) -> Result<Level, MagError> {
+        let current = depth.get();
+        if current >= limit.get() {
+            return Err(MagError::Budget(message.into()));
         }
+        depth.set(current + 1);
+        Ok(Level(depth))
     }
 
-    pub struct ExprGuard;
-    pub fn enter_expr() -> Result<ExprGuard, MagError> {
-        EXPR_DEPTH.with(|depth| {
-            let current = depth.get();
-            if current >= EXPR_LIMIT.with(Cell::get) {
-                Err(MagError::Budget("expression nesting limit reached".into()))
-            } else {
-                depth.set(current + 1);
-                Ok(ExprGuard)
-            }
-        })
+    pub fn enter_call() -> Result<Level, MagError> {
+        enter(
+            &CALL_DEPTH,
+            &CALL_LIMIT,
+            "function call depth limit reached",
+        )
     }
-    impl Drop for ExprGuard {
+
+    pub fn enter_expr() -> Result<Level, MagError> {
+        enter(&EXPR_DEPTH, &EXPR_LIMIT, "expression nesting limit reached")
+    }
+
+    impl Drop for Level {
         fn drop(&mut self) {
-            EXPR_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+            self.0.set(self.0.get() - 1);
         }
     }
 }
 
 pub(crate) fn eval_program(env: &mut Env, module: &Module) -> Result<Value, MagError> {
     let _fuel = fuel::ensure(env.compiler_limits());
-    let imports = module
-        .forms
-        .iter()
-        .filter_map(|form| match form {
-            Form::Import(import) => Some(import.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    eval_imports(env, &imports, module)?;
+    eval_imports(env, module)?;
     let mut source = Vec::new();
     for form in &module.forms {
-        let _declaration_depth = if matches!(form, Form::Block(_)) {
-            None
-        } else {
-            let depth = fuel::enter_expr()?;
-            fuel::step()?;
-            env.profile_counters(|counters| {
-                counters.evaluator_steps = counters.evaluator_steps.saturating_add(1);
-            });
-            Some(depth)
-        };
-        match form {
-            Form::Import(_) => {}
-            Form::Type(declaration) => {
-                eval_type_declaration(env, declaration)
-                    .map_err(|error| enrich_unresolved_import(env, error))?;
-            }
-            Form::Block(item) => source.push(item.clone()),
+        if let Form::Block(item) = form {
+            source.push(item.clone());
+            continue;
+        }
+        let _depth = fuel::enter_expr()?;
+        fuel::step()?;
+        env.profile_counters(|counters| counters.evaluator_steps += 1);
+        if let Form::Type(declaration) = form {
+            eval_type_declaration(env, declaration)
+                .map_err(|error| enrich_unresolved_import(env, error))?;
         }
     }
     let checking_phase = env.profile_phase(Phase::Checking);
-    let checked = crate::checker::compile_block(env, &source)
+    let checked = checker::compile_block(env, &source)
         .map_err(|error| enrich_unresolved_import(env, error))?;
     drop(checking_phase);
     let held = env.held_results();
     let evaluated = eval_checked_block(env, &checked);
     env.hold_result(held, None);
-    match &evaluated {
-        Ok(result) => {
-            env.collect_frames(std::slice::from_ref(result));
-        }
-        Err(_) => {
-            env.collect_frames(&[]);
-        }
-    }
+    env.collect_frames(evaluated.as_ref().map_or(&[], std::slice::from_ref));
     evaluated
 }
 
@@ -268,19 +231,19 @@ fn enrich_unresolved_import(env: &Env, error: MagError) -> MagError {
     }
 }
 
-fn eval_type_declaration(env: &mut Env, authored: &TypeDeclaration) -> Result<Value, MagError> {
+fn eval_type_declaration(env: &mut Env, authored: &TypeDeclaration) -> Result<(), MagError> {
     let vars = authored.params.iter().cloned().collect();
     let qualified = env.qualify(&authored.name);
     let body = match &authored.body {
-        TypeDeclarationBody::Fields(fields) => TypeDeclBody::Fields(crate::checked::FieldTypes {
-            types: crate::checker::resolve_field_types(env, fields, &vars)?,
+        TypeDeclarationBody::Fields(fields) => TypeDeclBody::Fields(FieldTypes {
+            types: checker::resolve_field_types(env, fields, &vars)?,
             declared_order: fields.iter().map(|(name, _)| name.clone()).collect(),
         }),
         TypeDeclarationBody::TransparentAlias(body) => {
-            TypeDeclBody::TransparentAlias(crate::checker::resolve_type(env, body, &vars)?)
+            TypeDeclBody::TransparentAlias(checker::resolve_type(env, body, &vars)?)
         }
         TypeDeclarationBody::Newtype(body) => {
-            TypeDeclBody::Alias(crate::checker::resolve_type(env, body, &vars)?)
+            TypeDeclBody::Alias(checker::resolve_type(env, body, &vars)?)
         }
         TypeDeclarationBody::Adt(constructors) => {
             if constructors.is_empty() {
@@ -304,7 +267,7 @@ fn eval_type_declaration(env: &mut Env, authored: &TypeDeclaration) -> Result<Va
                             owner: qualified.clone(),
                             name: constructor.name.clone(),
                         },
-                        payload: crate::checker::resolve_type(env, &constructor.payload, &vars)?,
+                        payload: checker::resolve_type(env, &constructor.payload, &vars)?,
                         payloadless: constructor.payloadless,
                     })
                 })
@@ -325,9 +288,8 @@ fn eval_type_declaration(env: &mut Env, authored: &TypeDeclaration) -> Result<Va
             )));
         }
     }
-    let value = Value::TypeDecl(declaration);
-    env.define(&authored.name, value.clone());
-    Ok(value)
+    env.define(&authored.name, Value::TypeDecl(declaration));
+    Ok(())
 }
 
 fn eval_checked_block(env: &mut Env, block: &CheckedBlock) -> Result<Value, MagError> {
@@ -375,7 +337,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
     let _depth = fuel::enter_expr()?;
     fuel::step()?;
     env.profile_counters(|counters| {
-        counters.evaluator_steps = counters.evaluator_steps.saturating_add(1);
+        counters.evaluator_steps += 1;
     });
     match &expression.kind {
         CheckedExprKind::Unit => Ok(Value::Unit),
@@ -384,7 +346,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
         CheckedExprKind::Float(value) => Ok(Value::Float(*value)),
         CheckedExprKind::Bool(value) => Ok(Value::Bool(*value)),
         CheckedExprKind::BindingRef(id) => force_binding(env, *id),
-        CheckedExprKind::Vector(items) => Ok(Value::List(std::sync::Arc::new(
+        CheckedExprKind::Vector(items) => Ok(Value::List(Arc::new(
             items
                 .iter()
                 .map(|item| eval_checked_expr(env, item))
@@ -395,7 +357,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 .iter()
                 .map(|(name, value)| Ok((name.clone(), eval_checked_expr(env, value)?)))
                 .collect::<Result<BTreeMap<_, _>, MagError>>()?;
-            Ok(Value::Fields(std::sync::Arc::new(fields)))
+            Ok(Value::Fields(Arc::new(fields)))
         }
         CheckedExprKind::If {
             condition,
@@ -429,7 +391,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
         } => Ok(Value::Adt {
             owner: runtime_type(env, owner),
             constructor: constructor.clone(),
-            payload: std::sync::Arc::new(eval_checked_expr(env, payload)?),
+            payload: Arc::new(eval_checked_expr(env, payload)?),
         }),
         CheckedExprKind::Match { value, arms } => {
             let value = eval_checked_expr(env, value)?;
@@ -478,10 +440,16 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 _ => None,
             };
             let resolved_signature = runtime_type(env, &callee.ty);
-            let value = apply_resolved(env, &function, &args, &resolved_signature, &type_bindings)?;
+            let value = apply_with_signature(
+                env,
+                &function,
+                &args,
+                Some(&resolved_signature),
+                &type_bindings,
+            )?;
             Ok(with_checked_type(env, value, &expression.ty))
         }
-        CheckedExprKind::Function(function) => Ok(Value::Fn(std::sync::Arc::new(FnValue {
+        CheckedExprKind::Function(function) => Ok(Value::Fn(Arc::new(FnValue {
             param_types: function
                 .params
                 .iter()
@@ -506,9 +474,9 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
 /// could not say itself. So does the record that `assoc` returns.
 fn with_checked_type(env: &Env, value: Value, ty: &MagType) -> Value {
     match runtime_type(env, ty) {
-        ty @ (MagType::Map(_, _) | MagType::Set(_)) => Value::Typed(std::sync::Arc::new(value), ty),
+        ty @ (MagType::Map(_, _) | MagType::Set(_)) => Value::Typed(Arc::new(value), ty),
         ty @ MagType::Named(_, _) if matches!(value, Value::Fields(_)) => {
-            Value::Typed(std::sync::Arc::new(value), ty)
+            Value::Typed(Arc::new(value), ty)
         }
         _ => value,
     }
@@ -522,29 +490,15 @@ fn runtime_type(env: &Env, ty: &MagType) -> MagType {
 /// functions around it are known once the value exists; `own` are known only in
 /// a call.
 fn runtime_type_outside(env: &Env, ty: &MagType, own: &[String]) -> MagType {
-    let runtime_type = |ty: &MagType| runtime_type_outside(env, ty, own);
-    match ty {
-        MagType::Var(name) if own.contains(name) => ty.clone(),
-        MagType::Var(name) => match env.lookup(name) {
-            Ok(Value::Type(ty)) => ty,
-            _ => ty.clone(),
-        },
-        MagType::Named(name, args) => {
-            MagType::Named(name.clone(), args.iter().map(runtime_type).collect())
+    ty.replace_variables(&mut |name| {
+        if own.iter().any(|parameter| parameter == name) {
+            return None;
         }
-        MagType::TypeTag(ty) => MagType::TypeTag(Box::new(runtime_type(ty))),
-        MagType::List(ty) => MagType::List(Box::new(runtime_type(ty))),
-        MagType::Set(ty) => MagType::Set(Box::new(runtime_type(ty))),
-        MagType::Map(key, value) => {
-            MagType::Map(Box::new(runtime_type(key)), Box::new(runtime_type(value)))
+        match env.lookup(name) {
+            Ok(Value::Type(ty)) => Some(ty),
+            _ => None,
         }
-        MagType::Product(types) => MagType::Product(types.iter().map(runtime_type).collect()),
-        MagType::Function(params, result) => MagType::Function(
-            params.iter().map(runtime_type).collect(),
-            Box::new(runtime_type(result)),
-        ),
-        other => other.clone(),
-    }
+    })
 }
 
 fn binding_initialization_error(name: &str, error: MagError) -> MagError {
@@ -555,15 +509,11 @@ fn binding_initialization_error(name: &str, error: MagError) -> MagError {
     }
 }
 
-fn record_fields(env: &Env, ty: &MagType) -> Option<BTreeMap<String, MagType>> {
-    crate::checker::named_field_types(env, ty)
-}
-
 fn record_field_diff(env: &Env, value: &Value, ty: &MagType) -> Option<String> {
     let Value::Fields(actual) = raw(value) else {
         return None;
     };
-    let expected = record_fields(env, ty)?;
+    let expected = checker::named_field_types(env, ty)?;
     let missing = expected
         .keys()
         .filter(|key| !actual.contains_key(*key))
@@ -581,27 +531,23 @@ fn record_field_diff(env: &Env, value: &Value, ty: &MagType) -> Option<String> {
             validate_value(env, value, ty).is_err().then(|| {
                 format!(
                     "{key}: expected {ty}, got {}",
-                    crate::checker::value_type(value)
+                    checker::value_type(value)
                         .map(|actual| actual.to_string())
                         .unwrap_or_else(|| value.type_name().to_owned())
                 )
             })
         })
         .collect::<Vec<_>>();
-    if missing.is_empty() && unexpected.is_empty() && invalid.is_empty() {
-        return None;
-    }
-    let mut details = Vec::new();
-    if !missing.is_empty() {
-        details.push(format!("missing fields: {}", missing.join(", ")));
-    }
-    if !unexpected.is_empty() {
-        details.push(format!("unexpected fields: {}", unexpected.join(", ")));
-    }
-    if !invalid.is_empty() {
-        details.push(format!("invalid fields: {}", invalid.join(", ")));
-    }
-    Some(details.join("; "))
+    let details = [
+        ("missing", missing),
+        ("unexpected", unexpected),
+        ("invalid", invalid),
+    ]
+    .into_iter()
+    .filter(|(_, fields)| !fields.is_empty())
+    .map(|(what, fields)| format!("{what} fields: {}", fields.join(", ")))
+    .collect::<Vec<_>>();
+    (!details.is_empty()).then(|| details.join("; "))
 }
 
 fn checked_typed_value(env: &Env, value: Value, ty: MagType) -> Result<Value, MagError> {
@@ -627,17 +573,16 @@ fn checked_typed_value(env: &Env, value: Value, ty: MagType) -> Result<Value, Ma
             .zip(components)
             .map(|(position, component)| checked_typed_value(env, position, component.clone()))
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(Value::Product(std::sync::Arc::new(positions)));
+        return Ok(Value::Product(Arc::new(positions)));
     }
 
     validate_value(env, &value, &ty)?;
-    Ok(Value::Typed(std::sync::Arc::new(value), ty))
+    Ok(Value::Typed(Arc::new(value), ty))
 }
 
 fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError> {
     env.profile_counters(|counters| {
-        counters.runtime_value_validation_visits =
-            counters.runtime_value_validation_visits.saturating_add(1);
+        counters.runtime_value_validation_visits += 1;
         let boundary = match ty {
             MagType::Named(name, _) => format!("nominal:{name}"),
             MagType::Function(_, _) => "function".to_owned(),
@@ -653,8 +598,8 @@ fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError
             return Ok(());
         }
         if let (Ok(expected), Ok(actual)) = (
-            crate::types::ConcreteType::resolve(env, ty),
-            crate::types::ConcreteType::resolve(env, evidence),
+            ConcreteType::resolve(env, ty),
+            ConcreteType::resolve(env, evidence),
         ) {
             if expected.accepts(&actual) {
                 return Ok(());
@@ -697,20 +642,18 @@ fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError
         MagType::Named(name, args) => env.type_decl(name).is_some_and(|decl| {
             let substitution = decl.substitution(args);
             match &decl.body {
-                TypeDeclBody::Fields(crate::checked::FieldTypes { types: fields, .. }) => {
-                    match value {
-                        Value::Fields(map) => {
-                            map.len() == fields.len()
-                                && fields.iter().all(|(key, field)| {
-                                    map.get(key).is_some_and(|value| {
-                                        validate_value(env, value, &field.substitute(&substitution))
-                                            .is_ok()
-                                    })
+                TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => match value {
+                    Value::Fields(map) => {
+                        map.len() == fields.len()
+                            && fields.iter().all(|(key, field)| {
+                                map.get(key).is_some_and(|value| {
+                                    validate_value(env, value, &field.substitute(&substitution))
+                                        .is_ok()
                                 })
-                        }
-                        _ => false,
+                            })
                     }
-                }
+                    _ => false,
+                },
                 TypeDeclBody::TransparentAlias(body) | TypeDeclBody::Alias(body) => {
                     validate_value(env, value, &body.substitute(&substitution)).is_ok()
                 }
@@ -724,7 +667,7 @@ fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError
         MagType::TypeTag(expected) => matches!(
             value,
             Value::TypeTag(actual)
-                if crate::types::ConcreteType::resolve(env, expected)
+                if ConcreteType::resolve(env, expected)
                     .is_ok_and(|expected| actual == &expected)
         ),
         MagType::Product(types) => match value {
@@ -751,22 +694,13 @@ fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError
     }
 }
 
+/// Calls a function that a builtin was given.
 fn apply(caller: &Env, f: &Value, args: &[Value]) -> Result<Value, MagError> {
     let held = caller.held_results();
     let result = apply_with_signature(caller, f, args, None, &BTreeMap::new());
     // A builtin may gather the results of many callbacks.
     caller.hold_result(held, result.as_ref().ok());
     result
-}
-
-fn apply_resolved(
-    caller: &Env,
-    f: &Value,
-    args: &[Value],
-    resolved_signature: &MagType,
-    type_bindings: &BTreeMap<String, MagType>,
-) -> Result<Value, MagError> {
-    apply_with_signature(caller, f, args, Some(resolved_signature), type_bindings)
 }
 
 fn apply_with_signature(
@@ -777,386 +711,227 @@ fn apply_with_signature(
     type_bindings: &BTreeMap<String, MagType>,
 ) -> Result<Value, MagError> {
     caller.profile_counters(|counters| {
-        counters.function_calls = counters.function_calls.saturating_add(1);
+        counters.function_calls += 1;
         if matches!(f, Value::BuiltinFn(_)) {
-            counters.builtin_calls = counters.builtin_calls.saturating_add(1);
+            counters.builtin_calls += 1;
         } else if let Value::Fn(function) = f {
-            counters.user_function_calls = counters.user_function_calls.saturating_add(1);
+            counters.user_function_calls += 1;
+            let name = function.profile_name();
             *counters
                 .user_function_calls_by_name
-                .entry(
-                    function
-                        .checked
-                        .name
-                        .as_deref()
-                        .unwrap_or("<anonymous>")
-                        .to_owned(),
-                )
+                .entry(name)
                 .or_default() += 1;
         }
     });
     match raw(f) {
-        Value::Fn(fun) => {
-            let _call_depth = fuel::enter_call()?;
-            if args.len() != fun.checked.params.len() {
-                return Err(MagError::Arity {
-                    expected: fun.checked.params.len(),
-                    got: args.len(),
-                });
-            }
-            let (expected_return, type_bindings) = match resolved_signature {
-                Some(signature) => {
-                    crate::checker::check_resolved_call(caller, fun, signature, type_bindings)
-                }
-                None => crate::checker::check_call(caller, fun, args),
-            }
-            .map_err(|error| match &fun.checked.name {
-                Some(name) => MagError::Type(format!("calling {name}: {error}")),
-                None => error,
-            })?;
-            let memo_type_bindings = type_bindings
-                .iter()
-                .map(|(name, ty)| (name.clone(), ty.clone()))
-                .collect::<BTreeMap<_, _>>();
-            if let Some(result) =
-                caller.memoized_call(fun, resolved_signature, &memo_type_bindings, args)
-            {
-                return Ok(result);
-            }
-            caller.profile_counters(|counters| {
-                *counters
-                    .user_function_executions_by_name
-                    .entry(
-                        fun.checked
-                            .name
-                            .as_deref()
-                            .unwrap_or("<anonymous>")
-                            .to_owned(),
-                    )
-                    .or_default() += 1;
-            });
-            let mut env = caller.child_for_call(&fun.closure);
-            for (name, ty) in type_bindings {
-                env.define(&name, Value::Type(ty));
-            }
-            let evaluated = (|| {
-                for (parameter, value) in fun.checked.params.iter().zip(args) {
-                    env.define_ready(parameter.id, &parameter.name, value.clone());
-                }
-                let out = eval_checked_block(&mut env, &fun.checked.body)?;
-                validate_value(caller, &out, &expected_return).map_err(|error| {
-                    match &fun.checked.name {
-                        Some(name) => MagError::Type(format!("returning from {name}: {error}")),
-                        None => error,
-                    }
-                })?;
-                checked_typed_value(caller, out, expected_return)
-            })();
-            drop(env);
-            match evaluated {
-                Ok(result) => {
-                    caller.memoize_call(
-                        fun,
-                        resolved_signature,
-                        &memo_type_bindings,
-                        args,
-                        &result,
-                    );
-                    if caller.frame_collection_due() {
-                        let mut roots = Vec::with_capacity(args.len() + 2);
-                        roots.push(Value::Fn(fun.clone()));
-                        roots.extend_from_slice(args);
-                        roots.push(result.clone());
-                        caller.collect_frames(&roots);
-                    }
-                    Ok(result)
-                }
-                Err(error) => {
-                    if caller.frame_collection_due() {
-                        let mut roots = Vec::with_capacity(args.len() + 1);
-                        roots.push(Value::Fn(fun.clone()));
-                        roots.extend_from_slice(args);
-                        caller.collect_frames(&roots);
-                    }
-                    Err(error)
-                }
-            }
+        Value::Fn(function) => {
+            call_function(caller, function, args, resolved_signature, type_bindings)
         }
         Value::BuiltinFn(name) => builtin(caller, name, args),
         _ => Err(MagError::Eval(format!("cannot call {}", f.type_name()))),
     }
 }
 
-fn collection_len(value: &Value) -> Option<u64> {
-    match raw(value) {
-        Value::List(values) | Value::Product(values) => Some(values.len() as u64),
-        Value::Fields(values) => Some(values.len() as u64),
-        _ => None,
+fn call_function(
+    caller: &Env,
+    function: &Arc<FnValue>,
+    args: &[Value],
+    resolved_signature: Option<&MagType>,
+    type_bindings: &BTreeMap<String, MagType>,
+) -> Result<Value, MagError> {
+    let _call_depth = fuel::enter_call()?;
+    let checked = &function.checked;
+    if args.len() != checked.params.len() {
+        return Err(MagError::Arity {
+            expected: checked.params.len(),
+            got: args.len(),
+        });
     }
+    let named = |what: &str, error: MagError| match &checked.name {
+        Some(name) => MagError::Type(format!("{what} {name}: {error}")),
+        None => error,
+    };
+    let (expected_return, type_bindings) = match resolved_signature {
+        Some(signature) => checker::check_resolved_call(caller, function, signature, type_bindings),
+        None => checker::check_call(caller, function, args),
+    }
+    .map_err(|error| named("calling", error))?;
+    let memo = MemoCall::new(function, resolved_signature, &type_bindings, args);
+    if let Some(result) = memo.as_ref().and_then(|call| caller.memoized_call(call)) {
+        return Ok(result);
+    }
+    caller.profile_counters(|counters| {
+        *counters
+            .user_function_executions_by_name
+            .entry(function.profile_name())
+            .or_default() += 1;
+    });
+    let mut env = caller.child_for_call(&function.closure);
+    for (name, ty) in type_bindings {
+        env.define(&name, Value::Type(ty));
+    }
+    for (parameter, value) in checked.params.iter().zip(args) {
+        env.define_ready(parameter.id, &parameter.name, value.clone());
+    }
+    let evaluated = eval_checked_block(&mut env, &checked.body).and_then(|value| {
+        validate_value(caller, &value, &expected_return)
+            .map_err(|error| named("returning from", error))?;
+        checked_typed_value(caller, value, expected_return)
+    });
+    drop(env);
+    if let (Ok(result), Some(call)) = (&evaluated, memo) {
+        caller.memoize_call(call, result);
+    }
+    if caller.frame_collection_due() {
+        let mut roots = vec![Value::Fn(function.clone())];
+        roots.extend_from_slice(args);
+        roots.extend(evaluated.as_ref().ok().cloned());
+        caller.collect_frames(&roots);
+    }
+    evaluated
 }
 
+/// Runs a builtin on evaluated arguments. The checker has made sure of their number,
+/// and of their types except for one thing: it takes the name of a type for a value
+/// of that type, as in `strip_margin(String)`.
 fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
-    let input_items = match name {
-        "concat" => args.iter().filter_map(collection_len).sum(),
-        "remove_at" | "descriptor_table" => args.first().and_then(collection_len).unwrap_or(0),
-        "descriptor_input_assignments" => args.get(1).and_then(collection_len).unwrap_or(0),
-        "fold" => args.get(2).and_then(collection_len).unwrap_or(0),
-        "map" | "group_by" | "indexed_map" | "filter" | "flat_map" | "sort_by" => {
-            args.get(1).and_then(collection_len).unwrap_or(0)
-        }
-        _ => 0,
+    env.profile_counters(|counters| profile_builtin(counters, name, args));
+    let get = |entries: &[(Value, Value)], key: &Value| {
+        entries.iter().position(|(other, _)| equal(env, other, key))
     };
-    let remove_at_index = args.get(1).and_then(|value| match raw(value) {
-        Value::Int(index) if *index >= 0 => Some(*index as u64),
-        _ => None,
-    });
-    env.profile_counters(|counters| {
-        *counters
-            .builtin_calls_by_name
-            .entry(name.to_owned())
-            .or_default() += 1;
-        if input_items > 0
-            || matches!(
-                name,
-                "concat"
-                    | "remove_at"
-                    | "descriptor_table"
-                    | "descriptor_input_assignments"
-                    | "fold"
-                    | "map"
-                    | "group_by"
-                    | "indexed_map"
-                    | "filter"
-                    | "flat_map"
-                    | "sort_by"
-            )
-        {
-            *counters
-                .builtin_input_items_by_name
-                .entry(name.to_owned())
-                .or_default() += input_items;
-        }
-        if name == "concat" {
-            *counters
-                .builtin_copied_items_by_name
-                .entry(name.to_owned())
-                .or_default() += input_items;
-        } else if name == "remove_at" {
-            *counters
-                .builtin_cloned_items_by_name
-                .entry(name.to_owned())
-                .or_default() += input_items;
-            let shifted = remove_at_index
-                .map(|index| input_items.saturating_sub(index.saturating_add(1)))
-                .unwrap_or(0);
-            *counters
-                .builtin_shifted_items_by_name
-                .entry(name.to_owned())
-                .or_default() += shifted;
-        }
-    });
-    match name {
-        "__map_empty" => {
-            if !(1..=2).contains(&args.len()) {
-                return Err(MagError::Arity {
-                    expected: 1,
-                    got: args.len(),
-                });
-            }
-            Ok(Value::Map(std::sync::Arc::new(Vec::new())))
-        }
-        "__set_empty" => {
-            arity(args, 1)?;
-            Ok(Value::Set(std::sync::Arc::new(Vec::new())))
-        }
-        "__map_insert" => {
-            arity(args, 3)?;
-            let Value::Map(entries) = raw(&args[0]) else {
-                return Err(MagError::Type("__map_insert expects Map".into()));
-            };
-            if entries.iter().any(|(key, _)| equal(env, key, &args[1])) {
+    match (name, args) {
+        ("__map_empty", [_] | [_, _]) => Ok(Value::Map(Arc::default())),
+        ("__map_insert", [map, key, value]) => {
+            let entries = map_entries(name, map)?;
+            if get(entries, key).is_some() {
                 return Err(MagError::Eval("duplicate Map key".into()));
             }
-            let mut entries = entries.as_ref().clone();
-            entries.push((args[1].clone(), args[2].clone()));
-            Ok(Value::Map(std::sync::Arc::new(entries)))
+            let mut entries = entries.clone();
+            entries.push((key.clone(), value.clone()));
+            Ok(Value::Map(Arc::new(entries)))
         }
-        "__map_put" => {
-            arity(args, 3)?;
-            let Value::Map(entries) = raw(&args[0]) else {
-                return Err(MagError::Type("__map_put expects Map".into()));
-            };
-            let mut entries = entries.as_ref().clone();
-            if let Some((_, value)) = entries
-                .iter_mut()
-                .find(|(key, _)| equal(env, key, &args[1]))
-            {
-                *value = args[2].clone();
-            } else {
-                entries.push((args[1].clone(), args[2].clone()));
+        ("__map_put", [map, key, value]) => {
+            let mut entries = map_entries(name, map)?.clone();
+            match get(&entries, key) {
+                Some(at) => entries[at].1 = value.clone(),
+                None => entries.push((key.clone(), value.clone())),
             }
-            Ok(Value::Map(std::sync::Arc::new(entries)))
+            Ok(Value::Map(Arc::new(entries)))
         }
-        "__set_insert" => {
-            arity(args, 2)?;
-            let Value::Set(items) = raw(&args[0]) else {
-                return Err(MagError::Type("__set_insert expects Set".into()));
-            };
-            if items.iter().any(|item| equal(env, item, &args[1])) {
-                return Err(MagError::Eval("duplicate Set member".into()));
-            }
-            let mut items = items.as_ref().clone();
-            items.push(args[1].clone());
-            Ok(Value::Set(std::sync::Arc::new(items)))
+        ("__map_get", [map, key]) => {
+            let entries = map_entries(name, map)?;
+            let at = get(entries, key).ok_or_else(|| MagError::Eval("Map key not found".into()))?;
+            Ok(entries[at].1.clone())
         }
-        "__map_get_or" => {
-            arity(args, 3)?;
-            let Value::Map(entries) = raw(&args[0]) else {
-                return Err(MagError::Type("__map_get_or expects Map".into()));
-            };
-            Ok(entries
-                .iter()
-                .find(|(key, _)| equal(env, key, &args[1]))
-                .map(|(_, value)| value.clone())
-                .unwrap_or_else(|| args[2].clone()))
+        ("__map_get_or", [map, key, fallback]) => {
+            let entries = map_entries(name, map)?;
+            Ok(get(entries, key)
+                .map_or(fallback, |at| &entries[at].1)
+                .clone())
         }
-        "__map_get" | "__map_contains" => {
-            arity(args, 2)?;
-            let Value::Map(entries) = raw(&args[0]) else {
-                return Err(MagError::Type(format!("{name} expects Map")));
-            };
-            let found = entries.iter().find(|(key, _)| equal(env, key, &args[1]));
-            if name == "__map_contains" {
-                Ok(Value::Bool(found.is_some()))
-            } else {
-                found
-                    .map(|(_, value)| value.clone())
-                    .ok_or_else(|| MagError::Eval("Map key not found".into()))
-            }
+        ("__map_contains", [map, key]) => {
+            Ok(Value::Bool(get(map_entries(name, map)?, key).is_some()))
         }
-        "__set_contains" => {
-            arity(args, 2)?;
-            let Value::Set(items) = raw(&args[0]) else {
-                return Err(MagError::Type("__set_contains expects Set".into()));
-            };
-            Ok(Value::Bool(
-                items.iter().any(|item| equal(env, item, &args[1])),
-            ))
-        }
-        "__map_union_left" => {
-            arity(args, 2)?;
-            let (Value::Map(left), Value::Map(right)) = (raw(&args[0]), raw(&args[1])) else {
-                return Err(MagError::Type(
-                    "__map_union_left expects Map arguments".into(),
-                ));
+        ("__map_union_left", [left, right]) => {
+            let (Value::Map(left), Value::Map(right)) = (raw(left), raw(right)) else {
+                return Err(expects(name, "Map arguments"));
             };
             let mut entries = left.as_ref().clone();
             for (key, value) in right.iter() {
-                if !entries
-                    .iter()
-                    .any(|(existing, _)| equal(env, existing, key))
-                {
+                if get(&entries, key).is_none() {
                     entries.push((key.clone(), value.clone()));
                 }
             }
-            Ok(Value::Map(std::sync::Arc::new(entries)))
+            Ok(Value::Map(Arc::new(entries)))
         }
-        "__map_count" | "__set_count" => {
-            arity(args, 1)?;
-            let count = match (name, raw(&args[0])) {
-                ("__map_count", Value::Map(entries)) => entries.len(),
-                ("__set_count", Value::Set(items)) => items.len(),
-                _ => return Err(MagError::Type(format!("invalid collection for {name}"))),
-            };
-            Ok(Value::Int(count as i64))
-        }
-        "artifact" => {
-            arity(args, 1)?;
-            Ok(Value::Artifact(crate::json::value_to_json(env, &args[0])?))
-        }
-        "str" => Ok(Value::Str(
-            args.iter().map(value_string).collect::<Vec<_>>().join(""),
-        )),
-        "strip_margin" => {
-            arity(args, 1)?;
-            let value = raw(&args[0])
-                .as_str()
-                .ok_or_else(|| MagError::Type("strip_margin expects a String".into()))?;
-            Ok(Value::Str(strip_margin(value)))
-        }
-        "replace" => {
-            arity(args, 3)?;
-            let value = raw(&args[0])
-                .as_str()
-                .ok_or_else(|| MagError::Type("replace expects a String".into()))?;
-            let from = raw(&args[1])
-                .as_str()
-                .ok_or_else(|| MagError::Type("replace expects a String pattern".into()))?;
-            let to = raw(&args[2])
-                .as_str()
-                .ok_or_else(|| MagError::Type("replace expects a String replacement".into()))?;
-            Ok(Value::Str(value.replace(from, to)))
-        }
-        "canonical" => {
-            arity(args, 1)?;
-            let json = canonical_json(crate::json::value_to_json(env, &args[0])?);
-            let visits = json_recursive_visits(&json);
-            let encoded = serde_json::to_string(&json).map_err(|error| {
-                MagError::Eval(format!("canonical serialization failed: {error}"))
-            })?;
-            env.profile_counters(|counters| {
-                counters.canonicalization_recursive_visits = counters
-                    .canonicalization_recursive_visits
-                    .saturating_add(visits);
-                counters.canonicalization_serialized_bytes = counters
-                    .canonicalization_serialized_bytes
-                    .saturating_add(encoded.len() as u64);
-            });
-            Ok(Value::Str(encoded))
-        }
-        "function_name" => {
-            arity(args, 1)?;
-            match raw(&args[0]) {
-                Value::Fn(function) => function.checked.name.clone().map(Value::Str).ok_or_else(|| {
-                    MagError::Eval(
-                        "function_name requires a function bound by let; anonymous closures have no authored identity"
-                            .into(),
-                    )
-                }),
-                _ => Err(MagError::Type("function_name expects a function".into())),
+        ("__map_count" | "__set_count", [collection]) => match (name, raw(collection)) {
+            ("__map_count", Value::Map(entries)) => Ok(count(entries.len())),
+            ("__set_count", Value::Set(items)) => Ok(count(items.len())),
+            _ => Err(MagError::Type(format!("invalid collection for {name}"))),
+        },
+        ("__set_empty", [_]) => Ok(Value::Set(Arc::default())),
+        ("__set_insert", [set, item]) => {
+            let items = set_items(name, set)?;
+            if items.iter().any(|other| equal(env, other, item)) {
+                return Err(MagError::Eval("duplicate Set member".into()));
             }
+            let mut items = items.clone();
+            items.push(item.clone());
+            Ok(Value::Set(Arc::new(items)))
         }
-        "conforms" => {
-            arity(args, 2)?;
-            let ty = match raw(&args[1]) {
-                Value::TypeDescriptor(ty) => ty.to_mag_type(),
-                _ => return Err(MagError::Type("conforms expects a TypeDescriptor".into())),
-            };
-            let Ok(schema) = crate::schema::TypeSchema::reify(env, &ty) else {
-                return Ok(Value::Bool(false));
-            };
-            let value = crate::json::value_to_json(env, &args[0])?;
-            let encoded = serde_json::to_string(&value)
-                .map_err(|error| MagError::Eval(format!("serialize conformance value: {error}")))?;
-            Ok(Value::Bool(schema.validate_json(&encoded).ok))
+        ("__set_contains", [set, item]) => {
+            let mut items = set_items(name, set)?.iter();
+            Ok(Value::Bool(items.any(|other| equal(env, other, item))))
         }
-        "count" => {
-            arity(args, 1)?;
-            let n = match raw(&args[0]) {
-                Value::List(v) => v.len(),
-                Value::Fields(v) => v.len(),
-                Value::Str(v) => v.chars().count(),
-                _ => return Err(MagError::Eval("count expects a collection".into())),
-            };
-            Ok(Value::Int(n as i64))
+
+        ("map", [function, items]) => {
+            let results = collection(name, items)?
+                .iter()
+                .map(|item| apply(env, function, std::slice::from_ref(item)));
+            Ok(Value::List(Arc::new(results.collect::<Result<_, _>>()?)))
         }
-        "remove_at" => {
-            arity(args, 2)?;
-            let mut values = match raw(&args[0]) {
-                Value::List(values) => values.as_ref().clone(),
-                _ => return Err(MagError::Eval("remove_at expects List".into())),
+        ("indexed_map", [function, items]) => {
+            let results = collection(name, items)?
+                .iter()
+                .enumerate()
+                .map(|(index, item)| apply(env, function, &[count(index), item.clone()]));
+            Ok(Value::List(Arc::new(results.collect::<Result<_, _>>()?)))
+        }
+        ("filter", [function, items]) => {
+            let mut kept = vec![];
+            for item in collection(name, items)? {
+                if truthy(&apply(env, function, std::slice::from_ref(item))?) {
+                    kept.push(item.clone());
+                }
+            }
+            Ok(Value::List(Arc::new(kept)))
+        }
+        ("flat_map", [function, items]) => {
+            let mut results = vec![];
+            for item in collection(name, items)? {
+                let result = apply(env, function, std::slice::from_ref(item))?;
+                results.extend_from_slice(collection(name, &result)?);
+            }
+            Ok(Value::List(Arc::new(results)))
+        }
+        ("fold", [function, initial, items]) => {
+            let mut accumulator = initial.clone();
+            let held = env.held_results();
+            for item in collection(name, items)? {
+                accumulator = apply(env, function, &[accumulator, item.clone()])?;
+                // Only the last accumulator is needed, unlike a map's results.
+                env.hold_result(held, Some(&accumulator));
+            }
+            Ok(accumulator)
+        }
+        ("group_by", [function, items]) => {
+            let mut groups = BTreeMap::<String, Vec<Value>>::new();
+            for (key, item) in keyed(env, name, function, items)? {
+                groups.entry(key).or_default().push(item);
+            }
+            let groups = groups
+                .into_iter()
+                .map(|(key, items)| (Value::Str(key), Value::List(Arc::new(items))));
+            Ok(Value::Map(Arc::new(groups.collect())))
+        }
+        ("sort_by", [function, items]) => {
+            let mut items = keyed(env, name, function, items)?;
+            items.sort_by(|(left, _), (right, _)| left.cmp(right));
+            Ok(list(items.into_iter().map(|(_, item)| item)))
+        }
+        ("first", [items]) => {
+            let Value::List(items) = raw(items) else {
+                return Err(MagError::Eval("first expects a List".into()));
             };
-            let index = match raw(&args[1]) {
+            let first = items.first().cloned();
+            first.ok_or_else(|| MagError::Eval("first expects a non-empty List".into()))
+        }
+        ("remove_at", [items, index]) => {
+            let Value::List(items) = raw(items) else {
+                return Err(MagError::Eval("remove_at expects List".into()));
+            };
+            let mut items = items.as_ref().clone();
+            let index = match raw(index) {
                 Value::Int(index) if *index >= 0 => *index as usize,
                 _ => {
                     return Err(MagError::Eval(
@@ -1164,461 +939,189 @@ fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
                     ))
                 }
             };
-            if index >= values.len() {
+            if index >= items.len() {
                 return Err(MagError::Eval(format!(
                     "remove_at index {index} is out of bounds for {} values",
-                    values.len()
+                    items.len()
                 )));
             }
-            values.remove(index);
-            Ok(Value::List(std::sync::Arc::new(values)))
+            items.remove(index);
+            Ok(Value::List(Arc::new(items)))
         }
-        "get" => {
-            arity(args, 2)?;
-            let key = value_string(&args[1]);
-            match raw(&args[0]) {
-                Value::JsonValue(serde_json::Value::Object(fields)) => {
-                    Ok(crate::json::project_json_value(
-                        fields.get(&key).unwrap_or(&serde_json::Value::Null),
-                    ))
-                }
-                _ => Err(MagError::Eval("get expects a JSON object".into())),
+        ("concat", [left, right]) => match (raw(left), raw(right)) {
+            (Value::Str(left), Value::Str(right)) => Ok(Value::Str(format!("{left}{right}"))),
+            (Value::List(left), Value::List(right)) => {
+                Ok(list(left.iter().chain(right.iter()).cloned()))
             }
-        }
-        "assoc" => {
-            arity(args, 3)?;
-            let mut m = match raw(&args[0]) {
-                Value::Fields(m) => m.as_ref().clone(),
-                _ => return Err(MagError::Eval("assoc expects a map".into())),
+            _ => Err(MagError::Eval(
+                "concat expects matching strings or collections".into(),
+            )),
+        },
+        ("count", [collection]) => match raw(collection) {
+            Value::List(items) => Ok(count(items.len())),
+            Value::Fields(fields) => Ok(count(fields.len())),
+            Value::Str(text) => Ok(count(text.chars().count())),
+            _ => Err(MagError::Eval("count expects a collection".into())),
+        },
+        ("get", [value, key]) => match raw(value) {
+            Value::JsonValue(serde_json::Value::Object(fields)) => {
+                let value = fields.get(&value_string(key));
+                Ok(crate::json::project_json_value(
+                    value.unwrap_or(&serde_json::Value::Null),
+                ))
+            }
+            _ => Err(MagError::Eval("get expects a JSON object".into())),
+        },
+        ("assoc", [record, key, value]) => {
+            let Value::Fields(fields) = raw(record) else {
+                return Err(MagError::Eval("assoc expects a map".into()));
             };
-            m.insert(
-                value_string(&args[1]).trim_start_matches(':').into(),
-                args[2].clone(),
-            );
-            Ok(Value::Fields(std::sync::Arc::new(m)))
+            let mut fields = fields.as_ref().clone();
+            let key = value_string(key);
+            fields.insert(key.trim_start_matches(':').into(), value.clone());
+            Ok(Value::Fields(Arc::new(fields)))
         }
-        "keys" => {
-            arity(args, 1)?;
-            match raw(&args[0]) {
-                Value::Fields(m) => Ok(Value::List(std::sync::Arc::new(
-                    m.keys().cloned().map(Value::Str).collect(),
-                ))),
-                Value::JsonValue(serde_json::Value::Object(fields)) => Ok(Value::List(
-                    std::sync::Arc::new(fields.keys().cloned().map(Value::Str).collect()),
-                )),
-                Value::JsonValue(_) => Err(MagError::Eval(
-                    "keys expects a JSON object, got another JSON value".into(),
-                )),
-                _ => Err(MagError::Eval("keys expects a map".into())),
+        ("keys", [value]) => match raw(value) {
+            Value::Fields(fields) => Ok(list(fields.keys().cloned().map(Value::Str))),
+            Value::JsonValue(serde_json::Value::Object(fields)) => {
+                Ok(list(fields.keys().cloned().map(Value::Str)))
             }
+            Value::JsonValue(_) => Err(MagError::Eval(
+                "keys expects a JSON object, got another JSON value".into(),
+            )),
+            _ => Err(MagError::Eval("keys expects a map".into())),
+        },
+
+        ("=", [left, right]) => Ok(Value::Bool(equal(env, left, right))),
+        ("not", [value]) => Ok(Value::Bool(!truthy(value))),
+        ("or", [left, right]) => Ok(if truthy(left) { left } else { right }.clone()),
+        ("int_mul", [left, right]) => {
+            let (left, right) = (int(name, left)?, int(name, right)?);
+            left.checked_mul(right)
+                .map(Value::Int)
+                .ok_or_else(|| MagError::Eval(format!("int_mul overflow: {left} * {right}")))
         }
-        "first" => {
-            arity(args, 1)?;
-            match raw(&args[0]) {
-                Value::List(values) => values
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| MagError::Eval("first expects a non-empty List".into())),
-                _ => Err(MagError::Eval("first expects a List".into())),
-            }
+        ("int_gt", [left, right]) => Ok(Value::Bool(int(name, left)? > int(name, right)?)),
+        ("str", _) => Ok(Value::Str(args.iter().map(value_string).collect())),
+        ("strip_margin", [value]) => Ok(Value::Str(strip_margin(text(
+            value,
+            "strip_margin expects a String",
+        )?))),
+        ("replace", [value, from, to]) => {
+            let value = text(value, "replace expects a String")?;
+            let from = text(from, "replace expects a String pattern")?;
+            let to = text(to, "replace expects a String replacement")?;
+            Ok(Value::Str(value.replace(from, to)))
         }
-        "concat" => {
-            arity(args, 2)?;
-            match (raw(&args[0]), raw(&args[1])) {
-                (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
-                (Value::List(a), Value::List(b)) => Ok(Value::List(std::sync::Arc::new(
-                    a.iter().chain(b.iter()).cloned().collect(),
-                ))),
-                _ => Err(MagError::Eval(
-                    "concat expects matching strings or collections".into(),
-                )),
-            }
-        }
-        "int_mul" | "int_gt" => {
-            arity(args, 2)?;
-            let (Value::Int(left), Value::Int(right)) = (raw(&args[0]), raw(&args[1])) else {
-                return Err(MagError::Type(format!("{name} expects Int arguments")));
-            };
-            if name == "int_mul" {
-                left.checked_mul(*right)
-                    .map(Value::Int)
-                    .ok_or_else(|| MagError::Eval(format!("int_mul overflow: {left} * {right}")))
-            } else {
-                Ok(Value::Bool(left > right))
-            }
-        }
-        "=" => {
-            arity(args, 2)?;
-            Ok(Value::Bool(equal(env, &args[0], &args[1])))
-        }
-        "fail" => {
-            arity(args, 1)?;
-            let diagnostic = crate::json::value_to_json(env, &args[0])?;
+        ("canonical", [value]) => canonical_text(env, value),
+        ("artifact", [value]) => Ok(Value::Artifact(crate::json::value_to_json(env, value)?)),
+        ("fail", [value]) => {
+            let diagnostic = crate::json::value_to_json(env, value)?;
             Err(MagError::Eval(format!("validation failed: {diagnostic}")))
         }
-        "host_input" => {
-            arity(args, 2)?;
-            let key = raw(&args[0])
-                .as_str()
-                .ok_or_else(|| MagError::Type("host_input key must be a String".into()))?;
-            let Value::TypeTag(expected) = raw(&args[1]) else {
-                return Err(MagError::Type("host_input expects a TypeTag".into()));
+        ("function_name", [function]) => {
+            let Value::Fn(function) = raw(function) else {
+                return Err(expects(name, "a function"));
             };
-            let host_inputs = env.lookup_by_type("inputs", &MagType::HostInputs)?;
-            let Value::HostInputs(inputs) = raw(&host_inputs) else {
-                return Err(MagError::Type(
-                    "host_input requires compiler host inputs".into(),
-                ));
-            };
-            let value = inputs
-                .get(key)
-                .ok_or_else(|| MagError::Type(format!("host input {key:?} is not present")))?;
-            crate::json::decode_typed_value(env, value, &expected.to_mag_type())
-                .map_err(|error| MagError::Type(format!("host input {key:?}: {error}")))
+            function.checked.name.clone().map(Value::Str).ok_or_else(|| {
+                MagError::Eval(
+                    "function_name requires a function bound by let; anonymous closures have no authored identity"
+                        .into(),
+                )
+            })
         }
-        "type_evidence" => {
-            arity(args, 1)?;
-            match raw(&args[0]) {
-                Value::TypeTag(ty) => Ok(Value::TypeDescriptor(ty.clone())),
-                other => Err(MagError::Type(format!(
-                    "type_evidence expects TypeTag, got {}",
-                    other.type_name()
-                ))),
+        ("read" | "read_json", [path, values @ ..]) => {
+            let path = path
+                .as_str()
+                .ok_or_else(|| MagError::Eval(format!("{name} path must be a string")))?;
+            if name == "read" {
+                read_text(env, path, values.first())
+            } else {
+                read_json(env, path)
             }
         }
-        "type_schema" => {
-            arity(args, 1)?;
-            let ty = match raw(&args[0]) {
-                Value::TypeTag(ty) => ty,
-                other => {
-                    return Err(MagError::Type(format!(
-                        "type_schema expects TypeTag, got {}",
-                        other.type_name()
-                    )))
-                }
+        ("host_input", [key, expected]) => {
+            let key = text(key, "host_input key must be a String")?;
+            let Value::TypeTag(expected) = raw(expected) else {
+                return Err(expects(name, "a TypeTag"));
             };
+            host_input(env, key, expected)
+        }
+
+        ("type_evidence" | "type_schema", [ty]) => {
+            let Value::TypeTag(ty) = raw(ty) else {
+                let what = format!("TypeTag, got {}", raw(ty).type_name());
+                return Err(expects(name, &what));
+            };
+            if name == "type_evidence" {
+                return Ok(Value::TypeDescriptor(ty.clone()));
+            }
             let schema = crate::schema::TypeSchema::reify(env, &ty.to_mag_type())?;
             Ok(Value::TypeSchema(schema))
         }
-        "type_constructor" => {
-            arity(args, 1)?;
-            let Value::TypeDescriptor(ty) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "type_constructor expects a TypeDescriptor".into(),
-                ));
-            };
-            let name = match ty {
-                ConcreteType::Named { name, .. } | ConcreteType::Adt { name, .. } => name.clone(),
-                _ => String::new(),
-            };
-            Ok(Value::Str(name))
+        ("descriptor_schema", [ty]) => Ok(Value::TypeSchema(
+            crate::schema::TypeSchema::from_concrete(descriptor(name, ty)?)?,
+        )),
+        ("type_id", [ty]) => Ok(Value::SemanticTypeId(descriptor(name, ty)?.stable_id())),
+        ("value_type_id", [_, ty]) => match raw(ty) {
+            Value::TypeTag(ty) | Value::TypeDescriptor(ty) => {
+                Ok(Value::SemanticTypeId(ty.stable_id()))
+            }
+            _ => Err(MagError::Type(
+                "value type evidence must be TypeTag or TypeDescriptor".into(),
+            )),
+        },
+        ("value_type_evidence", [_, ty]) => {
+            Ok(Value::TypeDescriptor(descriptor(name, ty)?.clone()))
         }
-        "adt_constructor_payload" => {
-            arity(args, 2)?;
-            let Value::TypeDescriptor(ty) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "adt_constructor_payload expects a TypeDescriptor".into(),
-                ));
-            };
-            let Value::Str(name) = raw(&args[1]) else {
-                return Err(MagError::Type(
-                    "adt_constructor_payload expects a constructor name".into(),
-                ));
-            };
+        ("type_constructor", [ty]) => Ok(Value::Str(match descriptor(name, ty)? {
+            ConcreteType::Named { name, .. } | ConcreteType::Adt { name, .. } => name.clone(),
+            _ => String::new(),
+        })),
+        ("type_arguments", [ty]) => Ok(descriptors(match descriptor(name, ty)? {
+            ConcreteType::Named { arguments, .. } | ConcreteType::Adt { arguments, .. } => {
+                arguments.as_slice()
+            }
+            _ => &[],
+        })),
+        ("type_components", [ty]) => Ok(descriptors(descriptor(name, ty)?.parts())),
+        ("list_type", [ty]) => Ok(Value::TypeDescriptor(ConcreteType::List {
+            item: Box::new(descriptor(name, ty)?.clone()),
+        })),
+        ("adt_constructor_payload", [ty, constructor]) => {
+            let ty = descriptor(name, ty)?;
+            let constructor = text(
+                constructor,
+                "adt_constructor_payload expects a constructor name",
+            )?;
             let ConcreteType::Adt { constructors, .. } = ty else {
                 return Err(MagError::Type(
                     "adt_constructor_payload requires an ADT owner".into(),
                 ));
             };
-            let payload = constructors
+            let member = constructors
                 .iter()
-                .find(|constructor| constructor.name == name.as_ref())
-                .ok_or_else(|| {
-                    MagError::Type(format!("constructor {name} is not a member of this ADT"))
-                })?;
-            Ok(Value::TypeDescriptor(payload.payload.clone()))
+                .find(|member| member.name == constructor);
+            let member = member.ok_or_else(|| {
+                MagError::Type(format!(
+                    "constructor {constructor} is not a member of this ADT"
+                ))
+            })?;
+            Ok(Value::TypeDescriptor(member.payload.clone()))
         }
-        "type_arguments" => {
-            arity(args, 1)?;
-            let Value::TypeDescriptor(ty) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "type_arguments expects a TypeDescriptor".into(),
-                ));
+        ("conforms", [value, ty]) => {
+            let ty = descriptor(name, ty)?.to_mag_type();
+            let Ok(schema) = crate::schema::TypeSchema::reify(env, &ty) else {
+                return Ok(Value::Bool(false));
             };
-            let arguments: &[ConcreteType] = match ty {
-                ConcreteType::Named { arguments, .. } | ConcreteType::Adt { arguments, .. } => {
-                    arguments
-                }
-                _ => &[],
-            };
-            Ok(Value::List(std::sync::Arc::new(
-                arguments
-                    .iter()
-                    .cloned()
-                    .map(Value::TypeDescriptor)
-                    .collect(),
-            )))
+            let value = crate::json::value_to_json(env, value)?.to_string();
+            Ok(Value::Bool(schema.validate_json(&value).ok))
         }
-        "type_components" => {
-            arity(args, 1)?;
-            let Value::TypeDescriptor(ty) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "type_components expects a TypeDescriptor".into(),
-                ));
-            };
-            use crate::types::ConcreteNamedBody;
-            let components: Vec<&ConcreteType> = match ty {
-                ConcreteType::Named {
-                    arguments, body, ..
-                } => arguments
-                    .iter()
-                    .chain(match body {
-                        ConcreteNamedBody::Fields { fields } => fields.values().collect::<Vec<_>>(),
-                        ConcreteNamedBody::Alias { ty } => vec![ty.as_ref()],
-                    })
-                    .collect(),
-                ConcreteType::Adt {
-                    arguments,
-                    constructors,
-                    ..
-                } => arguments
-                    .iter()
-                    .chain(constructors.iter().map(|c| &c.payload))
-                    .collect(),
-                ConcreteType::List { item } | ConcreteType::Set { item } => vec![item.as_ref()],
-                ConcreteType::Map { key, value } => vec![key.as_ref(), value.as_ref()],
-                ConcreteType::Product { items } => items.iter().collect(),
-                _ => vec![],
-            };
-            Ok(Value::List(std::sync::Arc::new(
-                components
-                    .into_iter()
-                    .cloned()
-                    .map(Value::TypeDescriptor)
-                    .collect(),
-            )))
-        }
-        "list_type" => {
-            arity(args, 1)?;
-            let Value::TypeDescriptor(item) = raw(&args[0]) else {
-                return Err(MagError::Type("list_type expects a TypeDescriptor".into()));
-            };
-            Ok(Value::TypeDescriptor(ConcreteType::List {
-                item: Box::new(item.clone()),
-            }))
-        }
-        "descriptor_schema" => {
-            arity(args, 1)?;
-            let Value::TypeDescriptor(ty) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "descriptor_schema expects a TypeDescriptor".into(),
-                ));
-            };
-            Ok(Value::TypeSchema(crate::schema::TypeSchema::from_concrete(
-                ty,
-            )?))
-        }
-        "type_id" => {
-            arity(args, 1)?;
-            let Value::TypeDescriptor(ty) = raw(&args[0]) else {
-                return Err(MagError::Type("type_id expects a TypeDescriptor".into()));
-            };
-            Ok(Value::SemanticTypeId(ty.stable_id()))
-        }
-        "value_type_id" => {
-            arity(args, 2)?;
-            let declared = declared_value_type(&args[1])?;
-            Ok(Value::SemanticTypeId(declared.stable_id()))
-        }
-        "value_type_evidence" => {
-            arity(args, 2)?;
-            let Value::TypeDescriptor(declared) = raw(&args[1]) else {
-                return Err(MagError::Type(
-                    "value_type_evidence expects a TypeDescriptor".into(),
-                ));
-            };
-            Ok(Value::TypeDescriptor(declared.clone()))
-        }
-        "pack" => {
-            arity(args, 1)?;
-            Ok(Value::PackedValue(std::sync::Arc::new(args[0].clone())))
-        }
-        "packed_empty_record" => {
-            arity(args, 1)?;
-            let Value::PackedValue(value) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "packed_empty_record expects PackedValue".into(),
-                ));
-            };
-            Ok(Value::Bool(
-                matches!(raw(value), Value::Fields(fields) if fields.is_empty()),
-            ))
-        }
-        "packed_path_strings" => {
-            arity(args, 3)?;
-            let Value::PackedValue(value) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "packed_path_strings expects PackedValue".into(),
-                ));
-            };
-            let Value::List(path) = raw(&args[1]) else {
-                return Err(MagError::Type(
-                    "packed_path_strings expects a String path".into(),
-                ));
-            };
-            let path = path
-                .iter()
-                .map(|segment| {
-                    segment.as_str().ok_or_else(|| {
-                        MagError::Type("packed_path_strings expects a String path".into())
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let Value::Bool(expect_list) = raw(&args[2]) else {
-                return Err(MagError::Type(
-                    "packed_path_strings expects Bool as its third argument".into(),
-                ));
-            };
-
-            let mut selected = value.as_ref();
-            for (index, segment) in path.iter().enumerate() {
-                let Value::Fields(fields) = raw(selected) else {
-                    let parent = if index == 0 {
-                        "<root>".to_owned()
-                    } else {
-                        path[..index].join(".")
-                    };
-                    return Err(MagError::Eval(format!(
-                        "packed_path_strings cannot traverse {parent}: expected record, got {}",
-                        raw(selected).type_name()
-                    )));
-                };
-                selected = fields.get(*segment).ok_or_else(|| {
-                    MagError::Eval(format!(
-                        "packed_path_strings path {} has no field {segment:?}",
-                        if index == 0 {
-                            "<root>".to_owned()
-                        } else {
-                            path[..index].join(".")
-                        }
-                    ))
-                })?;
-            }
-
-            let selected_path = if path.is_empty() {
-                "<root>".to_owned()
-            } else {
-                path.join(".")
-            };
-            let strings = if *expect_list {
-                let Value::List(values) = raw(selected) else {
-                    return Err(MagError::Eval(format!(
-                        "packed_path_strings expected List<String> at {selected_path}, got {}",
-                        raw(selected).type_name()
-                    )));
-                };
-                values
-                    .iter()
-                    .map(|value| {
-                        value.as_str().map(ToOwned::to_owned).ok_or_else(|| {
-                            MagError::Eval(format!(
-                                "packed_path_strings expected List<String> at {selected_path}, got list containing {}",
-                                raw(value).type_name()
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                vec![selected.as_str().map(ToOwned::to_owned).ok_or_else(|| {
-                    MagError::Eval(format!(
-                        "packed_path_strings expected String at {selected_path}, got {}",
-                        raw(selected).type_name()
-                    ))
-                })?]
-            };
-            Ok(Value::List(std::sync::Arc::new(
-                strings.into_iter().map(Value::Str).collect(),
-            )))
-        }
-        "packed_record_has_only_key" => {
-            arity(args, 2)?;
-            let Value::PackedValue(value) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "packed_record_has_only_key expects PackedValue".into(),
-                ));
-            };
-            let key = args[1]
-                .as_str()
-                .ok_or_else(|| MagError::Type("packed record key must be String".into()))?;
-            Ok(Value::Bool(matches!(
-                raw(value),
-                Value::Fields(fields) if fields.len() == 1 && fields.contains_key(key)
-            )))
-        }
-        "packed_record_has_only_keys" => {
-            arity(args, 2)?;
-            let Value::PackedValue(value) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "packed_record_has_only_keys expects PackedValue".into(),
-                ));
-            };
-            let values = match raw(&args[1]) {
-                Value::List(values) => values,
-                _ => {
-                    return Err(MagError::Type(
-                        "packed_record_has_only_keys expects a String list".into(),
-                    ))
-                }
-            };
-            let keys = values
-                .iter()
-                .map(|value| {
-                    value.as_str().ok_or_else(|| {
-                        MagError::Type("packed_record_has_only_keys expects a String list".into())
-                    })
-                })
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            Ok(Value::Bool(matches!(
-                raw(value),
-                Value::Fields(fields)
-                    if fields.len() == keys.len()
-                        && fields.keys().all(|key| keys.contains(key.as_str()))
-            )))
-        }
-        "packed_field_conforms" => {
-            arity(args, 3)?;
-            let Value::PackedValue(value) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "packed_field_conforms expects PackedValue".into(),
-                ));
-            };
-            let key = args[1]
-                .as_str()
-                .ok_or_else(|| MagError::Type("packed record key must be String".into()))?;
-            let Value::TypeDescriptor(ty) = raw(&args[2]) else {
-                return Err(MagError::Type(
-                    "packed_field_conforms expects TypeDescriptor".into(),
-                ));
-            };
-            let valid = match raw(value) {
-                Value::Fields(fields) => fields
-                    .get(key)
-                    .is_some_and(|field| validate_value(env, field, &ty.to_mag_type()).is_ok()),
-                _ => false,
-            };
-            Ok(Value::Bool(valid))
-        }
-        "descriptor_accepts" | "descriptor_accepts_value" => {
-            arity(args, 2)?;
-            let Value::TypeDescriptor(target) = raw(&args[0]) else {
-                return Err(MagError::Type(format!(
-                    "{name} expects TypeDescriptor arguments"
-                )));
-            };
-            let Value::TypeDescriptor(source) = raw(&args[1]) else {
-                return Err(MagError::Type(format!(
-                    "{name} expects TypeDescriptor arguments"
-                )));
+        ("descriptor_accepts" | "descriptor_accepts_value", [target, source]) => {
+            let (Value::TypeDescriptor(target), Value::TypeDescriptor(source)) =
+                (raw(target), raw(source))
+            else {
+                return Err(expects(name, "TypeDescriptor arguments"));
             };
             Ok(Value::Bool(if name == "descriptor_accepts_value" {
                 target.accepts(source)
@@ -1626,218 +1129,393 @@ fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
                 target.accepts_edge_source(source)
             }))
         }
-        "descriptor_input_covered_by" => {
-            arity(args, 2)?;
-            let Value::TypeDescriptor(target) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "descriptor_input_covered_by expects a TypeDescriptor target".into(),
-                ));
+        (
+            "descriptor_input_covered_by"
+            | "descriptor_output_covered_by"
+            | "descriptor_input_assignments",
+            [target, others],
+        ) => {
+            let Value::TypeDescriptor(target) = raw(target) else {
+                return Err(expects(name, "a TypeDescriptor target"));
             };
-            let sources = match raw(&args[1]) {
-                Value::List(sources) => sources,
-                _ => {
-                    return Err(MagError::Type(
-                        "descriptor_input_covered_by expects a descriptor list".into(),
-                    ))
+            let others = descriptor_list(name, others)?;
+            match name {
+                "descriptor_input_covered_by" => {
+                    Ok(Value::Bool(target.input_is_covered_by(&others)))
                 }
-            };
-            let sources = sources
-                .iter()
-                .map(|source| match raw(source) {
-                    Value::TypeDescriptor(source) => Ok(source.clone()),
-                    _ => Err(MagError::Type(
-                        "descriptor_input_covered_by expects a descriptor list".into(),
-                    )),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Value::Bool(target.input_is_covered_by(&sources)))
-        }
-        "descriptor_input_assignments" => {
-            arity(args, 2)?;
-            let Value::TypeDescriptor(target) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "descriptor_input_assignments expects a TypeDescriptor target".into(),
-                ));
-            };
-            let sources = descriptor_list(
-                &args[1],
-                "descriptor_input_assignments expects a descriptor list",
-            )?;
-            let result = target.assign_input_sources(&sources);
-            let (compatibility_checks, search_branches) = if env.profiling_enabled() {
-                descriptor_assignment_search_profile(target, &sources)
-            } else {
-                (0, 0)
-            };
-            env.profile_counters(|counters| {
-                counters.descriptor_assignment_sources_examined = counters
-                    .descriptor_assignment_sources_examined
-                    .saturating_add(sources.len() as u64);
-                if let ConcreteType::Product { items } = target {
-                    counters.descriptor_assignment_target_product_occurrences = counters
-                        .descriptor_assignment_target_product_occurrences
-                        .saturating_add(items.len() as u64);
+                "descriptor_output_covered_by" => {
+                    Ok(Value::Bool(target.output_is_covered_by(&others)))
                 }
-                counters.descriptor_assignment_compatibility_checks = counters
-                    .descriptor_assignment_compatibility_checks
-                    .saturating_add(compatibility_checks);
-                counters.descriptor_assignment_search_branches = counters
-                    .descriptor_assignment_search_branches
-                    .saturating_add(search_branches);
-                match &result {
-                    Ok(assignments) => {
-                        counters.descriptor_assignment_assignments_produced = counters
-                            .descriptor_assignment_assignments_produced
-                            .saturating_add(assignments.len() as u64);
-                    }
-                    Err(crate::types::InputAssignmentError::IncompleteCoverage) => {
-                        counters.descriptor_assignment_incomplete_outcomes = counters
-                            .descriptor_assignment_incomplete_outcomes
-                            .saturating_add(1);
-                    }
-                    Err(crate::types::InputAssignmentError::AmbiguousCoverage) => {
-                        counters.descriptor_assignment_ambiguous_outcomes = counters
-                            .descriptor_assignment_ambiguous_outcomes
-                            .saturating_add(1);
-                    }
-                }
-            });
-            result
-                .map(|assignments| {
-                    Value::List(std::sync::Arc::new(
-                        assignments
-                            .into_iter()
-                            .map(|position| {
-                                Value::Int(position.map_or(-1, |position| position as i64))
-                            })
-                            .collect(),
-                    ))
-                })
-                .map_err(|error| MagError::Type(error.to_string()))
-        }
-        "descriptor_output_covered_by" => {
-            arity(args, 2)?;
-            let Value::TypeDescriptor(target) = raw(&args[0]) else {
-                return Err(MagError::Type(
-                    "descriptor_output_covered_by expects a TypeDescriptor target".into(),
-                ));
-            };
-            let handlers = descriptor_list(
-                &args[1],
-                "descriptor_output_covered_by expects a descriptor list",
-            )?;
-            Ok(Value::Bool(target.output_is_covered_by(&handlers)))
-        }
-        "descriptor_table" => {
-            arity(args, 1)?;
-            let descriptors =
-                descriptor_list(&args[0], "descriptor_table expects a descriptor list")?;
-            let top_level = descriptors.len() as u64;
-            let recursive_nodes = descriptors.iter().map(descriptor_node_count).sum::<u64>();
-            let hashed_bytes = descriptors.iter().map(descriptor_hashed_bytes).sum::<u64>();
-            let mut declarations = BTreeMap::new();
-            let mut inserts = 0_u64;
-            let mut duplicates = 0_u64;
-            for descriptor in descriptors {
-                for (id, declaration) in descriptor.declarations()? {
-                    if let Some(existing) = declarations.insert(id.clone(), declaration.clone()) {
-                        duplicates = duplicates.saturating_add(1);
-                        if existing != declaration {
-                            return Err(MagError::Type(format!(
-                                "semantic type identity collision at {id}"
-                            )));
-                        }
-                    } else {
-                        inserts = inserts.saturating_add(1);
-                    }
-                }
+                _ => input_assignments(env, target, &others),
             }
-            env.profile_counters(|counters| {
-                counters.descriptor_table_top_level_descriptors = counters
-                    .descriptor_table_top_level_descriptors
-                    .saturating_add(top_level);
-                counters.descriptor_table_recursive_nodes = counters
-                    .descriptor_table_recursive_nodes
-                    .saturating_add(recursive_nodes);
-                counters.descriptor_table_declaration_inserts = counters
-                    .descriptor_table_declaration_inserts
-                    .saturating_add(inserts);
-                counters.descriptor_table_duplicate_declaration_hits = counters
-                    .descriptor_table_duplicate_declaration_hits
-                    .saturating_add(duplicates);
-                counters.descriptor_table_stable_id_invocations = counters
-                    .descriptor_table_stable_id_invocations
-                    .saturating_add(recursive_nodes);
-                counters.descriptor_table_hashed_bytes = counters
-                    .descriptor_table_hashed_bytes
-                    .saturating_add(hashed_bytes);
-            });
-            Ok(Value::Map(std::sync::Arc::new(
-                declarations
-                    .into_iter()
-                    .map(|(id, descriptor)| (Value::Str(id), Value::TypeDescriptor(descriptor)))
-                    .collect(),
-            )))
         }
-        "not" => {
-            arity(args, 1)?;
-            Ok(Value::Bool(!truthy(&args[0])))
+        ("descriptor_table", [types]) => descriptor_table(env, &descriptor_list(name, types)?),
+
+        ("pack", [value]) => Ok(Value::PackedValue(Arc::new(value.clone()))),
+        ("packed_empty_record", [value]) => {
+            let fields = packed_fields(name, value)?;
+            Ok(Value::Bool(fields.is_some_and(BTreeMap::is_empty)))
         }
-        "or" => {
-            arity(args, 2)?;
-            Ok(if truthy(&args[0]) {
-                args[0].clone()
-            } else {
-                args[1].clone()
-            })
+        ("packed_record_has_only_key", [value, key]) => {
+            let fields = packed_fields(name, value)?;
+            let key = text(key, "packed record key must be String")?;
+            Ok(Value::Bool(fields.is_some_and(|fields| {
+                fields.len() == 1 && fields.contains_key(key)
+            })))
         }
-        "map" | "group_by" | "indexed_map" | "filter" | "flat_map" | "fold" | "sort_by" => {
-            collection_builtin(env, name, args)
+        ("packed_record_has_only_keys", [value, keys]) => {
+            let fields = packed_fields(name, value)?;
+            let keys = texts(keys, "packed_record_has_only_keys expects a String list")?;
+            let keys = keys.into_iter().collect::<BTreeSet<_>>();
+            Ok(Value::Bool(fields.is_some_and(|fields| {
+                fields.keys().map(String::as_str).eq(keys)
+            })))
         }
-        "read" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err(MagError::Eval(
-                    "read requires path and optional interpolation map".into(),
-                ));
-            }
-            let path = args[0]
-                .as_str()
-                .ok_or_else(|| MagError::Eval("read path must be a string".into()))?;
-            let full = resolve_workspace_path(env.source_dir(), path)?;
-            let mut s = env.read_file(&full, path)?;
-            env.observe(
-                || crate::observation::Query::read(env.source_dir(), path),
-                &full,
-                &s,
-            );
-            if let Some(Value::Fields(m)) = args.get(1) {
-                for (k, v) in m.iter() {
-                    s = s.replace(&format!("{{{{{k}}}}}"), &value_string(v));
-                }
-            }
-            Ok(Value::Str(s))
+        ("packed_field_conforms", [value, key, ty]) => {
+            let fields = packed_fields(name, value)?;
+            let key = text(key, "packed record key must be String")?;
+            let Value::TypeDescriptor(ty) = raw(ty) else {
+                return Err(expects(name, "TypeDescriptor"));
+            };
+            let field = fields.and_then(|fields| fields.get(key));
+            Ok(Value::Bool(field.is_some_and(|field| {
+                validate_value(env, field, &ty.to_mag_type()).is_ok()
+            })))
         }
-        "read_json" => {
-            arity(args, 1)?;
-            let path = args[0]
-                .as_str()
-                .ok_or_else(|| MagError::Eval("read_json path must be a string".into()))?;
-            let roots = std::iter::once(env.source_dir().to_path_buf())
-                .chain(env.module_roots().iter().cloned())
-                .collect::<Vec<_>>();
-            let full = crate::resolver::resolve_json(&roots, path)?;
-            let source = env.read_file(&full, path)?;
-            env.observe(
-                || crate::observation::Query::json(roots, path),
-                &full,
-                &source,
-            );
-            let value = serde_json::from_str(&source)
-                .map_err(|error| MagError::Eval(format!("cannot parse JSON {path}: {error}")))?;
-            Ok(Value::JsonValue(value))
+        ("packed_path_strings", [value, path, expect_list]) => {
+            let value = packed(name, value)?;
+            let path = texts(path, "packed_path_strings expects a String path")?;
+            let Value::Bool(expect_list) = raw(expect_list) else {
+                return Err(expects(name, "Bool as its third argument"));
+            };
+            packed_path_strings(value, &path, *expect_list)
         }
-        _ => Err(MagError::Eval(format!("unknown builtin {name}"))),
+        _ => Err(MagError::Eval(format!(
+            "no builtin {name} with {} arguments",
+            args.len()
+        ))),
     }
+}
+
+/// The counters of one builtin call: the items it goes through and copies.
+fn profile_builtin(counters: &mut OperationCounters, name: &str, args: &[Value]) {
+    let items = |index: usize| match args.get(index).map(raw) {
+        Some(Value::List(items) | Value::Product(items)) => items.len() as u64,
+        Some(Value::Fields(fields)) => fields.len() as u64,
+        _ => 0,
+    };
+    let count = |counters: &mut BTreeMap<String, u64>, items: u64| {
+        *counters.entry(name.to_owned()).or_default() += items;
+    };
+    count(&mut counters.builtin_calls_by_name, 1);
+    let input = match name {
+        "remove_at" | "descriptor_table" => items(0),
+        "map"
+        | "group_by"
+        | "indexed_map"
+        | "filter"
+        | "flat_map"
+        | "sort_by"
+        | "descriptor_input_assignments" => items(1),
+        "fold" => items(2),
+        "concat" => items(0) + items(1),
+        _ => return,
+    };
+    count(&mut counters.builtin_input_items_by_name, input);
+    if name == "concat" {
+        count(&mut counters.builtin_copied_items_by_name, input);
+    } else if name == "remove_at" {
+        count(&mut counters.builtin_cloned_items_by_name, input);
+        let shifted = match args.get(1).map(raw) {
+            Some(Value::Int(index)) if *index >= 0 => input.saturating_sub(*index as u64 + 1),
+            _ => 0,
+        };
+        count(&mut counters.builtin_shifted_items_by_name, shifted);
+    }
+}
+
+fn expects(name: &str, what: &str) -> MagError {
+    MagError::Type(format!("{name} expects {what}"))
+}
+
+fn map_entries<'a>(name: &str, value: &'a Value) -> Result<&'a Vec<(Value, Value)>, MagError> {
+    match raw(value) {
+        Value::Map(entries) => Ok(entries),
+        _ => Err(expects(name, "Map")),
+    }
+}
+
+fn set_items<'a>(name: &str, value: &'a Value) -> Result<&'a Vec<Value>, MagError> {
+    match raw(value) {
+        Value::Set(items) => Ok(items),
+        _ => Err(expects(name, "Set")),
+    }
+}
+
+fn collection<'a>(name: &str, value: &'a Value) -> Result<&'a Vec<Value>, MagError> {
+    match raw(value) {
+        Value::List(items) => Ok(items),
+        _ => Err(MagError::Eval(format!("{name} expects a collection"))),
+    }
+}
+
+fn int(name: &str, value: &Value) -> Result<i64, MagError> {
+    match raw(value) {
+        Value::Int(value) => Ok(*value),
+        _ => Err(expects(name, "Int arguments")),
+    }
+}
+
+fn text<'a>(value: &'a Value, error: &str) -> Result<&'a str, MagError> {
+    value.as_str().ok_or_else(|| MagError::Type(error.into()))
+}
+
+fn texts<'a>(value: &'a Value, error: &str) -> Result<Vec<&'a str>, MagError> {
+    match raw(value) {
+        Value::List(items) => items.iter().map(|item| text(item, error)).collect(),
+        _ => Err(MagError::Type(error.into())),
+    }
+}
+
+fn descriptor<'a>(name: &str, value: &'a Value) -> Result<&'a ConcreteType, MagError> {
+    match raw(value) {
+        Value::TypeDescriptor(ty) => Ok(ty),
+        _ => Err(expects(name, "a TypeDescriptor")),
+    }
+}
+
+fn descriptor_list(name: &str, value: &Value) -> Result<Vec<ConcreteType>, MagError> {
+    let types = match raw(value) {
+        Value::List(items) => items
+            .iter()
+            .map(|item| descriptor(name, item).ok().cloned())
+            .collect::<Option<_>>(),
+        _ => None,
+    };
+    types.ok_or_else(|| expects(name, "a descriptor list"))
+}
+
+fn list(items: impl Iterator<Item = Value>) -> Value {
+    Value::List(Arc::new(items.collect()))
+}
+
+fn descriptors<'a>(types: impl IntoIterator<Item = &'a ConcreteType>) -> Value {
+    list(types.into_iter().cloned().map(Value::TypeDescriptor))
+}
+
+fn count(items: usize) -> Value {
+    Value::Int(items as i64)
+}
+
+/// The items of a list, each with the text that a callback has for it.
+fn keyed(
+    env: &Env,
+    name: &str,
+    function: &Value,
+    items: &Value,
+) -> Result<Vec<(String, Value)>, MagError> {
+    collection(name, items)?
+        .iter()
+        .map(|item| {
+            let key = apply(env, function, std::slice::from_ref(item))?;
+            let key = key
+                .as_str()
+                .ok_or_else(|| MagError::Eval(format!("{name} callback must return String")))?;
+            Ok((key.to_owned(), item.clone()))
+        })
+        .collect()
+}
+
+fn canonical_text(env: &Env, value: &Value) -> Result<Value, MagError> {
+    let json = crate::json::canonicalize_json(crate::json::value_to_json(env, value)?);
+    let text = json.to_string();
+    env.profile_counters(|counters| {
+        counters.canonicalization_recursive_visits += json_recursive_visits(&json);
+        counters.canonicalization_serialized_bytes += text.len() as u64;
+    });
+    Ok(Value::Str(text))
+}
+
+/// A file of the program, with `{{name}}` replaced by the fields of `values`.
+fn read_text(env: &Env, path: &str, values: Option<&Value>) -> Result<Value, MagError> {
+    let full = resolve_workspace_path(env.source_dir(), path)?;
+    let mut text = env.read_file(&full, path)?;
+    env.observe(
+        || crate::observation::Query::read(env.source_dir(), path),
+        &full,
+        &text,
+    );
+    if let Some(Value::Fields(values)) = values {
+        for (name, value) in values.iter() {
+            text = text.replace(&format!("{{{{{name}}}}}"), &value_string(value));
+        }
+    }
+    Ok(Value::Str(text))
+}
+
+fn read_json(env: &Env, path: &str) -> Result<Value, MagError> {
+    let roots = std::iter::once(env.source_dir().to_path_buf())
+        .chain(env.module_roots().iter().cloned())
+        .collect::<Vec<_>>();
+    let full = crate::resolver::resolve_json(&roots, path)?;
+    let source = env.read_file(&full, path)?;
+    env.observe(
+        || crate::observation::Query::json(roots, path),
+        &full,
+        &source,
+    );
+    let value = serde_json::from_str(&source)
+        .map_err(|error| MagError::Eval(format!("cannot parse JSON {path}: {error}")))?;
+    Ok(Value::JsonValue(value))
+}
+
+/// A value that the caller of the compiler passed in.
+fn host_input(env: &Env, key: &str, expected: &ConcreteType) -> Result<Value, MagError> {
+    let host_inputs = env.lookup_by_type("inputs", &MagType::HostInputs)?;
+    let Value::HostInputs(inputs) = raw(&host_inputs) else {
+        return Err(MagError::Type(
+            "host_input requires compiler host inputs".into(),
+        ));
+    };
+    let value = inputs
+        .get(key)
+        .ok_or_else(|| MagError::Type(format!("host input {key:?} is not present")))?;
+    crate::json::decode_typed_value(env, value, &expected.to_mag_type())
+        .map_err(|error| MagError::Type(format!("host input {key:?}: {error}")))
+}
+
+fn packed<'a>(name: &str, value: &'a Value) -> Result<&'a Value, MagError> {
+    match raw(value) {
+        Value::PackedValue(value) => Ok(value),
+        _ => Err(expects(name, "PackedValue")),
+    }
+}
+
+/// The fields of a packed value, if it is a record.
+fn packed_fields<'a>(
+    name: &str,
+    value: &'a Value,
+) -> Result<Option<&'a BTreeMap<String, Value>>, MagError> {
+    Ok(match raw(packed(name, value)?) {
+        Value::Fields(fields) => Some(fields),
+        _ => None,
+    })
+}
+
+/// The text, or the list of texts, that a packed record has at `path`.
+fn packed_path_strings(value: &Value, path: &[&str], expect_list: bool) -> Result<Value, MagError> {
+    let written = |path: &[&str]| match path {
+        [] => "<root>".to_owned(),
+        path => path.join("."),
+    };
+    let mut selected = value;
+    for (index, segment) in path.iter().enumerate() {
+        let Value::Fields(fields) = raw(selected) else {
+            return Err(MagError::Eval(format!(
+                "packed_path_strings cannot traverse {}: expected record, got {}",
+                written(&path[..index]),
+                raw(selected).type_name()
+            )));
+        };
+        selected = fields.get(*segment).ok_or_else(|| {
+            MagError::Eval(format!(
+                "packed_path_strings path {} has no field {segment:?}",
+                written(&path[..index])
+            ))
+        })?;
+    }
+    let mismatch = |expected: &str, got: String| {
+        MagError::Eval(format!(
+            "packed_path_strings expected {expected} at {}, got {got}",
+            written(path)
+        ))
+    };
+    let strings = if expect_list {
+        let Value::List(values) = raw(selected) else {
+            return Err(mismatch("List<String>", raw(selected).type_name().into()));
+        };
+        values
+            .iter()
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    let got = format!("list containing {}", raw(value).type_name());
+                    mismatch("List<String>", got)
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let text = selected.as_str();
+        vec![text.ok_or_else(|| mismatch("String", raw(selected).type_name().into()))?]
+    };
+    Ok(list(
+        strings.into_iter().map(|text| Value::Str(text.to_owned())),
+    ))
+}
+
+/// For each source, the position in the product `target` that it feeds, or -1 when
+/// it feeds the whole input.
+fn input_assignments(
+    env: &Env,
+    target: &ConcreteType,
+    sources: &[ConcreteType],
+) -> Result<Value, MagError> {
+    let result = target.assign_input_sources(sources);
+    env.profile_counters(|counters| {
+        let (checks, branches) = descriptor_assignment_search_profile(target, sources);
+        counters.descriptor_assignment_compatibility_checks += checks;
+        counters.descriptor_assignment_search_branches += branches;
+        counters.descriptor_assignment_sources_examined += sources.len() as u64;
+        if let ConcreteType::Product { items } = target {
+            counters.descriptor_assignment_target_product_occurrences += items.len() as u64;
+        }
+        match &result {
+            Ok(assignments) => {
+                counters.descriptor_assignment_assignments_produced += assignments.len() as u64;
+            }
+            Err(InputAssignmentError::IncompleteCoverage) => {
+                counters.descriptor_assignment_incomplete_outcomes += 1;
+            }
+            Err(InputAssignmentError::AmbiguousCoverage) => {
+                counters.descriptor_assignment_ambiguous_outcomes += 1;
+            }
+        }
+    });
+    let positions = result.map_err(|error| MagError::Type(error.to_string()))?;
+    Ok(list(positions.into_iter().map(|position| {
+        Value::Int(position.map_or(-1, |position| position as i64))
+    })))
+}
+
+/// The declarations of the given types and of the types inside them, by their ids.
+fn descriptor_table(env: &Env, types: &[ConcreteType]) -> Result<Value, MagError> {
+    let mut declarations = BTreeMap::new();
+    let mut duplicates = 0_u64;
+    for ty in types {
+        for (id, declaration) in ty.declarations()? {
+            if let Some(existing) = declarations.insert(id.clone(), declaration.clone()) {
+                duplicates += 1;
+                if existing != declaration {
+                    return Err(MagError::Type(format!(
+                        "semantic type identity collision at {id}"
+                    )));
+                }
+            }
+        }
+    }
+    env.profile_counters(|counters| {
+        let nodes = types.iter().map(descriptor_node_count).sum::<u64>();
+        counters.descriptor_table_top_level_descriptors += types.len() as u64;
+        counters.descriptor_table_recursive_nodes += nodes;
+        counters.descriptor_table_declaration_inserts += declarations.len() as u64;
+        counters.descriptor_table_duplicate_declaration_hits += duplicates;
+        counters.descriptor_table_stable_id_invocations += nodes;
+        counters.descriptor_table_hashed_bytes +=
+            types.iter().map(descriptor_hashed_bytes).sum::<u64>();
+    });
+    let entries = declarations
+        .into_iter()
+        .map(|(id, ty)| (Value::Str(id), Value::TypeDescriptor(ty)));
+    Ok(Value::Map(Arc::new(entries.collect())))
 }
 
 fn json_recursive_visits(value: &serde_json::Value) -> u64 {
@@ -1845,124 +1523,6 @@ fn json_recursive_visits(value: &serde_json::Value) -> u64 {
         serde_json::Value::Array(items) => items.iter().map(json_recursive_visits).sum(),
         serde_json::Value::Object(fields) => fields.values().map(json_recursive_visits).sum(),
         _ => 0,
-    }
-}
-
-fn canonical_json(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(canonical_json).collect())
-        }
-        serde_json::Value::Object(fields) => {
-            let sorted = fields
-                .into_iter()
-                .map(|(key, value)| (key, canonical_json(value)))
-                .collect::<BTreeMap<_, _>>();
-            serde_json::Value::Object(sorted.into_iter().collect())
-        }
-        scalar => scalar,
-    }
-}
-
-fn collection_builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
-    let seq = |v: &Value| match raw(v) {
-        Value::List(v) => Ok(v.clone()),
-        _ => Err(MagError::Eval(format!("{name} expects a collection"))),
-    };
-    match name {
-        "map" => {
-            arity(args, 2)?;
-            Ok(Value::List(std::sync::Arc::new(
-                seq(&args[1])?
-                    .iter()
-                    .map(|v| apply(env, &args[0], std::slice::from_ref(v)))
-                    .collect::<Result<_, _>>()?,
-            )))
-        }
-        "group_by" => {
-            arity(args, 2)?;
-            let mut groups = BTreeMap::<String, Vec<Value>>::new();
-            for value in seq(&args[1])?.iter() {
-                let key = apply(env, &args[0], std::slice::from_ref(value))?;
-                let key = key
-                    .as_str()
-                    .ok_or_else(|| MagError::Eval("group_by callback must return String".into()))?;
-                groups
-                    .entry(key.to_owned())
-                    .or_default()
-                    .push(value.clone());
-            }
-            Ok(Value::Map(std::sync::Arc::new(
-                groups
-                    .into_iter()
-                    .map(|(key, values)| {
-                        (Value::Str(key), Value::List(std::sync::Arc::new(values)))
-                    })
-                    .collect(),
-            )))
-        }
-        "indexed_map" => {
-            arity(args, 2)?;
-            Ok(Value::List(std::sync::Arc::new(
-                seq(&args[1])?
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(index, value)| apply(env, &args[0], &[Value::Int(index as i64), value]))
-                    .collect::<Result<_, _>>()?,
-            )))
-        }
-        "filter" => {
-            arity(args, 2)?;
-            let mut out = vec![];
-            for v in seq(&args[1])?.iter().cloned() {
-                if truthy(&apply(env, &args[0], std::slice::from_ref(&v))?) {
-                    out.push(v)
-                }
-            }
-            Ok(Value::List(std::sync::Arc::new(out)))
-        }
-        "flat_map" => {
-            arity(args, 2)?;
-            let mut out = vec![];
-            for v in seq(&args[1])?.iter().cloned() {
-                out.extend(seq(&apply(env, &args[0], &[v])?)?.iter().cloned())
-            }
-            Ok(Value::List(std::sync::Arc::new(out)))
-        }
-        "fold" => {
-            arity(args, 3)?;
-            let mut acc = args[1].clone();
-            let held = env.held_results();
-            for v in seq(&args[2])?.iter().cloned() {
-                acc = apply(env, &args[0], &[acc, v])?;
-                // Only the last accumulator is needed, unlike a map's results.
-                env.hold_result(held, Some(&acc));
-            }
-            Ok(acc)
-        }
-        "sort_by" => {
-            arity(args, 2)?;
-            let mut keyed = seq(&args[1])?
-                .iter()
-                .cloned()
-                .map(|value| {
-                    let key = apply(env, &args[0], std::slice::from_ref(&value))?;
-                    let key = key
-                        .as_str()
-                        .ok_or_else(|| {
-                            MagError::Eval("sort_by callback must return String".into())
-                        })?
-                        .to_owned();
-                    Ok((key, value))
-                })
-                .collect::<Result<Vec<_>, MagError>>()?;
-            keyed.sort_by(|left, right| left.0.cmp(&right.0));
-            Ok(Value::List(std::sync::Arc::new(
-                keyed.into_iter().map(|(_, value)| value).collect(),
-            )))
-        }
-        _ => unreachable!(),
     }
 }
 
@@ -2047,107 +1607,17 @@ fn descriptor_assignment_search_profile(
     (checks, branches)
 }
 
-fn descriptor_node_count(descriptor: &ConcreteType) -> u64 {
-    1 + match descriptor {
-        ConcreteType::Named {
-            arguments, body, ..
-        } => {
-            arguments.iter().map(descriptor_node_count).sum::<u64>()
-                + match body {
-                    crate::types::ConcreteNamedBody::Fields { fields } => {
-                        fields.values().map(descriptor_node_count).sum()
-                    }
-                    crate::types::ConcreteNamedBody::Alias { ty } => descriptor_node_count(ty),
-                }
-        }
-        ConcreteType::Adt {
-            arguments,
-            constructors,
-            ..
-        } => {
-            arguments.iter().map(descriptor_node_count).sum::<u64>()
-                + constructors
-                    .iter()
-                    .map(|constructor| descriptor_node_count(&constructor.payload))
-                    .sum::<u64>()
-        }
-        ConcreteType::List { item } | ConcreteType::Set { item } => descriptor_node_count(item),
-        ConcreteType::Map { key, value } => {
-            descriptor_node_count(key) + descriptor_node_count(value)
-        }
-        ConcreteType::Product { items } => items.iter().map(descriptor_node_count).sum(),
-        ConcreteType::JsonValue
-        | ConcreteType::Unit
-        | ConcreteType::Bool
-        | ConcreteType::Int
-        | ConcreteType::Float
-        | ConcreteType::String => 0,
-    }
+fn descriptor_node_count(ty: &ConcreteType) -> u64 {
+    let parts = ty.parts().into_iter();
+    1 + parts.map(descriptor_node_count).sum::<u64>()
 }
 
-fn descriptor_hashed_bytes(descriptor: &ConcreteType) -> u64 {
-    let own = serde_json::to_vec(descriptor).map_or(0, |bytes| bytes.len() as u64);
-    own + match descriptor {
-        ConcreteType::Named {
-            arguments, body, ..
-        } => {
-            arguments.iter().map(descriptor_hashed_bytes).sum::<u64>()
-                + match body {
-                    crate::types::ConcreteNamedBody::Fields { fields } => {
-                        fields.values().map(descriptor_hashed_bytes).sum()
-                    }
-                    crate::types::ConcreteNamedBody::Alias { ty } => descriptor_hashed_bytes(ty),
-                }
-        }
-        ConcreteType::Adt {
-            arguments,
-            constructors,
-            ..
-        } => {
-            arguments.iter().map(descriptor_hashed_bytes).sum::<u64>()
-                + constructors
-                    .iter()
-                    .map(|constructor| descriptor_hashed_bytes(&constructor.payload))
-                    .sum::<u64>()
-        }
-        ConcreteType::List { item } | ConcreteType::Set { item } => descriptor_hashed_bytes(item),
-        ConcreteType::Map { key, value } => {
-            descriptor_hashed_bytes(key) + descriptor_hashed_bytes(value)
-        }
-        ConcreteType::Product { items } => items.iter().map(descriptor_hashed_bytes).sum(),
-        ConcreteType::JsonValue
-        | ConcreteType::Unit
-        | ConcreteType::Bool
-        | ConcreteType::Int
-        | ConcreteType::Float
-        | ConcreteType::String => 0,
-    }
+fn descriptor_hashed_bytes(ty: &ConcreteType) -> u64 {
+    let own = serde_json::to_vec(ty).map_or(0, |bytes| bytes.len() as u64);
+    let parts = ty.parts().into_iter();
+    own + parts.map(descriptor_hashed_bytes).sum::<u64>()
 }
 
-fn descriptor_list(value: &Value, error: &str) -> Result<Vec<ConcreteType>, MagError> {
-    let values = match raw(value) {
-        Value::List(values) => values,
-        _ => return Err(MagError::Type(error.into())),
-    };
-    values
-        .iter()
-        .map(|value| match raw(value) {
-            Value::TypeDescriptor(descriptor) => Ok(descriptor.clone()),
-            _ => Err(MagError::Type(error.into())),
-        })
-        .collect()
-}
-
-fn arity<T>(args: &[T], expected: usize) -> Result<(), MagError> {
-    if args.len() == expected {
-        Ok(())
-    } else {
-        Err(MagError::Arity {
-            expected,
-            got: args.len(),
-        })
-    }
-}
 fn truthy(v: &Value) -> bool {
     !matches!(raw(v), Value::Unit | Value::Bool(false))
 }
@@ -2191,7 +1661,7 @@ fn strip_margin(value: &str) -> String {
 /// nothing more, and can say less: `none()` in a binding does not know its `T`.
 pub(crate) fn equal(env: &Env, a: &Value, b: &Value) -> bool {
     env.profile_counters(|counters| {
-        counters.value_equality_visits = counters.value_equality_visits.saturating_add(1);
+        counters.value_equality_visits += 1;
     });
     match (raw(a), raw(b)) {
         (Value::Unit, Value::Unit) => true,
@@ -2268,452 +1738,409 @@ fn raw(value: &Value) -> &Value {
     }
 }
 
-fn declared_value_type(value: &Value) -> Result<&ConcreteType, MagError> {
-    match raw(value) {
-        Value::TypeTag(declared) | Value::TypeDescriptor(declared) => Ok(declared),
-        _ => Err(MagError::Type(
-            "value type evidence must be TypeTag or TypeDescriptor".into(),
-        )),
+fn is_type_declaration(form: &Form) -> bool {
+    matches!(form, Form::Type(_))
+}
+
+/// The name a form declares. The record that a constructor declares inline has a
+/// name with a dot, which no import reaches.
+fn declared_name(form: &Form) -> Option<&String> {
+    match form {
+        Form::Type(declaration) if !declaration.name.contains('.') => Some(&declaration.name),
+        Form::Block(BlockItem::Let { name, .. }) => Some(name),
+        _ => None,
     }
 }
 
-/// A module's direct exports by name; `true` marks a type declaration.
-fn direct_module_exports(env: &Env, name: &str) -> Result<BTreeMap<String, bool>, MagError> {
-    let resolve_phase = env.profile_phase(Phase::ModuleResolve);
-    let path = crate::resolver::resolve_module(env.module_roots(), name)?;
-    drop(resolve_phase);
-    let read_phase = env.profile_phase(Phase::ModuleRead);
-    let source = std::fs::read_to_string(&path)
-        .map_err(|error| MagError::Eval(format!("cannot read module {name}: {error}")))?;
-    drop(read_phase);
-    let snapshot = crate::diagnostic::SourceSnapshot::file(&path, &source);
-    let profiler = env.profiler();
-    let authored = crate::syntax::parse_source(
-        &snapshot,
-        profiler.as_ref(),
-        crate::syntax::SourceRole::Module,
-    )?;
-    Ok(authored
-        .forms
-        .iter()
-        .filter_map(|form| match form {
-            Form::Type(declaration) if !declaration.name.contains('.') => {
-                Some((declaration.name.clone(), true))
-            }
-            Form::Block(crate::authored::BlockItem::Let { name, .. }) => {
-                Some((name.clone(), false))
-            }
-            _ => None,
-        })
-        .fold(BTreeMap::new(), |mut exports, (name, is_type)| {
-            *exports.entry(name).or_insert(false) |= is_type;
-            exports
-        }))
+/// What a module declares, by name.
+type ModuleValues = BTreeMap<String, Vec<Value>>;
+
+fn eval_module(env: &mut Env, name: &str) -> Result<ModuleValues, MagError> {
+    if let Some(values) = env.module_cached(name) {
+        return Ok(values);
+    }
+    env.begin_module(name)?;
+    let ModuleSource { path, text, parsed } = &*env.read_module(name)?;
+    env.observe(
+        || crate::observation::Query::module(env.module_roots(), name),
+        path,
+        text,
+    );
+    let mut module = env.module_env(name);
+    let eval_phase = env.profile_phase(Phase::ModuleEvaluate);
+    eval_program(&mut module, parsed)?;
+    drop(eval_phase);
+    let names = parsed.forms.iter().filter_map(declared_name);
+    let values = module.user_defs(&names.cloned().collect());
+    env.finish_module(name, values.clone());
+    Ok(values)
 }
 
-fn eval_imports(
-    env: &mut Env,
-    imports: &[crate::authored::Import],
-    authored: &Module,
-) -> Result<(), MagError> {
-    use crate::authored::ImportExposure;
+/// A declaration of an imported module.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Export {
+    module: String,
+    name: String,
+}
 
-    let mut direct_exports = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut exported_types = BTreeSet::<(String, String)>::new();
-    for import in imports {
-        if !direct_exports.contains_key(&import.module) {
-            let exports = direct_module_exports(env, &import.module)?;
-            exported_types.extend(
-                exports
-                    .iter()
-                    .filter(|(_, is_type)| **is_type)
-                    .map(|(name, _)| (import.module.clone(), name.clone())),
-            );
-            direct_exports.insert(import.module.clone(), exports.into_keys().collect());
-        }
-    }
+/// Something that a name in a module can mean. Ordered by its description.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Meaning {
+    description: String,
+    kind: MeaningKind,
+}
 
-    let mut bare = BTreeSet::new();
-    let mut suppressions = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut positive = BTreeSet::<(String, String, String)>::new();
-    let mut canonical_modules = BTreeSet::new();
-    let mut aliases = BTreeMap::<String, BTreeSet<String>>::new();
-    for import in imports {
-        let exports = direct_exports.get(&import.module).ok_or_else(|| {
-            MagError::Eval(format!("resolved import {} is unavailable", import.module))
-        })?;
-        match &import.exposure {
-            ImportExposure::Open => {
-                bare.insert(import.module.clone());
-                canonical_modules.insert(import.module.clone());
-            }
-            ImportExposure::Qualified => {
-                canonical_modules.insert(import.module.clone());
-            }
-            ImportExposure::NamespaceAlias(alias) => {
-                aliases
-                    .entry(alias.clone())
-                    .or_default()
-                    .insert(import.module.clone());
-            }
-            ImportExposure::Selective(selectors) => {
-                canonical_modules.insert(import.module.clone());
-                for selector in selectors {
-                    if !exports.contains(&selector.export) {
-                        return Err(MagError::Unresolved(format!(
-                            "{}.{} (import selector)",
-                            import.module, selector.export
-                        )));
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MeaningKind {
+    Builtin,
+    LocalType,
+    LocalValue,
+    /// The first part of the names of imported modules.
+    Namespace,
+    ImportedType,
+    ImportedValue,
+}
+
+/// The imports of one module.
+struct Imports<'a> {
+    imports: Vec<&'a Import>,
+    /// The names each imported module declares, and whether as a type.
+    exports: BTreeMap<String, BTreeMap<String, bool>>,
+    /// The modules whose declarations can be used by their full names.
+    qualified: BTreeSet<String>,
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    /// The declarations that names without a module stand for. One declaration can
+    /// come in several times, and overloads of a name are one declaration here.
+    opened: BTreeMap<String, BTreeSet<Export>>,
+}
+
+impl<'a> Imports<'a> {
+    fn read(env: &Env, module: &'a Module) -> Result<Self, MagError> {
+        let imports = module
+            .forms
+            .iter()
+            .filter_map(|form| match form {
+                Form::Import(import) => Some(import),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut exports = BTreeMap::new();
+        for import in &imports {
+            if !exports.contains_key(&import.module) {
+                let mut names = BTreeMap::new();
+                for form in &env.read_module(&import.module)?.parsed.forms {
+                    if let Some(name) = declared_name(form) {
+                        *names.entry(name.clone()).or_insert(false) |= is_type_declaration(form);
                     }
-                    if let Some(local) = &selector.local {
-                        positive.insert((
-                            import.module.clone(),
-                            selector.export.clone(),
-                            local.clone(),
-                        ));
-                    } else {
-                        suppressions
-                            .entry(import.module.clone())
-                            .or_default()
-                            .insert(selector.export.clone());
+                }
+                exports.insert(import.module.clone(), names);
+            }
+        }
+        let mut imports = Self {
+            imports,
+            exports,
+            qualified: BTreeSet::new(),
+            aliases: BTreeMap::new(),
+            opened: BTreeMap::new(),
+        };
+        imports.expose()?;
+        Ok(imports)
+    }
+
+    /// Reads what each import makes visible, and under which name.
+    fn expose(&mut self) -> Result<(), MagError> {
+        let mut open = BTreeSet::new();
+        let mut hidden = BTreeSet::new();
+        for import in &self.imports {
+            let module = &import.module;
+            match &import.exposure {
+                ImportExposure::NamespaceAlias(alias) => {
+                    let modules = self.aliases.entry(alias.clone()).or_default();
+                    modules.insert(module.clone());
+                    continue;
+                }
+                ImportExposure::Open => {
+                    open.insert(module);
+                }
+                ImportExposure::Qualified => {}
+                ImportExposure::Selective(selectors) => {
+                    for selector in selectors {
+                        if !self.exports[module].contains_key(&selector.export) {
+                            return Err(MagError::Unresolved(format!(
+                                "{module}.{} (import selector)",
+                                selector.export
+                            )));
+                        }
+                        let export = Export {
+                            module: module.clone(),
+                            name: selector.export.clone(),
+                        };
+                        match &selector.local {
+                            Some(local) => {
+                                let exports = self.opened.entry(local.clone()).or_default();
+                                exports.insert(export);
+                            }
+                            None => {
+                                hidden.insert(export);
+                            }
+                        }
                     }
                 }
             }
+            self.qualified.insert(module.clone());
         }
+        for module in open {
+            for name in self.exports[module].keys() {
+                let export = Export {
+                    module: module.clone(),
+                    name: name.clone(),
+                };
+                if !hidden.contains(&export) {
+                    self.opened.entry(name.clone()).or_default().insert(export);
+                }
+            }
+        }
+        Ok(())
     }
 
-    // Local spellings map to canonical declaration identities. Repeated
-    // exposure of one declaration is idempotent; overload members remain
-    // grouped under that declaration instead of becoming collision candidates.
-    let mut opened = BTreeMap::<String, BTreeSet<(String, String)>>::new();
-    for module in &bare {
-        let suppressed = suppressions.get(module);
-        for export in &direct_exports[module] {
-            if !suppressed.is_some_and(|names| names.contains(export)) {
-                opened
-                    .entry(export.clone())
-                    .or_default()
-                    .insert((module.clone(), export.clone()));
-            }
-        }
-    }
-    for (module, export, local) in positive {
-        opened.entry(local).or_default().insert((module, export));
+    fn is_type(&self, export: &Export) -> bool {
+        self.exports[&export.module][&export.name]
     }
 
-    // Values are overloadable: two values under one spelling collide only when
-    // they have the same type, which is known after the modules are evaluated
-    // and, for a local `let`, after it is checked. Every other pairing is
-    // decided here by spelling alone.
-    let mut value_candidates = BTreeSet::<(String, String)>::new();
-    // Types are not overloadable, but one type may reach a name through
-    // several imports, directly and through transparent aliases. Whether two
-    // imported type names are that one type is also known only after
-    // evaluation.
-    let mut imported_type_candidates = BTreeSet::<(String, String)>::new();
-    let mut local_lets = BTreeSet::<String>::new();
-    let mut candidates = BTreeMap::<String, BTreeSet<String>>::new();
-    for form in &authored.forms {
-        match form {
-            Form::Type(declaration) if !declaration.name.contains('.') => {
-                candidates
-                    .entry(declaration.name.clone())
-                    .or_default()
-                    .insert(format!("local type {}", declaration.name));
+    /// Everything that each name in the module can mean.
+    fn meanings(&self, module: &Module) -> BTreeMap<String, BTreeSet<Meaning>> {
+        let mut meanings = BTreeMap::<String, BTreeSet<Meaning>>::new();
+        let mut add = |name: &str, kind, description| {
+            let meaning = Meaning { description, kind };
+            meanings.entry(name.to_owned()).or_default().insert(meaning);
+        };
+        for form in &module.forms {
+            if let Some(name) = declared_name(form) {
+                if is_type_declaration(form) {
+                    add(name, MeaningKind::LocalType, format!("local type {name}"));
+                } else {
+                    add(name, MeaningKind::LocalValue, format!("local let {name}"));
+                }
             }
-            Form::Block(crate::authored::BlockItem::Let { name, .. }) => {
-                let candidate = format!("local let {name}");
-                value_candidates.insert((name.clone(), candidate.clone()));
-                local_lets.insert(name.clone());
-                candidates
-                    .entry(name.clone())
-                    .or_default()
-                    .insert(candidate);
+        }
+        for name in Env::builtin_names() {
+            add(name, MeaningKind::Builtin, format!("builtin {name}"));
+        }
+        for module in &self.qualified {
+            let root = module.split('.').next().unwrap_or(module);
+            add(
+                root,
+                MeaningKind::Namespace,
+                format!("canonical namespace {root}"),
+            );
+        }
+        for (alias, modules) in &self.aliases {
+            for module in modules {
+                add(
+                    alias,
+                    MeaningKind::Namespace,
+                    format!("namespace alias {alias} for {module}"),
+                );
             }
-            _ => {}
         }
-    }
-    for builtin in crate::checker::BUILTIN_NAMES.iter().copied().chain([
-        "List",
-        "Map",
-        "Set",
-        "Artifact",
-        "JsonValue",
-        "TypeDescriptor",
-        "TypeSchema",
-        "SemanticTypeId",
-        "PackedValue",
-        "Unit",
-        "Bool",
-        "Int",
-        "Float",
-        "String",
-    ]) {
-        candidates
-            .entry(builtin.to_owned())
-            .or_default()
-            .insert(format!("builtin {builtin}"));
-    }
-    for module in &canonical_modules {
-        if let Some(root) = module.split('.').next() {
-            candidates
-                .entry(root.to_owned())
-                .or_default()
-                .insert(format!("canonical namespace {root}"));
-        }
-    }
-    for (alias, modules) in &aliases {
-        for module in modules {
-            candidates
-                .entry(alias.clone())
-                .or_default()
-                .insert(format!("namespace alias {alias} for {module}"));
-        }
-    }
-    for (local, declarations) in &opened {
-        for (module, export) in declarations {
-            let candidate = format!("imported export {module}.{export}");
-            if exported_types.contains(&(module.clone(), export.clone())) {
-                imported_type_candidates.insert((local.clone(), candidate.clone()));
+        let imported = |export: &Export| {
+            let kind = if self.is_type(export) {
+                MeaningKind::ImportedType
             } else {
-                value_candidates.insert((local.clone(), candidate.clone()));
-            }
-            candidates
-                .entry(local.clone())
-                .or_default()
-                .insert(candidate);
-        }
-    }
-
-    // A directly imported descendant is a namespace segment, not a field of
-    // the imported prefix module.
-    for descendant in &canonical_modules {
-        let segments = descendant.split('.').collect::<Vec<_>>();
-        for index in 1..segments.len() {
-            let prefix = segments[..index].join(".");
-            let segment = segments[index];
-            if canonical_modules.contains(&prefix)
-                && direct_exports
-                    .get(&prefix)
-                    .is_some_and(|exports| exports.contains(segment))
-            {
-                let spelling = format!("{prefix}.{segment}");
-                let set = candidates.entry(spelling).or_default();
-                set.insert(format!(
-                    "canonical namespace {}",
-                    segments[..=index].join(".")
-                ));
-                set.insert(format!("imported export {prefix}.{segment}"));
+                MeaningKind::ImportedValue
+            };
+            (
+                kind,
+                format!("imported export {}.{}", export.module, export.name),
+            )
+        };
+        for (local, exports) in &self.opened {
+            for export in exports {
+                let (kind, description) = imported(export);
+                add(local, kind, description);
             }
         }
+        // `a.b` can be the module `a.b` and the export `b` of the module `a`.
+        for module in &self.qualified {
+            for (at, _) in module.match_indices('.') {
+                let (prefix, rest) = (&module[..at], &module[at + 1..]);
+                let name = rest.split('.').next().unwrap_or(rest);
+                let exports = self.exports.get(prefix);
+                if self.qualified.contains(prefix)
+                    && exports.is_some_and(|exports| exports.contains_key(name))
+                {
+                    let full_name = format!("{prefix}.{name}");
+                    let (kind, description) = imported(&Export {
+                        module: prefix.into(),
+                        name: name.into(),
+                    });
+                    add(&full_name, kind, description);
+                    let namespace = format!("canonical namespace {full_name}");
+                    add(&full_name, MeaningKind::Namespace, namespace);
+                }
+            }
+        }
+        meanings
     }
 
-    let collision_message = |spelling: &str, conflicting: &BTreeSet<String>, detail: &str| {
+    fn collision(&self, name: &str, meanings: &BTreeSet<Meaning>, detail: &str) -> String {
         let mut repairs = BTreeSet::new();
-        for import in imports {
+        for import in &self.imports {
+            let module = &import.module;
             match &import.exposure {
-                ImportExposure::Open if direct_exports[&import.module].contains(spelling) => {
+                ImportExposure::Open if self.exports[module].contains_key(name) => {
                     repairs.insert(format!(
-                        "replace `import {0}` with `import {0}.{{}}`, or add `import {0}.{{{1} as _}}`",
-                        import.module, spelling
+                        "replace `import {module}` with `import {module}.{{}}`, or add `import {module}.{{{name} as _}}`"
                     ));
                 }
                 ImportExposure::Selective(selectors) => {
-                    for selector in selectors
-                        .iter()
-                        .filter(|selector| selector.local.as_deref() == Some(spelling))
-                    {
-                        repairs.insert(format!(
-                            "remove or rename selector `{}.{{{}}}`",
-                            import.module, selector.export
-                        ));
+                    for selector in selectors {
+                        if selector.local.as_deref() == Some(name) {
+                            repairs.insert(format!(
+                                "remove or rename selector `{module}.{{{}}}`",
+                                selector.export
+                            ));
+                        }
                     }
                 }
-                ImportExposure::Qualified if import.module.split('.').next() == Some(spelling) => {
+                ImportExposure::Qualified if module.split('.').next() == Some(name) => {
                     repairs.insert(format!(
-                        "replace `import {0}.{{}}` with `import {0} as alias` and qualify its uses through `alias`",
-                        import.module
+                        "replace `import {module}.{{}}` with `import {module} as alias` and qualify its uses through `alias`"
                     ));
                 }
                 _ => {}
             }
         }
-        let repairs = if repairs.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "; repairs: {}",
-                repairs.into_iter().collect::<Vec<_>>().join("; ")
-            )
-        };
+        let repairs = repairs.into_iter().collect::<Vec<_>>().join("; ");
+        let candidates = meanings
+            .iter()
+            .map(|meaning| meaning.description.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            "import collision at '{spelling}'; candidates: {}{detail}{repairs}",
-            conflicting.iter().cloned().collect::<Vec<_>>().join(", ")
+            "import collision at '{name}'; candidates: {candidates}{detail}{}{repairs}",
+            if repairs.is_empty() {
+                ""
+            } else {
+                "; repairs: "
+            }
         )
-    };
-    let decided_after_evaluation = |spelling: &String, set: &BTreeSet<String>| {
-        let all_in = |group: &BTreeSet<(String, String)>| {
-            set.iter()
-                .all(|candidate| group.contains(&(spelling.clone(), candidate.clone())))
-        };
-        all_in(&value_candidates) || all_in(&imported_type_candidates)
-    };
-    if let Some((spelling, conflicting)) = candidates.iter().find(|(spelling, set)| {
-        set.len() > 1
-            && !decided_after_evaluation(spelling, set)
-            && set.iter().any(|candidate| {
-                candidate.starts_with("imported export ")
-                    || candidate.starts_with("canonical namespace ")
-                    || candidate.starts_with("namespace alias ")
-            })
-    }) {
-        return Err(MagError::Type(collision_message(spelling, conflicting, "")));
+    }
+}
+
+/// Whether two meanings of one name collide whatever they are. Values are
+/// overloadable: two of them collide only when they have the same type, which is
+/// known after the modules are evaluated and, for a local `let`, after it is checked.
+/// Types are not, but several imports can bring the same type to a name, directly
+/// and through transparent aliases; that too is known only after evaluation.
+fn collides_by_name(meanings: &BTreeSet<Meaning>) -> bool {
+    use MeaningKind::{Builtin, ImportedType, ImportedValue, LocalType, LocalValue};
+    let all = |test: fn(MeaningKind) -> bool| meanings.iter().all(|meaning| test(meaning.kind));
+    meanings.len() > 1
+        && !all(|kind| matches!(kind, LocalValue | ImportedValue))
+        && !all(|kind| matches!(kind, ImportedType))
+        && !all(|kind| matches!(kind, Builtin | LocalType | LocalValue))
+}
+
+fn eval_imports(env: &mut Env, module: &Module) -> Result<(), MagError> {
+    let imports = Imports::read(env, module)?;
+    let meanings = imports.meanings(module);
+    if let Some((name, meanings)) = meanings
+        .iter()
+        .find(|(_, meanings)| collides_by_name(meanings))
+    {
+        return Err(MagError::Type(imports.collision(name, meanings, "")));
     }
 
     let mut modules = BTreeMap::new();
-    for import in imports {
+    for import in &imports.imports {
         if !modules.contains_key(&import.module) {
             modules.insert(import.module.clone(), eval_module(env, &import.module)?);
         }
     }
-
-    for module in &canonical_modules {
+    for module in &imports.qualified {
         env.install_module(module, modules[module].clone());
     }
-    for (alias, targets) in &aliases {
-        if let Some(module) = targets.iter().next() {
+    for (alias, targets) in &imports.aliases {
+        if let Some(module) = targets.first() {
             env.install_module(alias, modules[module].clone());
         }
     }
     let mut pending = BTreeMap::new();
-    for (local, declarations) in opened {
-        // One spelling may gather values from several declarations. They form
-        // an overload set unless two of them have the same type.
-        let mut installed = Vec::<((&String, &String), Value)>::new();
-        let imported_types = declarations
-            .iter()
-            .filter(|declaration| exported_types.contains(declaration))
-            .filter_map(
-                |(module, export)| match modules[module].get(export)?.first()? {
-                    Value::TypeDecl(declaration) => Some(declaration.clone()),
-                    _ => None,
-                },
-            )
-            .collect::<Vec<_>>();
-        if imported_types.len() > 1 && imported_types.len() == declarations.len() {
-            // The same type under one name, however it was reached, is one
-            // binding; two different types under one name are a collision.
-            let identities = imported_types
+    for (local, exports) in &imports.opened {
+        let meanings = &meanings[local];
+        let collision = |detail: &str| MagError::Type(imports.collision(local, meanings, detail));
+        if exports.len() > 1 && exports.iter().all(|export| imports.is_type(export)) {
+            let types = exports
                 .iter()
-                .map(|declaration| crate::checker::declared_type_identity(env, declaration))
-                .collect::<Result<Vec<_>, _>>()?;
-            if identities.iter().any(|identity| *identity != identities[0]) {
-                let mut distinct = identities
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>();
-                distinct.sort();
-                distinct.dedup();
-                return Err(MagError::Type(collision_message(
-                    &local,
-                    &candidates[&local],
-                    &format!("; distinct types {}", distinct.join(", ")),
-                )));
-            }
-            // Bind the nominal declaration itself when it is among them.
-            let binding = imported_types
-                .iter()
-                .zip(&identities)
-                .find(|(declaration, identity)| {
-                    matches!(identity, MagType::Named(name, _) if *name == declaration.name)
-                })
-                .map(|(declaration, _)| declaration)
-                .unwrap_or(&imported_types[0]);
-            env.define(&local, Value::TypeDecl(binding.clone()));
+                .filter_map(
+                    |export| match modules[&export.module].get(&export.name)?.first()? {
+                        Value::TypeDecl(declaration) => Some(declaration),
+                        _ => None,
+                    },
+                )
+                .collect::<Vec<_>>();
+            let declaration = one_type(env, &types, collision)?.clone();
+            env.define(local, Value::TypeDecl(declaration));
             continue;
         }
-        for (module, export) in &declarations {
-            let Some(values) = modules[module].get(export) else {
-                continue;
-            };
-            for value in values {
-                let ty = crate::checker::canonical_value_type(value);
-                let duplicate = installed.iter().any(|(source, existing)| {
-                    *source != (module, export)
-                        && crate::checker::canonical_value_type(existing) == ty
-                });
-                if duplicate {
-                    let detail = format!(
-                        "; same type {}",
-                        crate::checker::value_type(value)
-                            .map(|ty| ty.to_string())
-                            .unwrap_or_else(|| "value".into())
-                    );
-                    return Err(MagError::Type(collision_message(
-                        &local,
-                        &candidates[&local],
-                        &detail,
-                    )));
+        // One name may gather values from several declarations. They form an
+        // overload set unless two of them have the same type.
+        let mut installed = Vec::<(&Export, &Value)>::new();
+        for export in exports {
+            for value in modules[&export.module]
+                .get(&export.name)
+                .into_iter()
+                .flatten()
+            {
+                let ty = checker::canonical_value_type(value);
+                if installed.iter().any(|(source, existing)| {
+                    *source != export && checker::canonical_value_type(existing) == ty
+                }) {
+                    let ty = checker::value_type(value);
+                    let ty = ty.map_or_else(|| "value".into(), |ty| ty.to_string());
+                    return Err(collision(&format!("; same type {ty}")));
                 }
-                installed.push(((module, export), value.clone()));
+                installed.push((export, value));
             }
         }
-        if local_lets.contains(&local) && !installed.is_empty() {
+        let is_local = |meaning: &Meaning| meaning.kind == MeaningKind::LocalValue;
+        if !installed.is_empty() && meanings.iter().any(is_local) {
             pending.insert(
                 local.clone(),
-                collision_message(&local, &candidates[&local], "; same type"),
+                imports.collision(local, meanings, "; same type"),
             );
         }
         for (_, value) in installed {
-            env.define(&local, value);
+            env.define(local, value.clone());
         }
     }
     env.set_pending_import_collisions(pending);
     Ok(())
 }
 
-fn eval_module(env: &mut Env, name: &str) -> Result<BTreeMap<String, Vec<Value>>, MagError> {
-    if let Some(defs) = env.module_cached(name) {
-        return Ok(defs);
-    }
-    env.begin_module(name)?;
-    let resolve_phase = env.profile_phase(Phase::ModuleResolve);
-    let path = crate::resolver::resolve_module(env.module_roots(), name)?;
-    drop(resolve_phase);
-    let read_phase = env.profile_phase(Phase::ModuleRead);
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| MagError::Eval(format!("cannot read module {name}: {e}")))?;
-    env.observe(
-        || crate::observation::Query::module(env.module_roots(), name),
-        &path,
-        &content,
-    );
-    drop(read_phase);
-    let source_snapshot = crate::diagnostic::SourceSnapshot::file(&path, &content);
-    let profiler = env.profiler();
-    let authored = crate::syntax::parse_source(
-        &source_snapshot,
-        profiler.as_ref(),
-        crate::syntax::SourceRole::Module,
-    )?;
-    let mut module = env.module_env(name);
-    let eval_phase = env.profile_phase(Phase::ModuleEvaluate);
-    eval_program(&mut module, &authored)?;
-    drop(eval_phase);
-    let direct_names = authored
-        .forms
+/// The type that several imports bring to one name. The same type is one binding,
+/// however it was reached; two different types are a collision.
+fn one_type<'a>(
+    env: &Env,
+    types: &[&'a TypeDecl],
+    collision: impl Fn(&str) -> MagError,
+) -> Result<&'a TypeDecl, MagError> {
+    let identities = types
         .iter()
-        .filter_map(|form| match form {
-            Form::Type(declaration) if !declaration.name.contains('.') => {
-                Some(declaration.name.clone())
-            }
-            Form::Block(crate::authored::BlockItem::Let { name, .. }) => Some(name.clone()),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    let defs = module.user_defs(&direct_names);
-    env.finish_module(name, defs.clone());
-    Ok(defs)
+        .map(|declaration| checker::declared_type_identity(env, declaration))
+        .collect::<Result<Vec<_>, _>>()?;
+    if identities.iter().any(|identity| *identity != identities[0]) {
+        let distinct = identities.iter().map(ToString::to_string);
+        let distinct = distinct.collect::<BTreeSet<_>>();
+        let distinct = distinct.into_iter().collect::<Vec<_>>().join(", ");
+        return Err(collision(&format!("; distinct types {distinct}")));
+    }
+    // Bind the nominal declaration itself when it is among them.
+    let nominal = types.iter().zip(&identities).find(|(declaration, identity)| {
+        matches!(identity, MagType::Named(name, _) if *name == declaration.name)
+    });
+    Ok(nominal.map_or(types[0], |(declaration, _)| declaration))
 }
 
 #[cfg(test)]
@@ -2772,10 +2199,8 @@ mod tests {
     #[test]
     fn group_by_defensively_rejects_a_runtime_non_string_key() {
         let env = Env::new();
-        let values = Value::List(std::sync::Arc::new(vec![Value::List(std::sync::Arc::new(
-            vec![Value::Int(1)],
-        ))]));
-        let error = collection_builtin(
+        let values = Value::List(Arc::new(vec![Value::List(Arc::new(vec![Value::Int(1)]))]));
+        let error = builtin(
             &env,
             "group_by",
             &[Value::BuiltinFn("count".into()), values],
@@ -2913,7 +2338,7 @@ mod tests {
         assert_eq!(fuel::remaining(), Some(after_first));
         match (first, second) {
             (Value::Typed(left, _), Value::Typed(right, _)) => {
-                assert!(std::sync::Arc::ptr_eq(&left, &right));
+                assert!(Arc::ptr_eq(&left, &right));
             }
             values => panic!("expected typed results, got {values:?}"),
         }
@@ -2953,12 +2378,12 @@ mod tests {
         let items = env.lookup("items").unwrap();
         let held_after = |name: &str, args: &[Value]| {
             let before = env.held_results();
-            let result = collection_builtin(&env, name, args).unwrap();
-            assert_eq!(collection_len(&result), Some(64), "{name}");
+            let result = builtin(&env, name, args).unwrap();
+            assert_eq!(collection(name, &result).unwrap().len(), 64, "{name}");
             env.held_results() - before
         };
 
-        let start = Value::List(std::sync::Arc::new(vec![]));
+        let start = Value::List(Arc::new(vec![]));
         let append = env.lookup("append").unwrap();
         assert_eq!(held_after("fold", &[append, start, items.clone()]), 1);
         let wrap = env.lookup("wrap").unwrap();

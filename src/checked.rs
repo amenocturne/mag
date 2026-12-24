@@ -98,26 +98,11 @@ pub struct CheckedFn {
 }
 
 #[derive(Debug, Clone)]
-pub enum BindingSlot {
-    Uninitialized(Arc<CheckedExpr>),
-    Initializing,
-    Ready(Value),
-}
-
-#[derive(Debug, Default)]
-pub struct ScopeFrame {
-    pub names: HashMap<String, Vec<BindingId>>,
-    pub slots: HashMap<BindingId, BindingSlot>,
-}
-
-pub type Scope = FrameId;
-
-#[derive(Debug, Clone)]
 pub struct FnValue {
     pub param_types: Vec<MagType>,
     pub return_type: MagType,
     pub checked: Arc<CheckedFn>,
-    pub closure: Vec<Scope>,
+    pub closure: Vec<FrameId>,
 }
 
 impl CheckedBlock {
@@ -180,6 +165,12 @@ impl CheckedExpr {
 }
 
 impl FnValue {
+    /// The name in the profile.
+    pub fn profile_name(&self) -> String {
+        let name = self.checked.name.as_deref();
+        name.unwrap_or("<anonymous>").to_owned()
+    }
+
     /// The type parameters that must support equality.
     pub fn equality_requirements(&self) -> Vec<MagType> {
         let parameters = self.checked.equality_params.iter().cloned();
@@ -253,6 +244,7 @@ pub struct TypeDecl {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)] // `JsonValue` and `PackedValue` are types of the language
 pub enum Value {
     Unit,
     Str(String),
