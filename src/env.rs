@@ -238,6 +238,11 @@ pub enum BindingForce {
     },
 }
 
+/// Where a module's types are named `module.Type`, the program's own types are
+/// named `<program>.Type`. No file can be imported as `<program>`: a module
+/// name has only letters, digits, `_`, `-` and dots.
+pub(crate) const PROGRAM: &str = "<program>";
+
 #[derive(Debug)]
 pub struct Env {
     observer: Option<crate::observation::Observer>,
@@ -299,7 +304,7 @@ impl Env {
         Self::new_in(
             Path::new("."),
             vec![PathBuf::from(".")],
-            "main",
+            PROGRAM,
             Arc::new(Mutex::new(CompilationState::default())),
             None,
         )
@@ -399,7 +404,7 @@ impl Env {
         Self::new_in(
             path,
             module_roots,
-            "main",
+            PROGRAM,
             Arc::new(Mutex::new(CompilationState {
                 limits,
                 ..CompilationState::default()
@@ -423,11 +428,7 @@ impl Env {
         &self.module
     }
     pub fn qualify(&self, local: &str) -> String {
-        if self.module == "main" {
-            format!("main.{local}")
-        } else {
-            format!("{}.{local}", self.module)
-        }
+        format!("{}.{local}", self.module)
     }
     pub fn push_scope(&mut self) {
         self.scopes.push(Self::allocate_frame_in(&self.state));

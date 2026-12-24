@@ -185,13 +185,13 @@ artifact {text: type_evidence(type_tag<Result<String, Int>>()), bool: type_evide
     .unwrap();
 
     assert_eq!(artifact["text"]["kind"], "adt");
-    assert_eq!(artifact["text"]["name"], "main.Result");
+    assert_eq!(artifact["text"]["name"], "<program>.Result");
     assert_eq!(artifact["text"]["constructors"][0]["name"], "Error");
     assert_eq!(artifact["text"]["constructors"][1]["name"], "Ok");
     assert_ne!(artifact["text_id"], artifact["bool_id"]);
     assert_eq!(artifact["schema"]["version"], 2);
     assert_eq!(artifact["schema"]["root"]["kind"], "adt");
-    assert_eq!(artifact["schema"]["root"]["name"], "main.Result");
+    assert_eq!(artifact["schema"]["root"]["name"], "<program>.Result");
     assert_eq!(artifact["schema"]["root"]["owner_id"], artifact["text_id"]);
 }
 
@@ -227,11 +227,11 @@ artifact {
     )
     .unwrap();
 
-    assert_eq!(artifact["constructor"], "main.Pair");
+    assert_eq!(artifact["constructor"], "<program>.Pair");
     assert_eq!(artifact["arguments"][0]["name"], "String");
-    assert_eq!(artifact["arguments"][1]["name"], "main.Box");
+    assert_eq!(artifact["arguments"][1]["name"], "<program>.Box");
     assert_eq!(artifact["arguments"][1]["arguments"][0]["name"], "Int");
-    assert_eq!(artifact["alias_constructor"], "main.Box");
+    assert_eq!(artifact["alias_constructor"], "<program>.Box");
     assert_eq!(artifact["constructor_payload"]["name"], "Int");
     assert_eq!(artifact["alias_arguments"][0]["name"], "Bool");
     assert_eq!(artifact["primitive_constructor"], "");
@@ -246,7 +246,7 @@ artifact {
         json!([artifact["listed"]["item"]])
     );
     assert_eq!(artifact["listed"]["kind"], "list");
-    assert_eq!(artifact["listed"]["item"]["name"], "main.Box");
+    assert_eq!(artifact["listed"]["item"]["name"], "<program>.Box");
     assert_eq!(artifact["descriptor_schema"], artifact["tag_schema"]);
 
     let error = compile(
@@ -277,13 +277,13 @@ let value = First.Same(1)
         ),
         (
             "match value { case Same(x) => x, case Foreign(z) => 0 }",
-            "constructor Foreign is not a member of main.First",
+            "constructor Foreign is not a member of <program>.First",
         ),
         (
             "if true then 1 else \"no\"",
             "if branches must return one compatible type",
         ),
-        ("(1: First)", "value does not conform to main.First"),
+        ("(1: First)", "value does not conform to <program>.First"),
     ] {
         let source = format!("{declarations}\nartifact({expression})");
         let error = compile(&source, &root).unwrap_err().to_string();
@@ -913,7 +913,9 @@ artifact(match value { case Other.Ok(answer) => answer, case Outcome.Error(messa
     .unwrap_err()
     .to_string();
     assert!(
-        error.contains("pattern owner main.Other does not match scrutinee owner main.Outcome"),
+        error.contains(
+            "pattern owner <program>.Other does not match scrutinee owner <program>.Outcome"
+        ),
         "{error}"
     );
 
@@ -1550,7 +1552,7 @@ artifact {payload: payload, selected: match selected { case Selected(value) => g
         );
         let error = compile(&source, &root).unwrap_err().to_string();
         assert!(
-            error.contains("does not conform to main.Payload"),
+            error.contains("does not conform to <program>.Payload"),
             "{error}"
         );
     }
@@ -1960,7 +1962,7 @@ fn type_tags_are_typed_canonical_witnesses() {
         artifact,
         json!({
             "kind":"named",
-            "name":"main.Payload",
+            "name":"<program>.Payload",
             "arguments":[],
             "body":{
                 "kind":"record",
@@ -2476,5 +2478,53 @@ artifact {
     assert_eq!(
         artifact,
         json!({"argument": 11, "item": [12], "callee": 13, "mapped": [0, 1]})
+    );
+}
+
+const ITEM_MODULE: &str = r#"
+type Item {name: String}
+let make: fn() -> Item = | | => Item {name: "from the module"}
+"#;
+
+#[test]
+fn a_type_of_a_module_called_main_is_not_the_type_of_the_program() {
+    let root = workspace("module-called-main");
+    for module in ["main", "other", "program"] {
+        fs::write(root.join(format!("{module}.mag")), ITEM_MODULE).unwrap();
+        let error = compile(
+            &format!(
+                r#"import {module}.{{}}
+type Item {{name: String}}
+let name_of: fn(Item) -> String = |item| => item.name
+artifact(name_of({module}.make()))"#
+            ),
+            &root,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(&format!("expected <program>.Item, got {module}.Item")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn the_program_and_a_module_called_main_may_declare_different_types_of_one_name() {
+    let root = workspace("module-called-main-types");
+    fs::write(root.join("main.mag"), ITEM_MODULE).unwrap();
+    let artifact = compile(
+        r#"import main as imported
+type Item {count: Int}
+artifact {
+  own: type_constructor(type_evidence(type_tag<Item>())),
+  imported: type_constructor(type_evidence(type_tag<imported.Item>())),
+}"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"own": "<program>.Item", "imported": "main.Item"})
     );
 }

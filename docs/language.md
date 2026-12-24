@@ -78,6 +78,11 @@ and `type_schema(tag)` its validation schema. These low-level APIs retain their
 witness arguments; ordinary library constructors such as `identity<T>(id)`
 select types through explicit generic arguments instead.
 
+A nominal type is named after the module that declares it, as in
+`core.types.Option`. The program itself is not a module, and its types are named
+`<program>.Finding`. No module can have that name, so a type of the program is
+never the type of a module it imports, whatever that module is called.
+
 Descriptor operations do not forge witnesses or cast values:
 
 - `type_constructor(descriptor)` returns the qualified nominal owner name, or

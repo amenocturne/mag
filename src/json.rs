@@ -966,7 +966,7 @@ mod tests {
     #[test]
     fn semantic_descriptor_json_preserves_the_canonical_wire_order() {
         let descriptor = ConcreteType::Named {
-            name: "main.Score".into(),
+            name: "<program>.Score".into(),
             arguments: vec![],
             body: ConcreteNamedBody::Fields {
                 fields: BTreeMap::from([
@@ -978,11 +978,11 @@ mod tests {
 
         assert_eq!(
             concrete_type_to_json(&descriptor).unwrap().to_string(),
-            r#"{"kind":"named","name":"main.Score","arguments":[],"body":{"kind":"record","fields":[{"name":"accepted","type":{"kind":"primitive","name":"Bool"}},{"name":"label","type":{"kind":"primitive","name":"String"}}]}}"#
+            r#"{"kind":"named","name":"<program>.Score","arguments":[],"body":{"kind":"record","fields":[{"name":"accepted","type":{"kind":"primitive","name":"Bool"}},{"name":"label","type":{"kind":"primitive","name":"String"}}]}}"#
         );
         assert_eq!(
             descriptor.stable_id().as_str(),
-            "sha256:463cd3ec90ea7d41088d550bf4c51d9bdb2796ba415ba593cd61b62a87aab5d2"
+            "sha256:9cc547989ecbe7d3ee62126b96c367890bd40c4939f5b22735a68121632513ac"
         );
     }
 

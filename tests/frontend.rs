@@ -687,8 +687,11 @@ let review: Review = BuildStatus.Accepted(1)
 artifact(1)
 "#,
     );
-    assert!(wrong_owner.contains("main.Review"), "{wrong_owner}");
-    assert!(wrong_owner.contains("main.BuildStatus"), "{wrong_owner}");
+    assert!(wrong_owner.contains("<program>.Review"), "{wrong_owner}");
+    assert!(
+        wrong_owner.contains("<program>.BuildStatus"),
+        "{wrong_owner}"
+    );
     assert!(!wrong_owner.contains("initializing"), "{wrong_owner}");
 }
 
@@ -883,7 +886,7 @@ let value: Other = Sw.On(1)
 artifact(1)
 "#,
     );
-    assert!(error.contains("main.Other"), "{error}");
+    assert!(error.contains("<program>.Other"), "{error}");
     assert!(error.contains("support.Sw"), "{error}");
     assert!(!error.contains("initializing"), "{error}");
     assert!(!error.contains("must not evaluate"), "{error}");
@@ -1039,7 +1042,7 @@ fn undetermined_and_conflicting_type_arguments_are_rejected() {
         "type Result<E, T> = Ok(T) | Error(E)\nlet value = Result.Ok(1)\nartifact(1)\n",
     );
     assert!(
-        one_of_two.contains("cannot infer type argument E of main.Result")
+        one_of_two.contains("cannot infer type argument E of <program>.Result")
             && one_of_two.contains("Result<...>.Ok(...)"),
         "{one_of_two}"
     );
@@ -1058,7 +1061,7 @@ fn undetermined_and_conflicting_type_arguments_are_rejected() {
         "type Result<E, T> = Ok(T) | Error(E)\ntype IntResult<T> = Result<Int, T>\nlet value = IntResult.Error(1)\nartifact(1)\n",
     );
     assert!(
-        through_alias.contains("cannot infer type argument T of main.IntResult"),
+        through_alias.contains("cannot infer type argument T of <program>.IntResult"),
         "{through_alias}"
     );
 
@@ -1924,7 +1927,9 @@ artifact {
 
     let error = compile(&source.replace("tagged(\"text\")", "tagged<Item>(\"text\")")).unwrap_err();
     assert!(
-        error.to_string().contains("expected main.Item, got String"),
+        error
+            .to_string()
+            .contains("expected <program>.Item, got String"),
         "{error}"
     );
     fs::remove_dir_all(root).unwrap();
