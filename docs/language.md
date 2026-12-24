@@ -68,7 +68,7 @@ let command = replace(script, "\n", " ")
 
 Native `Map<K, V>` and `Set<T>` values have no literal syntax. Import `core.map.{}` or `core.set.{}` and construct them through those ordinary modules. Map/Set lookup, membership, count, and insertion do not reveal storage order; no ordered fold or enumeration API is exposed. Inserting an equal existing key or member is an evaluation error. Map and Set equality is extensional and unordered.
 
-`=` performs exact recursive equality over concrete data. It preserves nominal ADT ownership and constructor identity, compares products/lists positionally, and compares Float bit patterns. Functions, type witnesses/descriptors, packed compiler values, artifacts, and data containing such opaque behavior are rejected statically. Generic functions that use equality carry this requirement to each instantiation.
+`=` performs exact recursive equality over concrete data. Both sides must have the same type, which is checked statically: a newtype never compares with the type it wraps, nor a record with another record that has the same fields. At evaluation, constructors and contents decide: values of two constructors differ even with equal payloads, products/lists are compared positionally, and Floats by their bit patterns. Functions, type witnesses/descriptors, packed compiler values, artifacts, and data containing such opaque behavior are rejected statically. Generic functions that use equality carry this requirement to each instantiation.
 
 Artifact serialization is deterministic but does not make collection order observable. String-keyed maps become canonically keyed JSON objects; other maps and sets use reserved `$mag` envelopes whose entries are sorted only while serializing.
 

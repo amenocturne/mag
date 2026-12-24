@@ -3325,3 +3325,178 @@ fn nested_constructor_fields_that_end_in_a_lambda_are_checked_once() {
         "{error}"
     );
 }
+
+#[test]
+fn equal_contents_are_equal_whatever_type_the_values_carry() {
+    let root = workspace("equality-of-contents");
+    let artifact = compile(
+        r#"
+type Point {x: Int}
+newtype Origin = Point
+newtype Id = Int
+type Named = With {x: Int, y: Int}
+type Maybe<T> = None | Some(T)
+let none<T>: fn() -> Maybe<T> = | | => Maybe<T>.None
+let some<T>: fn(T) -> Maybe<T> = |value| => Maybe<T>.Some(value)
+let is_pair: fn((Int, Int)) -> Bool = |pair| => (=)(pair, (1, 2))
+let origin = (Point {x: 0}: Origin)
+let open = none()
+let lists = [Maybe<List<Int>>.Some([1]), Maybe<List<Int>>.Some([])]
+let mapped = map(some, [[1], []])
+let set = __set_insert(__set_empty(type_tag<Maybe<List<Int>>>()), Maybe<List<Int>>.Some([]))
+let table = __map_insert(__map_empty(type_tag<Maybe<List<Int>>>(), type_tag<Int>()), first(remove_at(mapped, 0)), 7)
+artifact {
+  changed_record: (=)(assoc(Point {x: 1}, "x", 2), Point {x: 2}),
+  changed_newtype: (=)(assoc(origin, "x", 0), origin),
+  changed_payload: match Named.With(x: 1, y: 2) { case With(with) => (=)(assoc(with, "x", 1), with) },
+  mapped: (=)(mapped, lists),
+  open: (=)(Maybe<Int>.None, open),
+  list_as_pair: is_pair([1, 2]),
+  unwrapped: (=)(((1: Id): Int), 1),
+  member: map(|item| => __set_contains(set, item), mapped),
+  key: map(|item| => __map_contains(table, item), lists),
+  got: __map_get(table, Maybe<List<Int>>.Some([])),
+  put: __map_count(__map_put(table, Maybe<List<Int>>.Some([]), 8)),
+  joined: __map_count(__map_union_left(table, __map_insert(__map_empty(type_tag<Maybe<List<Int>>>(), type_tag<Int>()), Maybe<List<Int>>.Some([]), 9))),
+}
+"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({
+            "changed_record": true, "changed_newtype": true, "changed_payload": true,
+            "mapped": true, "open": true, "list_as_pair": true, "unwrapped": true,
+            "member": [false, true], "key": [false, true], "got": 7, "put": 1, "joined": 1,
+        })
+    );
+
+    let declarations = "type Maybe<T> = None | Some(T)\nlet some<T>: fn(T) -> Maybe<T> = |value| => Maybe<T>.Some(value)\nlet mapped = first(map(some, [[], [1]]))\nlet written = Maybe<List<Int>>.Some([])\n";
+    for (insertions, expected) in [
+        (
+            "__set_insert(__set_insert(__set_empty(type_tag<Maybe<List<Int>>>()), written), mapped)",
+            "duplicate Set member",
+        ),
+        (
+            "__map_insert(__map_insert(__map_empty(type_tag<Maybe<List<Int>>>(), type_tag<Int>()), written, 1), mapped, 2)",
+            "duplicate Map key",
+        ),
+    ] {
+        let error = compile(&format!("{declarations}artifact({insertions})"), &root)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn different_constructors_and_types_stay_different() {
+    let root = workspace("equality-differences");
+    let declarations = r#"
+type Cat {name: String}
+type Dog {name: String}
+newtype Id = Int
+type Pet = Purrs(Cat) | Barks(Dog)
+type Switch = Off | On
+type Side = Left(Int) | Right(Int)
+type Maybe<T> = None | Some(T)
+let none<T>: fn() -> Maybe<T> = | | => Maybe<T>.None
+let same<T>: fn(T, T) -> Bool = |left, right| => (=)(left, right)
+let cat = Pet.Purrs(Cat {name: "Kit"})
+let dog = Pet.Barks(Dog {name: "Kit"})
+"#;
+    let artifact = compile(
+        &format!(
+            r#"{declarations}
+let pets = __set_insert(__set_insert(__set_empty(type_tag<Pet>()), cat), dog)
+let sides = __map_insert(__map_insert(__map_empty(type_tag<Side>(), type_tag<String>()), Side.Left(1), "left"), Side.Right(1), "right")
+artifact {{
+  pets: same(cat, dog),
+  switches: ((=)(Switch.Off, Switch.On), (=)([Switch.Off], [Switch.On])),
+  sides: (=)(Side.Left(1), Side.Right(1)),
+  nested: same(Maybe<Maybe<Int>>.Some(none()), none()),
+  tuples: (=)((1, Side.Left(1)), (1, Side.Right(1))),
+  pet_count: __set_count(pets),
+  got: (__map_get(sides, Side.Left(1)), __map_get(sides, Side.Right(1))),
+}}
+"#
+        ),
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({
+            "pets": false, "switches": [false, false], "sides": false, "nested": false,
+            "tuples": false, "pet_count": 2, "got": ["left", "right"],
+        })
+    );
+
+    for comparison in [
+        r#"(=)(Cat {name: "Kit"}, Dog {name: "Kit"})"#,
+        r#"same(Cat {name: "Kit"}, Dog {name: "Kit"})"#,
+        "(=)((1: Id), 1)",
+        "(=)(1, (1: Id))",
+        "(=)([1, 2], (1, 2))",
+        "(=)(Maybe<Int>.None, Maybe<String>.None)",
+    ] {
+        assert!(
+            compile(&format!("{declarations}artifact({comparison})"), &root).is_err(),
+            "{comparison}"
+        );
+    }
+}
+
+#[test]
+fn an_import_keeps_values_with_equal_contents_and_different_types() {
+    let root = workspace("import-equal-contents");
+    fs::write(
+        root.join("pets.mag"),
+        r#"
+type Cat {name: String}
+type Dog {name: String}
+newtype Id = Int
+type Maybe<T> = None | Some(T)
+let pet = Cat {name: "Kit"}
+let pet = Dog {name: "Kit"}
+let number = 1
+let number = (1: Id)
+let nothing = Maybe<Int>.None
+let nothing = Maybe<String>.None
+let list: List<Int> = []
+let list: List<String> = []
+let renamed = assoc(Cat {name: "Kit"}, "name", "Tom")
+"#,
+    )
+    .unwrap();
+    let artifact = compile(
+        r#"
+import pets.{}
+let cat: fn(pets.Cat) -> String = |value| => value.name
+let dog: fn(pets.Dog) -> String = |value| => value.name
+let int: fn(Int) -> String = |value| => "Int"
+let id: fn(pets.Id) -> String = |value| => "Id"
+let maybe_int: fn(pets.Maybe<Int>) -> String = |value| => "Int"
+let maybe_string: fn(pets.Maybe<String>) -> String = |value| => "String"
+let ints: fn(List<Int>) -> String = |value| => "Int"
+let strings: fn(List<String>) -> String = |value| => "String"
+artifact {
+  pet: (cat(pets.pet), dog(pets.pet)),
+  number: (int(pets.number), id(pets.number)),
+  nothing: (maybe_int(pets.nothing), maybe_string(pets.nothing)),
+  list: (ints(pets.list), strings(pets.list)),
+  renamed: cat(pets.renamed),
+}
+"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({
+            "pet": ["Kit", "Kit"], "number": ["Int", "Id"], "nothing": ["Int", "String"],
+            "list": ["Int", "String"], "renamed": "Tom",
+        })
+    );
+}

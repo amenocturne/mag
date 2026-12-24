@@ -125,8 +125,9 @@ impl Hash for MemoArg {
     }
 }
 
-// Import idempotence includes compiler values; it is not language-level equality.
-fn same_imported_value(env: &Env, left: &Value, right: &Value) -> bool {
+/// Whether an import brings the value that is already there. This is not equality
+/// of the language: a name can have values of several types with equal contents.
+fn same_imported_value(left: &Value, right: &Value) -> bool {
     if MemoArg::new(left)
         .zip(MemoArg::new(right))
         .is_some_and(|(a, b)| a == b)
@@ -140,7 +141,8 @@ fn same_imported_value(env: &Env, left: &Value, right: &Value) -> bool {
         (Value::PackedValue(a), Value::PackedValue(b)) => Arc::ptr_eq(a, b),
         (Value::HostInputs(a), Value::HostInputs(b)) => Arc::ptr_eq(a, b) || a == b,
         (Value::Artifact(a), Value::Artifact(b)) => a == b,
-        _ => crate::eval::equal(env, left, right),
+        (Value::JsonValue(a), Value::JsonValue(b)) => crate::eval::json_equal(a, b),
+        _ => false,
     }
 }
 
@@ -1168,7 +1170,7 @@ impl Env {
                 if !self
                     .lookup_candidates(&qualified)
                     .iter()
-                    .any(|existing| same_imported_value(self, existing, &value))
+                    .any(|existing| same_imported_value(existing, &value))
                 {
                     self.define(&qualified, value);
                 }

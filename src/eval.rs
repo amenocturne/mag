@@ -413,7 +413,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                     record.type_name()
                 ))
             })?;
-            Ok(with_collection_type(env, value, &expression.ty))
+            Ok(with_checked_type(env, value, &expression.ty))
         }
         CheckedExprKind::Construct {
             owner,
@@ -472,7 +472,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             };
             let resolved_signature = runtime_type(env, &callee.ty);
             let value = apply_resolved(env, &function, &args, &resolved_signature, &type_bindings)?;
-            Ok(with_collection_type(env, value, &expression.ty))
+            Ok(with_checked_type(env, value, &expression.ty))
         }
         CheckedExprKind::Function(function) => Ok(Value::Fn(std::sync::Arc::new(FnValue {
             name: function.name.clone(),
@@ -504,10 +504,13 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
 }
 
 /// A native map or set keeps the type it was checked at, which an empty one
-/// could not say itself.
-fn with_collection_type(env: &Env, value: Value, ty: &MagType) -> Value {
+/// could not say itself. So does the record that `assoc` returns.
+fn with_checked_type(env: &Env, value: Value, ty: &MagType) -> Value {
     match runtime_type(env, ty) {
         ty @ (MagType::Map(_, _) | MagType::Set(_)) => Value::Typed(std::sync::Arc::new(value), ty),
+        ty @ MagType::Named(_, _) if matches!(value, Value::Fields(_)) => {
+            Value::Typed(std::sync::Arc::new(value), ty)
+        }
         _ => value,
     }
 }
@@ -2206,27 +2209,14 @@ fn strip_margin(value: &str) -> String {
         })
         .collect()
 }
+
+/// Equality of the language: constructors and contents. The checker has already
+/// made sure that both sides have one type. The types that the values carry say
+/// nothing more, and can say less: `none()` in a binding does not know its `T`.
 pub(crate) fn equal(env: &Env, a: &Value, b: &Value) -> bool {
     env.profile_counters(|counters| {
         counters.value_equality_visits = counters.value_equality_visits.saturating_add(1);
     });
-    fn nominal<'a>(env: &Env, value: &'a Value) -> Option<(ConcreteType, &'a Value)> {
-        match value {
-            Value::Typed(inner, ty) => {
-                if let Ok(concrete @ ConcreteType::Named { .. }) = ConcreteType::resolve(env, ty) {
-                    Some((concrete, inner))
-                } else {
-                    nominal(env, inner)
-                }
-            }
-            _ => None,
-        }
-    }
-    match (nominal(env, a), nominal(env, b)) {
-        (Some((left, a)), Some((right, b))) => return left == right && equal(env, a, b),
-        (Some(_), None) | (None, Some(_)) => return false,
-        (None, None) => {}
-    }
     match (raw(a), raw(b)) {
         (Value::Unit, Value::Unit) => true,
         (Value::Str(a), Value::Str(b)) => a == b,
@@ -2234,7 +2224,8 @@ pub(crate) fn equal(env: &Env, a: &Value, b: &Value) -> bool {
         // Equality is bit-exact, including the sign of zero and NaN payloads.
         (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
         (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::List(a), Value::List(b)) | (Value::Product(a), Value::Product(b)) => {
+        // `[1, 2]` given as a tuple is still a list here.
+        (Value::List(a) | Value::Product(a), Value::List(b) | Value::Product(b)) => {
             a.len() == b.len()
                 && a.iter()
                     .zip(b.iter())
@@ -2260,23 +2251,16 @@ pub(crate) fn equal(env: &Env, a: &Value, b: &Value) -> bool {
         }
         (
             Value::Adt {
-                owner: left_owner,
                 constructor: left_constructor,
                 payload: left_payload,
+                ..
             },
             Value::Adt {
-                owner: right_owner,
                 constructor: right_constructor,
                 payload: right_payload,
+                ..
             },
-        ) => {
-            ConcreteType::resolve(env, left_owner)
-                .ok()
-                .zip(ConcreteType::resolve(env, right_owner).ok())
-                .is_some_and(|(left, right)| left == right)
-                && left_constructor == right_constructor
-                && equal(env, left_payload, right_payload)
-        }
+        ) => left_constructor == right_constructor && equal(env, left_payload, right_payload),
         (Value::JsonValue(a), Value::JsonValue(b)) => json_equal(a, b),
         _ => false,
     }
