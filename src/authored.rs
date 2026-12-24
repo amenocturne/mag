@@ -181,6 +181,13 @@ pub enum Expr {
         type_args: Option<Vec<TypeArgument>>,
         args: Vec<Expr>,
     },
+    /// `value.field`. A dotted path that does not start with a name bound around
+    /// it stays a `Name`: the checker decides after imports what it means.
+    Field {
+        value: Box<Expr>,
+        field: String,
+        place: Place,
+    },
     Function(Function),
     Lambda(Lambda),
     Ascribe {

@@ -1,5 +1,5 @@
 use crate::authored::{
-    BlockItem, ConstructorArguments, Expr, Function, Lambda, NamePath, Type, TypeArgument,
+    BlockItem, ConstructorArguments, Expr, Function, Lambda, NamePath, Place, Type, TypeArgument,
 };
 use crate::checked::{
     BindingId, CheckedBinding, CheckedBlock, CheckedExpr, CheckedExprKind, CheckedFn,
@@ -318,7 +318,12 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
                     Some(DottedReference::Constructor(owner)) => {
                         infer_construct(env, locals, owner, name.last(), ConstructorPayload::Bare)
                     }
-                    Some(DottedReference::Field(access)) => infer(env, locals, &access),
+                    Some(DottedReference::Field { value, fields }) => {
+                        let ty = infer(env, locals, &Expr::Name(value))?;
+                        Ok(fields
+                            .iter()
+                            .try_fold(ty, |ty, field| record_field(env, &ty, field, None))?)
+                    }
                     None => Err(MagError::Unresolved(name.to_string()).into()),
                 }
             }
@@ -420,6 +425,14 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
             Ok(MagType::TypeTag(Box::new(resolve_type(
                 env, target, &vars,
             )?)))
+        }
+        Expr::Field {
+            value,
+            field,
+            place,
+        } => {
+            let ty = infer(env, locals, value)?;
+            Ok(record_field(env, &ty, field, Some(place))?)
         }
         Expr::Function(function) => Ok(infer_fn_signature(env, locals, function)?),
         Expr::Lambda(_) => Err(InferError::NeedsChecking),
@@ -862,21 +875,27 @@ fn resolve_construction_owner(
 }
 
 /// What a dotted path that names no value refers to.
-enum DottedReference {
+enum DottedReference<'a> {
     /// `Owner.Constructor`: a constructor in the scope of a type.
     Constructor(ConstructionOwner),
     /// `value.field`: field access on the longest prefix that names a value.
-    Field(Expr),
+    Field {
+        value: NamePath,
+        fields: &'a [String],
+    },
 }
 
 /// Resolves a dotted path once imports are known. A value named by the whole
-/// path wins; then a constructor of an owner type; then field access.
-fn dotted_reference(
+/// path wins; then a constructor of an owner type; then field access. No path
+/// has two meanings to choose from: a module, a value and a type of one name
+/// already collide as imports. A name bound around the path is not looked up
+/// here, because the parser has made the dots after it field access.
+fn dotted_reference<'a>(
     env: &Env,
     vars: &HashSet<String>,
-    path: &NamePath,
+    path: &'a NamePath,
     names_value: impl Fn(&str) -> bool,
-) -> Option<DottedReference> {
+) -> Option<DottedReference<'a>> {
     let segments = path.segments();
     if segments.len() < 2 || names_value(path.as_str()) {
         return None;
@@ -885,16 +904,10 @@ fn dotted_reference(
         return Some(DottedReference::Constructor(owner));
     }
     (1..segments.len()).rev().find_map(|split| {
-        let prefix = NamePath::from_segments(segments[..split].to_vec());
-        names_value(prefix.as_str()).then(|| {
-            DottedReference::Field(segments[split..].iter().fold(
-                Expr::Name(prefix),
-                |value, field| Expr::Call {
-                    callee: Box::new(Expr::Name("get".into())),
-                    type_args: None,
-                    args: vec![value, Expr::Str(field.clone())],
-                },
-            ))
+        let value = NamePath::from_segments(segments[..split].to_vec());
+        names_value(value.as_str()).then(|| DottedReference::Field {
+            value,
+            fields: &segments[split..],
         })
     })
 }
@@ -1439,18 +1452,22 @@ fn infer_builtin<E: From<MagError>>(
         "get" => {
             exact(2)?;
             let target = argument(0)?;
-            if matches!(target, MagType::HostInputs | MagType::Map(_, _)) {
-                return Err(MagError::Type(format!("get expects a record, got {target}")).into());
+            if target != MagType::JsonValue {
+                let hint = match (named_field_types(env, &target), &args[1]) {
+                    (Some(_), Expr::Str(field)) => format!("; write value.{field}"),
+                    (Some(_), _) => "; write value.field".into(),
+                    (None, _) => String::new(),
+                };
+                return Err(MagError::Type(format!(
+                    "get reads a key of a JSON value, got {}{hint}",
+                    written_type(&target)
+                ))
+                .into());
             }
             let key_type = argument(1)?;
             compatible(env, &key_type, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
-            let key = match &args[1] {
-                Expr::Str(s) => Some(s.as_str()),
-                _ => None,
-            };
-            Ok(field_type(env, &target, key)
-                .ok_or_else(|| MagError::Type(format!("cannot get {:?} from {target}", key)))?)
+            Ok(MagType::JsonValue)
         }
         "assoc" => {
             exact(3)?;
@@ -2206,7 +2223,10 @@ fn builtin_overload_types(name: &str, candidate: Option<&MagType>) -> Vec<MagTyp
         "artifact" => vec![function(vec![var("value")], MagType::Artifact)],
         "or" => vec![function(vec![var("value"), var("value")], var("value"))],
         "keys" => vec![function(vec![var("named")], list(MagType::String))],
-        "get" => vec![function(vec![var("named"), MagType::String], var("field"))],
+        "get" => vec![function(
+            vec![MagType::JsonValue, MagType::String],
+            MagType::JsonValue,
+        )],
         "assoc" => vec![function(
             vec![var("named"), MagType::String, var("field")],
             var("named"),
@@ -2359,6 +2379,9 @@ fn check_equality_specialization(
             check_equality_specialization(env, then_branch, &resolved, &substitutions)?;
             check_equality_specialization(env, else_branch, &resolved, &substitutions)?;
         }
+        CheckedExprKind::Field { value, .. } => {
+            check_equality_specialization(env, value, &value.ty, &substitutions)?
+        }
         CheckedExprKind::Ascribe { value, .. } => {
             check_equality_specialization(env, value, &resolved, &substitutions)?
         }
@@ -2407,6 +2430,7 @@ fn collect_called_bindings(expression: &CheckedExpr, calls: &mut Vec<(BindingId,
             collect_called_bindings(else_branch, calls);
         }
         CheckedExprKind::Construct { payload, .. }
+        | CheckedExprKind::Field { value: payload, .. }
         | CheckedExprKind::Ascribe { value: payload, .. } => {
             collect_called_bindings(payload, calls);
         }
@@ -2842,7 +2866,7 @@ fn names_any<'a>(expr: &'a Expr, names: &HashSet<&str>, bound: &mut Vec<&'a str>
             names,
             bound,
         ),
-        Expr::Ascribe { value, .. } | Expr::Annotate { value, .. } => {
+        Expr::Ascribe { value, .. } | Expr::Annotate { value, .. } | Expr::Field { value, .. } => {
             names_any(value, names, bound)
         }
         Expr::Unit
@@ -2982,8 +3006,11 @@ fn compile_expr(
                     ConstructorPayload::Bare,
                     expected,
                 )?,
-                Some(DottedReference::Field(access)) => {
-                    return compile_expr(env, scopes, &access, expected)
+                Some(DottedReference::Field { value, fields }) => {
+                    let value = compile_symbol(env, scopes, &value, None)?;
+                    fields
+                        .iter()
+                        .try_fold(value, |value, field| compile_field(env, value, field, None))?
                 }
                 None => compile_symbol(env, scopes, name, expected)?,
             }
@@ -3013,6 +3040,14 @@ fn compile_expr(
         Expr::Ascribe { target, value } => compile_ascribe(env, scopes, target, value, expected)?,
         Expr::Annotate { target, value } => compile_annotate(env, scopes, target, value)?,
         Expr::TypeTag(target) => compile_type_tag(env, scopes, target)?,
+        Expr::Field {
+            value,
+            field,
+            place,
+        } => {
+            let value = compile_expr(env, scopes, value, None)?;
+            compile_field(env, value, field, Some(place))?
+        }
         Expr::Function(function) => compile_function(env, scopes, None, function, expected, None)?,
         Expr::Lambda(lambda) => compile_lambda(env, scopes, lambda, expected)?,
         Expr::Call {
@@ -3083,6 +3118,7 @@ fn resolve_checked_types(expression: &mut CheckedExpr, substitution: &HashMap<St
                 *ty = substitute_fully(ty, substitution);
             }
         }
+        CheckedExprKind::Field { value, .. } => resolve_checked_types(value, substitution),
         CheckedExprKind::Ascribe { target, value } => {
             *target = substitute_fully(target, substitution);
             resolve_checked_types(value, substitution);
@@ -4154,8 +4190,8 @@ enum CallRejectionReason {
         actual: MagType,
         error: String,
     },
-    /// Neither the call nor its context says the type of a lambda.
-    LambdaContext {
+    /// An error inside an argument that knows its place in the source.
+    Located {
         diagnostic: Box<SyntaxDiagnostic>,
     },
     HoleConflict {
@@ -4172,7 +4208,7 @@ impl CallCandidateRejection<'_> {
             CallRejectionReason::TypeArguments { .. } => 0,
             CallRejectionReason::ValueArity { .. } => 1,
             CallRejectionReason::Argument { .. }
-            | CallRejectionReason::LambdaContext { .. }
+            | CallRejectionReason::Located { .. }
             | CallRejectionReason::SubstitutionConflict { .. } => 2,
             CallRejectionReason::ResultMismatch { .. } => 3,
             CallRejectionReason::HoleConflict { .. } => 4,
@@ -4188,7 +4224,7 @@ impl CallCandidateRejection<'_> {
 
 fn render_call_rejections(name: &str, mut rejections: Vec<CallCandidateRejection<'_>>) -> MagError {
     rejections.sort_by_key(|rejection| std::cmp::Reverse(rejection.closeness()));
-    if let Some(CallRejectionReason::LambdaContext { diagnostic }) =
+    if let Some(CallRejectionReason::Located { diagnostic }) =
         rejections.first().map(|rejection| &rejection.reason)
     {
         return MagError::Syntax(diagnostic.clone());
@@ -4236,7 +4272,7 @@ fn render_call_rejections(name: &str, mut rejections: Vec<CallCandidateRejection
             CallRejectionReason::TypeArguments { error }
             | CallRejectionReason::HoleConflict { error }
             | CallRejectionReason::Equality { error } => error,
-            CallRejectionReason::LambdaContext { diagnostic } => diagnostic.message,
+            CallRejectionReason::Located { diagnostic } => diagnostic.message,
             CallRejectionReason::ValueArity { expected, actual } => {
                 format!("expects {expected} value arguments, got {actual}")
             }
@@ -4423,7 +4459,11 @@ fn compile_overloaded_call(
         let compiled = match (started, failure) {
             (Some(args), None) => site.finish(args).or_else(|failure| {
                 // The lambdas already had the expected result type.
-                let seed = (failure.needs_context.is_some() || !site.takes_lambda())
+                let needs_context = failure
+                    .located
+                    .as_ref()
+                    .is_some_and(|diagnostic| diagnostic.code == LAMBDA_CONTEXT_CODE);
+                let seed = (needs_context || !site.takes_lambda())
                     .then(|| site.seed())
                     .flatten();
                 match seed {
@@ -4441,8 +4481,8 @@ fn compile_overloaded_call(
         let (mut args, mut substitution) = match compiled {
             Ok(checked) => checked,
             Err(failure) => {
-                let reason = match (failure.needs_context, failure.conflicting_hole) {
-                    (Some(diagnostic), _) => CallRejectionReason::LambdaContext { diagnostic },
+                let reason = match (failure.located, failure.conflicting_hole) {
+                    (Some(diagnostic), _) => CallRejectionReason::Located { diagnostic },
                     (None, Some((hole_index, hole_binder, actual))) => {
                         CallRejectionReason::SubstitutionConflict {
                             index: failure.index,
@@ -4584,16 +4624,9 @@ struct CallArgumentFailure {
     expected: MagType,
     actual: Option<MagType>,
     conflicting_hole: Option<(usize, String, MagType)>,
-    /// The error, when it is that a lambda in the argument needs a type.
-    needs_context: Option<Box<SyntaxDiagnostic>>,
+    /// The error, when it knows its place in the source.
+    located: Option<Box<SyntaxDiagnostic>>,
     error: String,
-}
-
-fn lambda_diagnostic(error: MagError) -> Option<Box<SyntaxDiagnostic>> {
-    match error {
-        MagError::Syntax(diagnostic) if diagnostic.code == LAMBDA_CONTEXT_CODE => Some(diagnostic),
-        _ => None,
-    }
 }
 
 type CompiledCallArgs = (Vec<CheckedExpr>, HashMap<String, MagType>);
@@ -4683,7 +4716,10 @@ impl CallSite<'_> {
                         .and_then(|actual| hole(actual, &call.substitution)),
                     actual,
                     error: error.to_string(),
-                    needs_context: lambda_diagnostic(error),
+                    located: match error {
+                        MagError::Syntax(diagnostic) => Some(diagnostic),
+                        _ => None,
+                    },
                 }));
             }
         };
@@ -4701,7 +4737,7 @@ impl CallSite<'_> {
                 expected: parameter,
                 conflicting_hole: hole(&argument.ty, &call.substitution),
                 actual: Some(argument.ty),
-                needs_context: None,
+                located: None,
                 error,
             }));
         }
@@ -4794,7 +4830,7 @@ impl CallSite<'_> {
                 expected,
                 actual,
                 conflicting_hole: None,
-                needs_context: None,
+                located: None,
                 error,
             })
         };
@@ -5011,42 +5047,6 @@ fn compile_builtin_call(
             },
         ));
     }
-    if name == "get" {
-        if expressions.len() != 2 {
-            return Err(MagError::Arity {
-                expected: 2,
-                got: expressions.len(),
-            });
-        }
-        let target = compile_expr(env, scopes, &expressions[0], None)?;
-        if matches!(target.ty, MagType::HostInputs | MagType::Map(_, _)) {
-            return Err(MagError::Type(format!(
-                "get expects a record, got {}",
-                target.ty
-            )));
-        }
-        let key = compile_expr(env, scopes, &expressions[1], Some(&MagType::String))?;
-        let key_name = match &expressions[1] {
-            Expr::Str(key) => Some(key.as_str()),
-            _ => None,
-        };
-        let output = field_type(env, &target.ty, key_name)
-            .ok_or_else(|| MagError::Type(format!("cannot get {key_name:?} from {}", target.ty)))?;
-        return Ok(checked(
-            output.clone(),
-            CheckedExprKind::Call {
-                callee: Box::new(checked(
-                    MagType::Function(
-                        vec![target.ty.clone(), MagType::String],
-                        Box::new(output.clone()),
-                    ),
-                    CheckedExprKind::BindingRef(id),
-                )),
-                args: vec![target, key],
-                type_bindings: BTreeMap::new(),
-            },
-        ));
-    }
     if name == "canonical" && expressions.len() != 1 {
         return Err(MagError::Arity {
             expected: 1,
@@ -5179,7 +5179,7 @@ fn compile_collection_builtin(
     let callback =
         compile_expr(env, scopes, &expressions[0], Some(&callback_expected)).map_err(|error| {
             match name {
-                _ if needs_context(&error) => error,
+                _ if matches!(error, MagError::Syntax(_)) => error,
                 "sort_by" | "group_by" => {
                     MagError::Type(format!("{name} callback must return String: {error}"))
                 }
@@ -5595,6 +5595,7 @@ fn with_fresh_variables(ty: &MagType) -> MagType {
 }
 
 const LAMBDA_CONTEXT_CODE: &str = "MAG3001";
+const FIELD_CODE: &str = "MAG3002";
 
 /// Whether checking failed because the context doesn't say the type of a lambda.
 fn needs_context(error: &MagError) -> bool {
@@ -5602,11 +5603,15 @@ fn needs_context(error: &MagError) -> bool {
 }
 
 fn lambda_error(lambda: &Lambda, span: ByteSpan, message: String) -> MagError {
+    located_error(LAMBDA_CONTEXT_CODE, &lambda.place, span, message)
+}
+
+fn located_error(code: &'static str, place: &Place, span: ByteSpan, message: String) -> MagError {
     MagError::Syntax(Box::new(SyntaxDiagnostic::new(
-        LAMBDA_CONTEXT_CODE,
+        code,
         "typecheck",
         message,
-        &lambda.place.source,
+        &place.source,
         span,
         None,
     )))
@@ -6157,6 +6162,60 @@ pub(crate) fn named_field_types(env: &Env, ty: &MagType) -> Option<BTreeMap<Stri
         }
     }
     resolve(env, ty, &mut HashSet::new())
+}
+
+/// The type of `value.field` for a value of type `ty`.
+fn record_field(
+    env: &Env,
+    ty: &MagType,
+    field: &str,
+    place: Option<&Place>,
+) -> Result<MagType, MagError> {
+    let written = written_type(ty);
+    let message = match (named_field_types(env, ty), ty) {
+        (Some(mut fields), _) => match fields.remove(field) {
+            Some(ty) => return Ok(ty),
+            None => format!(
+                "{written} has no field {field}; its fields are {}",
+                fields.into_keys().collect::<Vec<_>>().join(", ")
+            ),
+        },
+        (None, MagType::JsonValue) => format!(
+            "a JSON value has no fields to check, only keys that may be missing; write get(value, \"{field}\")"
+        ),
+        (None, MagType::Map(_, _)) => {
+            format!("{written} is a map, not a record; look a key up with core.map.get")
+        }
+        (None, MagType::Var(name)) if name.starts_with('\0') => format!(
+            "the type of the value before .{field} is not known here; write it as (value: Type).{field}"
+        ),
+        (None, MagType::Var(_)) => format!(
+            "{written} is a type parameter and can be any type, so its values have no field {field}"
+        ),
+        (None, _) if adt_constructors(env, ty).is_ok() => {
+            format!("{written} is a choice between alternatives; match it before reading the field {field}")
+        }
+        (None, _) => format!("{written} is not a record and has no field {field}"),
+    };
+    Err(place.map_or_else(
+        || MagError::Type(message.clone()),
+        |place| located_error(FIELD_CODE, place, place.span, message.clone()),
+    ))
+}
+
+fn compile_field(
+    env: &Env,
+    value: CheckedExpr,
+    field: &str,
+    place: Option<&Place>,
+) -> Result<CheckedExpr, MagError> {
+    Ok(checked(
+        record_field(env, &value.ty, field, place)?,
+        CheckedExprKind::Field {
+            value: Box::new(value),
+            field: field.to_owned(),
+        },
+    ))
 }
 
 fn field_type(env: &Env, ty: &MagType, key: Option<&str>) -> Option<MagType> {

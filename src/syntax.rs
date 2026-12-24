@@ -831,11 +831,11 @@ impl<'a> Parser<'a> {
                 let args = self.parse_arguments()?;
                 value = self.lower_call(value, args)?;
             } else if self.eat_punct('.') {
-                let field = self.expect_name()?;
-                value = authored::Expr::Call {
-                    callee: Box::new(authored::Expr::Name("get".into())),
-                    type_args: None,
-                    args: vec![value, authored::Expr::Str(field)],
+                let place = self.place(self.peek().span);
+                value = authored::Expr::Field {
+                    value: Box::new(value),
+                    field: self.expect_name()?,
+                    place,
                 };
             } else if self.allow_brace_construct && self.at_punct('{') {
                 let owner = match &value {
@@ -1100,7 +1100,10 @@ impl<'a> Parser<'a> {
                 None
             };
             self.expect_fat_arrow()?;
-            let body = self.parse_expr(expected)?;
+            self.bound_names.push(binding.iter().cloned().collect());
+            let body = self.parse_expr(expected);
+            self.bound_names.pop();
+            let body = body?;
             arms.push(authored::MatchArm {
                 pattern,
                 binding,

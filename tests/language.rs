@@ -1088,8 +1088,8 @@ fn closures_inside_strict_values_see_the_completed_peer_frame() {
     let artifact = compile(
         r#"
           type Handlers {even: fn(List<Int>) -> Bool, odd: fn(List<Int>) -> Bool}
-let handlers = Handlers {even: ((|items| => if (=)(count(items), 0) then true else get(handlers, "odd")(remove_at(items, 0))): fn(List<Int>) -> Bool), odd: ((|items| => if (=)(count(items), 0) then false else get(handlers, "even")(remove_at(items, 0))): fn(List<Int>) -> Bool)}
-artifact(get(handlers, "even")([1, 2]))
+let handlers = Handlers {even: ((|items| => if (=)(count(items), 0) then true else handlers.odd(remove_at(items, 0))): fn(List<Int>) -> Bool), odd: ((|items| => if (=)(count(items), 0) then false else handlers.even(remove_at(items, 0))): fn(List<Int>) -> Bool)}
+artifact(handlers.even([1, 2]))
         "#,
         &root,
     )
@@ -1401,13 +1401,16 @@ fn host_inputs_are_opaque_outside_typed_projections() {
     let root = workspace("opaque-inputs");
     fs::write(
         root.join("main.mag"),
-        "artifact(get(inputs, \":contracts\"))",
+        "artifact(get(inputs, \"contracts\"))",
     )
     .unwrap();
     let error = compile_main(&root, json!({"contracts":[{"identity":"worker"}]}))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("get expects a record"), "{error}");
+    assert!(
+        error.contains("get reads a key of a JSON value, got HostInputs"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1476,7 +1479,7 @@ fn named_fields_remain_owned_by_nominals_and_adt_constructors() {
 type Choice = Selected(Payload)
 let payload = Payload {value: 7}
 let selected = Choice.Selected(Payload {value: 9})
-artifact {payload: payload, selected: match selected { case Selected(value) => get(value, "value") }}
+artifact {payload: payload, selected: match selected { case Selected(value) => value.value }}
         "#,
         &root,
     )
@@ -1704,8 +1707,9 @@ fn builtin_type_rules_are_total_and_assoc_checks_values() {
         "{mismatch}"
     );
 
+    fs::write(root.join("empty.json"), "{}").unwrap();
     for source in [
-        "type Counter {count: Int}\nartifact(get(Counter {count: 1}, 0))",
+        "artifact(get(read_json(\"empty.json\"), 0))",
         "type Counter {count: Int}\nartifact(assoc(Counter {count: 1}, 0, 2))",
     ] {
         let error = compile(source, &root).unwrap_err().to_string();
@@ -1716,15 +1720,12 @@ fn builtin_type_rules_are_total_and_assoc_checks_values() {
         r#"
           type Counter {count: Int}
 let original = Counter {count: 1}
-artifact {string: get(original, "count"), keyword: get(original, "count"), assoc_string: get(assoc(original, "count", 2), "count"), assoc_keyword: get(assoc(original, "count", 3), "count")}
+artifact {read: original.count, changed: assoc(original, "count", 2).count}
         "#,
         &root,
     )
     .unwrap();
-    assert_eq!(
-        keys,
-        json!({"string":1,"keyword":1,"assoc_string":2,"assoc_keyword":3})
-    );
+    assert_eq!(keys, json!({"read":1,"changed":2}));
 }
 
 #[test]
@@ -1829,8 +1830,8 @@ fn canonical_and_sort_by_are_typed_deterministic_builtins() {
 type CanonicalMeta {z: Int, a: Int}
 type CanonicalInput {nodes: List<String>, meta: CanonicalMeta, kind: String}
 let items = ([Item {id: "third", rank: 30}, Item {id: "first", rank: 10}, Item {id: "second", rank: 20}]: List<Item>)
-let ordered = sort_by(((|item| => get(item, "id")): fn(Item) -> String), items)
-artifact {canonical: canonical(CanonicalInput {nodes: ["a", "b"], meta: CanonicalMeta {z: 2, a: 1}, kind: "edge"}), removed: remove_at(["a", "b", "c"], 1), string_ok: conforms("value", type_evidence(type_tag<String>())), string_bad: conforms(42, type_evidence(type_tag<String>())), item_ok: conforms(Item {id: "item", rank: 1}, type_evidence(type_tag<Item>())), ids: map(((|item| => get(item, "id")): fn(Item) -> String), ordered)}
+let ordered = sort_by(((|item| => item.id): fn(Item) -> String), items)
+artifact {canonical: canonical(CanonicalInput {nodes: ["a", "b"], meta: CanonicalMeta {z: 2, a: 1}, kind: "edge"}), removed: remove_at(["a", "b", "c"], 1), string_ok: conforms("value", type_evidence(type_tag<String>())), string_bad: conforms(42, type_evidence(type_tag<String>())), item_ok: conforms(Item {id: "item", rank: 1}, type_evidence(type_tag<Item>())), ids: map(((|item| => item.id): fn(Item) -> String), ordered)}
         "#,
         &root,
     )
@@ -2090,6 +2091,7 @@ fn maps_and_sets_have_no_ordered_collection_or_record_surface() {
     for expression in [
         "keys(m)",
         "get(m, \"key\")",
+        "m.key",
         "assoc(m, \"key\", 1)",
         "first(m)",
         "remove_at(m, 0)",
@@ -2114,11 +2116,131 @@ artifact({expression})"#
 type Single {a: Int}
 let pair = Pair {b: 2, a: 1}
 let single = Single {a: 1}
-artifact {keys: keys(pair), get: get(single, "a"), assoc: assoc(single, "a", 2)}"#,
+artifact {keys: keys(pair), get: single.a, assoc: assoc(single, "a", 2)}"#,
             &root
         )
         .unwrap(),
         json!({"keys":["a","b"],"get":1,"assoc":{"a":2}})
+    );
+}
+
+#[test]
+fn a_dot_reads_the_field_of_any_expression() {
+    let root = workspace("fields-with-a-dot");
+    fs::write(root.join("m.mag"), "let a = 100").unwrap();
+    fs::write(root.join("data.json"), r#"{"key":{"a":1}}"#).unwrap();
+    let declarations = r#"import m.{}
+import m as aliased
+type Inner {b: Int, type: String}
+type Outer {a: Int, inner: Inner}
+type Choice = Some(Outer) | None
+let outer = Outer {a: 7, inner: Inner {b: 1, type: "kept"}}
+let make: fn(Int) -> Outer = |n| => outer
+let each<A, B>: fn(fn(A) -> B, List<A>) -> List<B> = |f, xs| => map(f, xs)
+let data = read_json("data.json")
+"#;
+    let run = |tail: &str| {
+        fs::write(root.join("main.mag"), format!("{declarations}{tail}")).unwrap();
+        compile_main_in(&root, json!({}), std::slice::from_ref(&root))
+    };
+
+    for (expression, value) in [
+        (
+            "[make(1).a, make(1).inner.b, first([outer]).a]",
+            json!([7, 1, 7]),
+        ),
+        (
+            "[(outer).a, Outer {a: 5, inner: outer.inner}.a, outer.inner.b]",
+            json!([7, 5, 1]),
+        ),
+        (
+            "match Choice.None { case Some(some) => some, case None => outer }.a",
+            json!(7),
+        ),
+        ("outer.inner.type", json!("kept")),
+        ("each(|item| => item.inner.b, [outer])", json!([1])),
+        // A name bound around the path wins over the module of that name.
+        ("m.a", json!(100)),
+        ("aliased.a", json!(100)),
+        ("map(|m| => m.a, [outer])", json!([7])),
+        ("map(|aliased| => aliased.a, [outer])", json!([7])),
+        (
+            "match Choice.Some(outer) { case Some(m) => m.a, case None => m.a }",
+            json!(7),
+        ),
+        (
+            "match Choice.None { case Some(m) => m.a, case None => m.a }",
+            json!(100),
+        ),
+        ("{\n  let m = outer\n  m.a\n}", json!(7)),
+        (
+            r#"[get(data, "key"), get(data, "none"), get(get(data, "key"), "a")]"#,
+            json!([{"a":1}, null, 1]),
+        ),
+    ] {
+        assert_eq!(
+            run(&format!("artifact({expression})")).unwrap(),
+            value,
+            "{expression}"
+        );
+    }
+
+    for (tail, at, message) in [
+        (
+            "artifact(outer.nope)",
+            "nope",
+            "Outer has no field nope; its fields are a, inner",
+        ),
+        (
+            "artifact(map(|m| => m.nope, [outer]))",
+            "nope",
+            "Outer has no field nope; its fields are a, inner",
+        ),
+        (
+            "artifact(each(|x| => each(|y| => y.nope, [x.inner]), [outer]))",
+            "nope",
+            "Inner has no field nope; its fields are b, type",
+        ),
+        (
+            "artifact(Choice.Some(outer).a)",
+            "a",
+            "Choice is a choice between alternatives; match it before reading the field a",
+        ),
+        ("artifact(count([1]).a)", "a", "Int is not a record and has no field a"),
+        (
+            "artifact(data.key)",
+            "key",
+            "a JSON value has no fields to check, only keys that may be missing; write get(value, \"key\")",
+        ),
+        (
+            "let read<T>: fn(T) -> Int = |x| => x.a\nartifact(read(outer))",
+            "a",
+            "T is a type parameter and can be any type, so its values have no field a",
+        ),
+    ] {
+        let MagError::Syntax(diagnostic) = run(tail).unwrap_err() else {
+            panic!("no place in the source: {tail}");
+        };
+        assert_eq!(diagnostic.code, "MAG3002", "{tail}");
+        assert_eq!(diagnostic.message, message, "{tail}");
+        assert_eq!(
+            &diagnostic.source[diagnostic.span.start..diagnostic.span.end],
+            at,
+            "{tail}"
+        );
+    }
+
+    let unknown = run("let read = |x| => x.a\nartifact(read(outer))")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unknown.contains("the type of lambda parameter x is not known here"),
+        "{unknown}"
+    );
+    let old = run("artifact(get(outer, \"a\"))").unwrap_err().to_string();
+    assert!(
+        old.contains("get reads a key of a JSON value, got Outer; write value.a"),
+        "{old}"
     );
 }
 
@@ -2298,7 +2420,7 @@ fn generic_equality_obligations_are_static_in_higher_order_dead_code() {
     for invocation in [
         "apply(eq, f)",
         "apply(if true then eq else eq, f)",
-        "apply(get(CompareHolder {equal: eq}, \"equal\"), f)",
+        "apply(CompareHolder {equal: eq}.equal, f)",
     ] {
         let source = format!(
             r#"

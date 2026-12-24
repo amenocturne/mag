@@ -27,6 +27,11 @@ pub enum CheckedExprKind {
     BindingRef(BindingId),
     Vector(Vec<CheckedExpr>),
     Fields(Vec<(String, CheckedExpr)>),
+    /// Reads a field of a record that is known to have it.
+    Field {
+        value: Box<CheckedExpr>,
+        field: String,
+    },
     If {
         condition: Box<CheckedExpr>,
         then_branch: Box<CheckedExpr>,

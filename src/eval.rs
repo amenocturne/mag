@@ -401,6 +401,20 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 eval_checked_expr(env, else_branch)
             }
         }
+        CheckedExprKind::Field { value, field } => {
+            let record = eval_checked_expr(env, value)?;
+            let value = match raw(&record) {
+                Value::Fields(fields) => fields.get(field).cloned(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                MagError::Type(format!(
+                    "a {} was checked as a record with a field {field}",
+                    record.type_name()
+                ))
+            })?;
+            Ok(with_collection_type(env, value, &expression.ty))
+        }
         CheckedExprKind::Construct {
             owner,
             constructor,
@@ -458,12 +472,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             };
             let resolved_signature = runtime_type(env, &callee.ty);
             let value = apply_resolved(env, &function, &args, &resolved_signature, &type_bindings)?;
-            let ty = runtime_type(env, &expression.ty);
-            if matches!(ty, MagType::Map(_, _) | MagType::Set(_)) {
-                Ok(Value::Typed(std::sync::Arc::new(value), ty))
-            } else {
-                Ok(value)
-            }
+            Ok(with_collection_type(env, value, &expression.ty))
         }
         CheckedExprKind::Function(function) => Ok(Value::Fn(std::sync::Arc::new(FnValue {
             name: function.name.clone(),
@@ -491,6 +500,15 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             env,
             &runtime_type(env, ty),
         )?)),
+    }
+}
+
+/// A native map or set keeps the type it was checked at, which an empty one
+/// could not say itself.
+fn with_collection_type(env: &Env, value: Value, ty: &MagType) -> Value {
+    match runtime_type(env, ty) {
+        ty @ (MagType::Map(_, _) | MagType::Set(_)) => Value::Typed(std::sync::Arc::new(value), ty),
+        _ => value,
     }
 }
 
@@ -1172,20 +1190,12 @@ fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
             arity(args, 2)?;
             let key = value_string(&args[1]);
             match raw(&args[0]) {
-                Value::Fields(m) => Ok(m
-                    .get(key.trim_start_matches(':'))
-                    .cloned()
-                    .unwrap_or(Value::Unit)),
                 Value::JsonValue(serde_json::Value::Object(fields)) => {
                     Ok(crate::json::project_json_value(
-                        fields
-                            .get(key.trim_start_matches(':'))
-                            .unwrap_or(&serde_json::Value::Null),
+                        fields.get(&key).unwrap_or(&serde_json::Value::Null),
                     ))
                 }
-                _ => Err(MagError::Eval(
-                    "get expects named fields or a JSON object".into(),
-                )),
+                _ => Err(MagError::Eval("get expects a JSON object".into())),
             }
         }
         "assoc" => {

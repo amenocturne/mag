@@ -126,7 +126,7 @@ let outcome: Result<String, Score> = Result<String, Score>.Ok(score)
 let label: String = {
   let suffix = match outcome {
     case Error(reason) => reason,
-    case Ok(value) => get(value, "name"),
+    case Ok(value) => value.name,
   }
   "result: " append suffix
 }
@@ -185,7 +185,7 @@ let left = 1
 let right = 2
 let pair: support.Pair<Int> = support.Pair<Int>.Pair(left, right)
 let outcome: support.Outcome = Outcome.Error(message: "failed")
-let message = match outcome { case Ok(value) => str(value), case Error(error) => get(error, "message") }
+let message = match outcome { case Ok(value) => str(value), case Error(error) => error.message }
 artifact(message)
 "#,
     )
@@ -567,7 +567,7 @@ let nested = wrap<Sw>(Sw.On(14))
 artifact {
   unannotated: show(unannotated),
   argument: argument,
-  field: show(get(field, "sw")),
+  field: show(field.sw),
   list: map(show, list),
   tuple: tuple,
   lambda: show(lambda(15)),
@@ -614,7 +614,7 @@ type BuildStatus = Accepted(String) | Failed
 let review = Review.Accepted(Accepted {score: 9})
 let build = BuildStatus.Accepted("green")
 let show_review: fn(Review) -> String = |value| => match value {
-  case Accepted(accepted) => str(get(accepted, "score")),
+  case Accepted(accepted) => str(accepted.score),
   case Rejected(reason) => reason,
 }
 let show_build: fn(BuildStatus) -> String = |value| => match value {
@@ -922,7 +922,7 @@ artifact {
   from_payload: size(from_payload),
   from_annotation: size(from_annotation),
   from_argument: from_argument,
-  from_field: size(get(from_field, "box")),
+  from_field: size(from_field.box),
   from_return: [size(from_return(true)), size(from_return(false))],
   from_list_annotation: map(size, from_list_annotation),
   from_earlier_element: map(size, from_earlier_element),
