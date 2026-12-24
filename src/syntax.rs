@@ -729,7 +729,7 @@ impl<'a> Parser<'a> {
         &mut self,
         expected: Option<&authored::Type>,
     ) -> Result<authored::Expr, MagError> {
-        let first = self.parse_ascription(expected)?;
+        let first = self.parse_ascription(expected.filter(|_| !self.at_bracketed_operand()))?;
         let mut operands = vec![first];
         let mut operators = Vec::new();
         while let Some((operator, span)) = self.take_infix_operator()? {
@@ -738,6 +738,36 @@ impl<'a> Parser<'a> {
             operands.push(self.parse_ascription(None)?);
         }
         self.reassociate(operands, operators)
+    }
+
+    /// Whether the brackets that start here are called, read a field of, or are
+    /// the left operand of an operator, so that the type expected of the whole
+    /// expression is not theirs: `(|n| => n) >>> show`.
+    fn at_bracketed_operand(&self) -> bool {
+        let mut depth = 0usize;
+        for (index, token) in self.tokens.iter().enumerate().skip(self.cursor) {
+            match token.kind {
+                TokenKind::Punct('(' | '[' | '{') => depth += 1,
+                TokenKind::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            if depth == 0 {
+                return index > self.cursor
+                    && match self.tokens.get(index + 1).map(|token| &token.kind) {
+                        Some(TokenKind::Punct('(' | '.') | TokenKind::Arrow) => true,
+                        Some(TokenKind::Operator(name)) => {
+                            !matches!(name.as_str(), "=" | "|" | ">" | "<")
+                        }
+                        Some(TokenKind::Ident(name)) => !matches!(
+                            name.as_str(),
+                            "then" | "else" | "case" | "let" | "type" | "import" | "as"
+                        ),
+                        _ => false,
+                    };
+            }
+        }
+        false
     }
 
     fn parse_ascription(

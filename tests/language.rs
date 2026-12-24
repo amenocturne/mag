@@ -3135,3 +3135,22 @@ artifact(repeat(twin))
     assert!(error.contains("no overload repeat matches"), "{error}");
     assert!(!error.contains('\0'), "{error}");
 }
+
+#[test]
+fn the_type_of_a_let_is_not_the_type_of_an_operand_or_a_called_lambda() {
+    let root = workspace("let-type-of-operand");
+    let artifact = compile(
+        r#"
+infixl 5 >>>
+let (>>>)<A, B, C>: fn(fn(A) -> B, fn(B) -> C) -> fn(A) -> C = |f, g| => |value| => g(f(value))
+let label: fn((Int, Int), Int) -> String = |pair, n| => str(n)
+let show: fn(Int) -> String = (|n| => int_mul(n, 2)) >>> (|n| => str(n))
+let named: String = (1, 2) label 3
+let times: fn(Int) -> Int = (|a| => |b| => int_mul(a, b))(3)
+artifact {show: show(2), named: named, times: times(4)}
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!({"show": "4", "named": "3", "times": 12}));
+}
