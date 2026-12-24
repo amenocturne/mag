@@ -28,6 +28,7 @@ fn a_call_sees_the_declarations_of_its_caller_but_not_its_names() {
 }
 
 use super::*;
+use crate::checked::FnValue;
 
 fn closure(captures: Vec<FrameId>) -> Value {
     Value::Fn(Arc::new(FnValue {
