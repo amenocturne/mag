@@ -3267,6 +3267,14 @@ fn compile_vector(
         ));
     }
     let expected_item = match expected {
+        // An open type argument says nothing of the elements, and the first of
+        // them must not settle it: `[]`, then `[1]`.
+        Some(MagType::List(item))
+            if !items.is_empty()
+                && matches!(item.as_ref(), MagType::Var(name) if name.starts_with('\0')) =>
+        {
+            None
+        }
         Some(MagType::List(item)) => Some(item.as_ref()),
         _ => None,
     };
@@ -3674,8 +3682,10 @@ fn compile_match(
         let arm_expected = result.as_ref().filter(|ty| **ty != MagType::Never);
         let body = match compile_expr(env, &arm_scopes, &arm_expression.body, arm_expected) {
             // The arms before may say less than this one: `[]`, then `[1]`.
-            Err(error) if expected.is_none() && arm_expected.is_some_and(leaves_type_open) => {
-                compile_expr(env, &arm_scopes, &arm_expression.body, None).map_err(|_| error)?
+            Err(error)
+                if arm_expected != expected && arm_expected.is_some_and(leaves_type_open) =>
+            {
+                compile_expr(env, &arm_scopes, &arm_expression.body, expected).map_err(|_| error)?
             }
             body => body?,
         };

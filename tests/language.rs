@@ -3182,3 +3182,26 @@ artifact((=)(pair, (Maybe<Int>.None, Maybe<Int>.None)))
     .unwrap();
     assert_eq!(artifact, json!(true));
 }
+
+#[test]
+fn an_empty_list_in_an_argument_takes_its_element_type_from_the_others() {
+    let root = workspace("empty-list-in-argument");
+    let artifact = compile(
+        r#"
+type Size = None | One(Int)
+let same<T>: fn(T) -> T = |value| => value
+let list<T>: fn(List<T>) -> List<T> = |values| => values
+artifact {
+  arms: same(match Size.One(1) { case None => [], case One(n) => [n] }),
+  elements: list([[], [1]]),
+  pairs: list([([], 1), ([2], 2)]),
+}
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"arms": [1], "elements": [[], [1]], "pairs": [[[], 1], [[2], 2]]})
+    );
+}
