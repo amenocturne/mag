@@ -16,6 +16,8 @@ Parsing, name resolution, and type checking reject a program before evaluation. 
 - an import collision between namespace roots, aliases, builtins, local declarations, and opened or selected exports. Values of one name and different types are overloads, not a collision; two values of one name and the same type report `import collision at 'name'; candidates: ...; same type T; repairs: ...`. One type imported under a name by several paths is one binding; two different types report `...; distinct types A, B; repairs: ...`;
 - `type parameter T of inner reuses the name of a type parameter of outer; rename one of them` when a generic function inside another one reuses a type parameter name; the error shows the inner declaration and says where the outer one is;
 - passing a value that does not conform to a declared record, function parameter, or annotation;
+- `the type of lambda parameter x is not known here; write ((|x| => ...): fn(_) -> _) with a type for each _` when neither the call nor the place around a lambda says the type of a parameter. The types that are known are filled in, and `known here in full` means that a part is missing, as in the `List<_>` of an initial `[]`. `the type this lambda returns is not known in full` is the same for the result. The error points at the parameter;
+- `this lambda does not say which f is called: ... or ...` when the other arguments fit several overloads of `f`;
 - a non-exhaustive, repeated, or foreign `match` case;
 - comparing values with `=` when they contain functions, type witnesses or descriptors, packed compiler values, or artifacts;
 - returning something other than an artifact from the entry program.

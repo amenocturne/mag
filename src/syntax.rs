@@ -2,6 +2,7 @@ use crate::authored;
 use crate::diagnostic::{ByteSpan, SourceSnapshot, SyntaxDiagnostic};
 use crate::error::MagError;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 enum TokenKind {
@@ -413,11 +414,10 @@ fn is_operator_byte(byte: u8) -> bool {
 
 struct Parser<'a> {
     source: &'a SourceSnapshot,
+    /// The same source, for the forms the checker may report errors about.
+    shared_source: Arc<SourceSnapshot>,
     tokens: Vec<Token>,
     cursor: usize,
-    /// Tokens that [`Parser::eat_operator`] shortened, as they were, so that a
-    /// lookahead can put them back.
-    split_tokens: Vec<(usize, Token)>,
     fixities: HashMap<String, Fixity>,
     aliases: HashMap<String, authored::NamePath>,
     imports: Vec<authored::Import>,
@@ -441,9 +441,9 @@ impl<'a> Parser<'a> {
         let bound_names = vec![scan_top_level_lets(&tokens)];
         let parser = Self {
             source,
+            shared_source: Arc::new(source.clone()),
             tokens,
             cursor: 0,
-            split_tokens: Vec::new(),
             fixities,
             aliases: HashMap::new(),
             imports: Vec::new(),
@@ -703,6 +703,11 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
+            if declares_generics && matches!(value, authored::Expr::Lambda(_)) {
+                return Err(self.here(
+                    "generic let parameters require a type written as fn(...) -> ..., not the name of a function type",
+                ));
+            }
             if !generic_function && declares_generics {
                 return Err(self.here(
                     "generic let parameters require a function literal as the value; wrap the value in a lambda",
@@ -742,10 +747,6 @@ impl<'a> Parser<'a> {
         let mut value = self.parse_postfix(expected)?;
         if self.eat_punct(':') {
             let target = self.parse_type()?;
-            if let authored::Expr::Function(_) = value {
-                // Reparse is unnecessary: lambdas without annotations are diagnosed while parsed,
-                // so inline ascriptions pass their type through a small lookahead in parse_postfix.
-            }
             value = authored::Expr::Ascribe {
                 target,
                 value: Box::new(value),
@@ -758,12 +759,7 @@ impl<'a> Parser<'a> {
         &mut self,
         expected: Option<&authored::Type>,
     ) -> Result<authored::Expr, MagError> {
-        let inline_expected = if self.at_punct('(') {
-            self.lookahead_ascribed_function_type()
-        } else {
-            None
-        };
-        let mut value = self.parse_primary(expected.or(inline_expected.as_ref()))?;
+        let mut value = self.parse_primary(expected)?;
         loop {
             if self.eat_operator("<") {
                 let authored::Expr::Name(owner) = value else {
@@ -924,41 +920,66 @@ impl<'a> Parser<'a> {
         expected: Option<&authored::Type>,
         start: ByteSpan,
     ) -> Result<authored::Expr, MagError> {
-        let authored::Type::Function { params: expected_params, result } = expected.ok_or_else(|| self.parse_error("lambda requires a complete expected function type from a let annotation or ascription", start))? else {
-            return Err(self.parse_error("lambda expected type must be a function type", start));
+        let params = self.comma_separated(Closer::Operator("|"), "lambda parameter", |parser| {
+            let span = parser.peek().span;
+            let name = parser.expect_name()?;
+            Ok(authored::LambdaParameter { name, span })
+        })?;
+        // Any other type here is an alias, which only the checker can resolve.
+        let written = match expected {
+            Some(authored::Type::Function { params, result }) => Some((params, result)),
+            _ => None,
         };
-        let names =
-            self.comma_separated(Closer::Operator("|"), "lambda parameter", Self::expect_name)?;
-        if names.len() != expected_params.len() {
-            return Err(self.parse_error(
-                format!(
-                    "lambda has {} parameters but its expected type has {}",
-                    names.len(),
-                    expected_params.len()
-                ),
-                start,
-            ));
+        if let Some((types, _)) = written {
+            if params.len() != types.len() {
+                return Err(self.parse_error(
+                    format!(
+                        "lambda has {} parameters but its expected type has {}",
+                        params.len(),
+                        types.len()
+                    ),
+                    start,
+                ));
+            }
         }
         self.expect_fat_arrow()?;
-        self.bound_names.push(names.iter().cloned().collect());
+        self.bound_names
+            .push(params.iter().map(|param| param.name.clone()).collect());
         let body_result = if self.eat_punct('{') {
             self.parse_function_block()
         } else {
-            self.parse_expr(Some(result))
+            self.parse_expr(written.map(|(_, result)| result.as_ref()))
                 .map(|value| vec![authored::BlockItem::Expr(value)])
         };
         self.bound_names.pop();
         let body = body_result?;
-        Ok(authored::Expr::Function(authored::Function {
-            type_params: vec![],
-            params: names
-                .into_iter()
-                .zip(expected_params.iter().cloned())
-                .map(|(name, ty)| authored::Parameter { name, ty })
-                .collect(),
-            result: (**result).clone(),
-            body,
-        }))
+        Ok(match written {
+            Some((types, result)) => authored::Expr::Function(authored::Function {
+                type_params: vec![],
+                params: params
+                    .into_iter()
+                    .zip(types.iter().cloned())
+                    .map(|(param, ty)| authored::Parameter {
+                        name: param.name,
+                        ty,
+                    })
+                    .collect(),
+                result: result.as_ref().clone(),
+                body,
+            }),
+            None => authored::Expr::Lambda(authored::Lambda {
+                params,
+                body,
+                place: self.place(start),
+            }),
+        })
+    }
+
+    fn place(&self, span: ByteSpan) -> authored::Place {
+        authored::Place {
+            source: self.shared_source.clone(),
+            span,
+        }
     }
 
     fn parse_function_block(&mut self) -> Result<Vec<authored::BlockItem>, MagError> {
@@ -1010,6 +1031,7 @@ impl<'a> Parser<'a> {
         &mut self,
         expected: Option<&authored::Type>,
     ) -> Result<authored::Expr, MagError> {
+        let start = self.tokens[self.cursor.saturating_sub(1)].span;
         self.bound_names
             .push(scan_direct_block_lets(&self.tokens, self.cursor));
         let mut body = Vec::new();
@@ -1022,21 +1044,26 @@ impl<'a> Parser<'a> {
             return Err(self.here("empty block is invalid; write { () }"));
         }
         let result = self.parse_expr(expected)?;
-        let result_type = expected
-            .cloned()
-            .or_else(|| obvious_expr_type(&result))
-            .ok_or_else(|| self.here("block result type requires an annotation"))?;
+        let result_type = expected.cloned().or_else(|| obvious_expr_type(&result));
         body.push(authored::BlockItem::Expr(result));
         self.separators();
         self.expect_punct('}')?;
         self.bound_names.pop();
-        Ok(authored::Expr::Call {
-            callee: Box::new(authored::Expr::Function(authored::Function {
+        let block = match result_type {
+            Some(result) => authored::Expr::Function(authored::Function {
                 type_params: Vec::new(),
                 params: Vec::new(),
-                result: result_type,
+                result,
                 body,
-            })),
+            }),
+            None => authored::Expr::Lambda(authored::Lambda {
+                params: Vec::new(),
+                body,
+                place: self.place(start),
+            }),
+        };
+        Ok(authored::Expr::Call {
+            callee: Box::new(block),
             type_args: None,
             args: Vec::new(),
         })
@@ -1131,14 +1158,11 @@ impl<'a> Parser<'a> {
                 return Ok(authored::Expr::Name(name.into()));
             }
         }
-        // An ascribed lambda must receive the annotation before its body is lowered.
-        if self.at_operator("|") {
-            let value = self.parse_primary(expected)?;
-            self.newlines();
-            self.expect_punct(')')?;
-            return Ok(value);
-        }
-        let first = self.parse_expr(None)?;
+        let first = if self.at_operator("|") {
+            self.parse_primary(expected)?
+        } else {
+            self.parse_expr(None)?
+        };
         // Only a comma makes a tuple: `(value)` on one line or several is grouping.
         let after_first = self.cursor;
         self.newlines();
@@ -1621,47 +1645,6 @@ impl<'a> Parser<'a> {
         Ok(authored::NamePath::from_segments(segments))
     }
 
-    fn lookahead_ascribed_function_type(&mut self) -> Option<authored::Type> {
-        if !self.at_punct('(')
-            || !matches!(self.peek_n(1).kind, TokenKind::Operator(ref op) if op == "|")
-        {
-            return None;
-        }
-        let mut depth = 0usize;
-        let mut index = self.cursor;
-        loop {
-            match self.tokens.get(index)?.kind {
-                TokenKind::Punct('(') => depth += 1,
-                TokenKind::Punct(')') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                TokenKind::Eof => return None,
-                _ => {}
-            }
-            index += 1;
-        }
-        index += 1;
-        while matches!(self.tokens.get(index)?.kind, TokenKind::Newline) {
-            index += 1;
-        }
-        if self.tokens.get(index)?.kind != TokenKind::Punct(':') {
-            return None;
-        }
-        let cursor = std::mem::replace(&mut self.cursor, index + 1);
-        let splits = self.split_tokens.len();
-        let ascribed = self.parse_type().ok();
-        while self.split_tokens.len() > splits {
-            if let Some((index, token)) = self.split_tokens.pop() {
-                self.tokens[index] = token;
-            }
-        }
-        self.cursor = cursor;
-        ascribed
-    }
-
     fn require_separator(&mut self) -> Result<(), MagError> {
         if self.at_newline() {
             self.separators();
@@ -1728,7 +1711,6 @@ impl<'a> Parser<'a> {
                             kind: TokenKind::Operator(rest.to_owned()),
                             span: ByteSpan::new(token.span.start + 1, token.span.end),
                         };
-                        self.split_tokens.push((self.cursor, token));
                     }
                     return true;
                 }
@@ -2287,18 +2269,28 @@ let c = On(1)
     }
 
     #[test]
-    fn inline_ascription_supplies_lambda_annotations() {
-        let module = parse("let f = (|value| => value): (Int) -> Int\n").unwrap();
-        let authored::Form::Block(authored::BlockItem::Let {
-            value: authored::Expr::Ascribe { value, .. },
-            ..
-        }) = &module.forms[0]
-        else {
-            panic!("ascribed lambda")
-        };
-        assert!(
-            matches!(value.as_ref(), authored::Expr::Function(function) if function.params[0].ty == authored::Type::Name("Int".into()))
-        );
+    fn a_lambda_without_a_written_let_type_leaves_its_types_to_the_checker() {
+        for source in [
+            "let f = |value| => value\n",
+            "let f = (|value| => value): Int -> Int\n",
+            "let f: Handler = |value| => value\n",
+            "let f = apply(|value| => value)\n",
+        ] {
+            let module = parse(source).unwrap();
+            let lambda = match last_let_value(&module) {
+                authored::Expr::Ascribe { value, .. } | authored::Expr::Annotate { value, .. } => {
+                    value.as_ref()
+                }
+                authored::Expr::Call { args, .. } => &args[0],
+                value => value,
+            };
+            let authored::Expr::Lambda(lambda) = lambda else {
+                panic!("{source}: expected a lambda, got {lambda:?}")
+            };
+            let span = lambda.params[0].span;
+            assert_eq!(lambda.params[0].name, "value");
+            assert_eq!(&source[span.start..span.end], "value");
+        }
     }
 
     #[test]
@@ -2406,19 +2398,6 @@ let c = On(1)
             matches!(&function.body[0], authored::BlockItem::Expr(authored::Expr::Name(name)) if name == "imported")
         );
         assert!(parse("let x = f(right: 1, left: 2)\n").is_err());
-    }
-
-    #[test]
-    fn unannotated_lambda_has_located_diagnostic() {
-        let error = parse("let f = |x| => x\n").unwrap_err();
-        let MagError::Syntax(diagnostic) = error else {
-            panic!("syntax diagnostic")
-        };
-        assert!(diagnostic
-            .message
-            .contains("complete expected function type"));
-        assert_eq!(diagnostic.location.start.line, 1);
-        assert_eq!(diagnostic.location.start.column, 9);
     }
 
     #[test]

@@ -2560,3 +2560,302 @@ artifact {sizes: sizes(Size.One(1)), then_branch: then_branch, else_branch: else
         assert!(error.contains("type"), "{source}: {error}");
     }
 }
+
+#[test]
+fn a_lambda_takes_its_types_from_the_place_where_it_is_used() {
+    let root = workspace("lambda-context");
+    fs::write(
+        root.join("core/types.mag"),
+        include_str!("../lib/core/types.mag"),
+    )
+    .unwrap();
+    let artifact = compile(
+        r##"
+import core.types.{Option, Result, result_and_then, option_map}
+type Score {name: String, value: Int}
+type Step {label: String, run: fn(Int) -> Int}
+type Rule = Check(fn(Int) -> Bool) | Pair(String, fn(Int) -> Int) | Named {name: String, test: fn(Int) -> Bool}
+type Handler = (Int) -> Int
+newtype Wrapped = (Int) -> Int
+let apply<A, B>: fn(A, fn(A) -> B) -> B = |value, f| => f(value)
+let compose<A, B, C>: fn(fn(A) -> B, fn(B) -> C) -> fn(A) -> C = |f, g| => |value| => g(f(value))
+let my_fold<S, T>: fn(fn(S, T) -> S, S, List<T>) -> S = |step, state, items| => fold(step, state, items)
+let both_ways<A, B>: fn(fn(A) -> B, fn(B) -> A, A) -> B = |f, g, value| => f(g(f(value)))
+let with_default<T>: fn(Option<T>, fn() -> T) -> T = |option, f| => match option { case Some(value) => value, case None => f() }
+let numbers = [1, 2, 3]
+let scores = map(|n| => Score {name: str("s", n), value: n}, numbers)
+let names = map(|score| => score.name, scores)
+let kept = filter(|score| => int_gt(score.value, 1), scores)
+let total = count(filter(|n| => int_gt(n, 1), numbers))
+let both = flat_map(|n| => if int_gt(n, 1) then [n, n] else [], numbers)
+let nested = map(|n| => map(|m| => str(n, m), numbers), numbers)
+let folded: List<Int> = fold(|acc, n| => concat(acc, [n]), [], numbers)
+let folded2: List<Int> = my_fold(|acc, n| => concat(acc, [n]), [], numbers)
+let folded3 = my_fold(|acc, n| => concat(acc, [str(n)]), ([]: List<String>), numbers)
+let indexed = indexed_map(|i, n| => (i, n), numbers)
+let grouped = count(sort_by(|s| => s.name, scores))
+let applied = apply(3, |n| => {
+  let double = int_mul(n, 2)
+  let shown = str(double)
+  [shown]
+})
+let step = Step {label: "a", run: |n| => int_mul(n, 3)}
+let steps: List<Step> = map(|n| => Step {label: str(n), run: |x| => int_mul(x, n)}, numbers)
+let rule = Rule.Check(|n| => int_gt(n, 2))
+let rule2 = Rule.Pair("x", |n| => n)
+let rule3 = Rule.Named(name: "x", test: |n| => true)
+let h: Handler = |x| => int_mul(x, 5)
+let w = (|x| => int_mul(x, 7)): Wrapped
+let chosen: fn(Int) -> Int = if true then |x| => x else |x| => int_mul(x, 2)
+let c2 = (if false then |x| => x else |x| => int_mul(x, 2)): fn(Int) -> Int
+let pick: fn(Option<Int>) -> fn(Int) -> Int = |o| => match o { case Some(a) => |x| => int_mul(a, x), case None => |x| => x }
+let res = result_and_then(|n| => if int_gt(n, 0) then Result.Ok(str(n)) else Result.Error("no"), Result<String, Int>.Ok(4))
+let opt = option_map(|n| => str(n), Option.Some(3))
+let composed: fn(Int) -> String = compose(|n| => int_mul(n, 2), |n| => str(n))
+let pair: (fn(Int) -> Int, Int) = (|n| => int_mul(n, 2), 4)
+let back = both_ways(|n| => str(n), |text| => count(text), 5)
+let or_else: List<Int> = map(|n| => with_default(Option.Some(n), | | => 0), numbers)
+let block = {
+  let a = 1
+  let b = 2
+  [a, b]
+}
+let imm = (|x| => str(x, "!"))(4)
+let later = map(|n| => int_mul(n, factor), numbers)
+let factor = first(filter(|n| => int_gt(n, 2), numbers))
+let opts: List<Option<Int>> = map(|n| => Option.None, numbers)
+let tripled = step.run
+artifact {
+  names: names, kept: kept, total: total, both: both, nested: nested, folded: folded, folded2: folded2, folded3: folded3,
+  indexed: indexed, grouped: grouped, applied: applied, step: tripled(2), h: h(1), chosen: chosen(3), c2: c2(3),
+  steps: map(|s| => apply(2, s.run), steps),
+  pick: apply(4, pick(Option.Some(2))), res: res, opt: opt, composed: composed(3), block: block, imm: imm, later: later, opts: opts, back: back, or_else: or_else
+}
+"##,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({
+         "applied": [
+          "6"
+         ],
+         "back": "1",
+         "or_else": [1, 2, 3],
+         "block": [
+          1,
+          2
+         ],
+         "both": [
+          2,
+          2,
+          3,
+          3
+         ],
+         "c2": 6,
+         "chosen": 3,
+         "composed": "6",
+         "folded": [
+          1,
+          2,
+          3
+         ],
+         "folded2": [
+          1,
+          2,
+          3
+         ],
+         "folded3": [
+          "1",
+          "2",
+          "3"
+         ],
+         "grouped": 3,
+         "h": 5,
+         "imm": "4!",
+         "indexed": [
+          [
+           0,
+           1
+          ],
+          [
+           1,
+           2
+          ],
+          [
+           2,
+           3
+          ]
+         ],
+         "kept": [
+          {
+           "name": "s2",
+           "value": 2
+          },
+          {
+           "name": "s3",
+           "value": 3
+          }
+         ],
+         "later": [
+          3,
+          6,
+          9
+         ],
+         "names": [
+          "s1",
+          "s2",
+          "s3"
+         ],
+         "nested": [
+          [
+           "11",
+           "12",
+           "13"
+          ],
+          [
+           "21",
+           "22",
+           "23"
+          ],
+          [
+           "31",
+           "32",
+           "33"
+          ]
+         ],
+         "opt": {
+          "constructor": "Some",
+          "value": "3"
+         },
+         "opts": [
+          {
+           "constructor": "None",
+           "value": null
+          },
+          {
+           "constructor": "None",
+           "value": null
+          },
+          {
+           "constructor": "None",
+           "value": null
+          }
+         ],
+         "pick": 8,
+         "res": {
+          "constructor": "Ok",
+          "value": "4"
+         },
+         "step": 6,
+         "steps": [
+          2,
+          4,
+          6
+         ],
+         "total": 2
+        })
+    );
+}
+
+/// Declarations for the failing programs below.
+const LAMBDA_ERRORS: &str = r#"
+let apply<A, B>: fn(fn(A) -> B) -> Int = |f| => 1
+let each<A, B>: fn(fn(A) -> B, List<A>) -> List<B> = |f, xs| => map(f, xs)
+let over: fn(fn(Int) -> Int) -> Int = |f| => f(1)
+let over: fn(fn(String) -> Int) -> Int = |f| => f("a")
+let numbers = [1, 2]
+"#;
+
+#[test]
+fn a_lambda_without_enough_context_says_which_type_is_missing() {
+    let root = workspace("lambda-context-errors");
+    for (source, message, underlined) in [
+        (
+            "let f = |value| => value\nartifact(1)",
+            "the type of lambda parameter value is not known here; write ((|value| => ...): fn(_) -> _) with a type for each _",
+            "value",
+        ),
+        (
+            "artifact(each(|n| => each(|m| => apply(|inner| => 1), numbers), numbers))",
+            "the type of lambda parameter inner is not known here; write ((|inner| => ...): fn(_) -> _) with a type for each _",
+            "inner",
+        ),
+        (
+            "let all = fold(|out, n| => concat(out, [n]), [], numbers)\nartifact(all)",
+            "the type of lambda parameter out is not known here in full; write ((|out, n| => ...): fn(List<_>, Int) -> List<_>) with a type for each _",
+            "out",
+        ),
+        (
+            "let none = each(|n| => [], numbers)\nartifact(none)",
+            "the type this lambda returns is not known in full; write ((|n| => ...): fn(Int) -> List<_>) with a type for each _",
+            "|",
+        ),
+        (
+            "artifact(each(|a, b| => a, numbers))",
+            "a lambda with parameters |a, b| cannot be a fn(Int) -> _",
+            "|",
+        ),
+        // Only one of these bodies fits, but a body never selects an overload.
+        (
+            "artifact(over(|n| => int_mul(n, 2)))",
+            "this lambda does not say which over is called: fn(fn(Int) -> Int) -> Int or fn(fn(String) -> Int) -> Int; write ((|n| => ...): fn(_) -> _) with a type for each _",
+            "|",
+        ),
+    ] {
+        let error = compile(&format!("{LAMBDA_ERRORS}{source}"), &root).unwrap_err();
+        let mag::error::MagError::Syntax(diagnostic) = error else {
+            panic!("{source}: expected a located error, got {error:?}");
+        };
+        assert_eq!(diagnostic.message, message, "{source}");
+        assert_eq!(diagnostic.code, "MAG3001");
+        assert_eq!(diagnostic.stage, "typecheck");
+        let span = diagnostic.span;
+        assert_eq!(&diagnostic.source[span.start..span.end], underlined, "{source}");
+    }
+}
+
+#[test]
+fn a_lambda_type_that_the_error_suggests_is_enough() {
+    let root = workspace("lambda-suggested-types");
+    let artifact = compile(
+        &format!(
+            r#"{LAMBDA_ERRORS}
+let all = fold((|out, n| => concat(out, [n])): fn(List<Int>, Int) -> List<Int>, [], numbers)
+let none = each((|n| => []): fn(Int) -> List<Int>, numbers)
+artifact {{all: all, none: none, over: over((|n| => int_mul(n, 2)): fn(Int) -> Int)}}
+"#
+        ),
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"all": [1, 2], "none": [[], []], "over": 2})
+    );
+}
+
+#[test]
+fn a_mistake_in_a_lambda_body_is_not_blamed_on_the_context() {
+    let root = workspace("lambda-body-errors");
+    for (source, message) in [
+        ("artifact(map(|n| => concat(n, \"a\"), numbers))", "expected String, got Int"),
+        ("artifact(each(|n| => concat(n, \"a\"), numbers))", "expected String, got Int"),
+        ("artifact(filter(|n| => n, numbers))", "filter callback must return Bool"),
+        ("artifact(map(|n| => missing(n), numbers))", "unresolved symbol: missing"),
+        (
+            "let f: fn(List<Int>) -> List<String> = |xs| => each(|x| => x, xs)\nartifact(f(numbers))",
+            "function returns (List Int), declared (List String)",
+        ),
+        (
+            "let a = map(|n| => count(b), numbers)\nlet b = map(|n| => count(a), numbers)\nartifact(a)",
+            "cannot infer recursive strict bindings: a, b",
+        ),
+    ] {
+        let error = compile(&format!("{LAMBDA_ERRORS}{source}"), &root)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(message), "{source}: {error}");
+    }
+}

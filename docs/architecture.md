@@ -10,11 +10,21 @@ MAG keeps surface syntax separate from language semantics:
 parser -> authored module IR -> checked IR -> evaluation -> artifact serialization
 ```
 
-- **Parser (`src/syntax.rs`):** Lexes and parses nominal declarations, calls, tuples, blocks, typed lambdas, imports, and binding-scoped infix chains into the authored IR (`src/authored.rs`), which keeps unresolved names and explicit declarations, block items, expressions, and type forms.
+- **Parser (`src/syntax.rs`):** Lexes and parses nominal declarations, calls, tuples, blocks, lambdas, imports, and binding-scoped infix chains into the authored IR (`src/authored.rs`), which keeps unresolved names and explicit declarations, block items, expressions, and type forms.
 - **Source files (`src/resolver.rs`):** Entries and modules end in `.mag`. A module identity found under several search roots is ambiguous.
 - **Checker (`src/checker.rs`):** Owns environment-dependent binding, overload, generic, nominal construction, and compatibility resolution.
 - **Evaluator (`src/eval.rs`, `src/env.rs`):** Syntax-independent, eager, bounded, pure evaluation over immutable values. MAG core contains no application-specific or host-runtime ontology.
 - **Artifact boundary (`src/json.rs`, `src/schema.rs`):** Extracts the `Artifact` value and serializes it deterministically to JSON (`serde_json::Value`). No compiled artifact retains an evaluator environment or callable function handle.
+
+## How types reach a lambda
+
+The checker works in one direction at a time. `compile_expr` takes the type its context expects, if there is one, and returns the checked expression with its type. There is no constraint solver: one call, or one construction, is the largest unit that is solved together.
+
+- **Two kinds of function literal (`src/authored.rs`):** `Function` states its types, because a `let` with a type written as `fn(...)` stands next to it. Everything else is a `Lambda`, and so is a block whose type isn't evident: a lambda without parameters, called at once.
+- **One lambda (`compile_lambda`):** Every parameter type must be known in full, without inference variables and without the element type of an empty list missing. An open part of the expected result type becomes a fresh variable that the body solves. If the body leaves it open, that is an error as well.
+- **One call (`CallSite`):** `start` checks the arguments that are not lambdas. `finish` applies the expected result type, then checks the lambdas; one that has to wait for the result of another is tried again when more is known. `choose_before_lambdas` settles the overload between the two steps, so no body is checked to select one. Each use of a generic function has its own inference variables.
+- **Bindings without a type (`compile_block_in`):** `infer` types an initializer from what it states, without visiting function bodies, so peers can refer to each other in any order. An initializer that depends on a lambda is checked instead, once, after all the peers it names have a type.
+- **Conversions:** An ascription may convert a value or refine it when the program runs, so its type is an expected type only for a lambda and what contains one (`compile_convertible`).
 
 ## Cold sessions and local cost invariants
 
@@ -23,7 +33,6 @@ parser -> authored module IR -> checked IR -> evaluation -> artifact serializati
 - **Frame collection by reference (`src/env.rs`):** Collecting unreachable frames walks live values without copying them.
 - **Held results survive a frame collection (`src/env.rs`, `src/eval.rs`):** A collection can start in any call, while the evaluator holds results that no frame reaches yet, such as arguments waiting for the next one. Every evaluated expression and callback therefore holds its result until the expression around it is done; a fold holds only its last accumulator.
 - **Shared scopes while checking (`src/checker.rs`):** Nested functions, blocks and match arms share the scopes around them, and inference reads those same scopes.
-- **Lookahead without copies (`src/syntax.rs`):** The parser looks ahead on its own tokens and puts back the ones it split.
 - **Move-assembled descriptor JSON (`src/json.rs`):** Semantic descriptor JSON is assembled by moving child values rather than recursively re-serializing completed subtrees at each parent.
 - These are local cost reductions, not cross-compilation caches or changes to descriptor identities.
 

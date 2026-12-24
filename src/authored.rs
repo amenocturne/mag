@@ -1,4 +1,6 @@
+use crate::diagnostic::{ByteSpan, SourceSnapshot};
 use std::fmt;
+use std::sync::Arc;
 
 /// A lexically authored name path. Segments are retained so punctuation inside
 /// a quoted name remains one segment rather than being reinterpreted as qualification.
@@ -180,6 +182,7 @@ pub enum Expr {
         args: Vec<Expr>,
     },
     Function(Function),
+    Lambda(Lambda),
     Ascribe {
         target: Type,
         value: Box<Expr>,
@@ -221,6 +224,48 @@ pub struct Function {
     pub params: Vec<Parameter>,
     pub result: Type,
     pub body: Vec<BlockItem>,
+}
+
+/// A function literal that doesn't state its types. The checker takes them from
+/// the place where the function is used. A block whose type is not evident is
+/// one without parameters, called at once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lambda {
+    pub params: Vec<LambdaParameter>,
+    pub body: Vec<BlockItem>,
+    pub place: Place,
+}
+
+impl Lambda {
+    pub fn names(&self) -> String {
+        let names = self.params.iter().map(|parameter| parameter.name.as_str());
+        names.collect::<Vec<_>>().join(", ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LambdaParameter {
+    pub name: String,
+    pub span: ByteSpan,
+}
+
+/// Where a form is written, for errors the checker reports about it.
+#[derive(Clone)]
+pub struct Place {
+    pub source: Arc<SourceSnapshot>,
+    pub span: ByteSpan,
+}
+
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        self.source.name == other.source.name && self.span == other.span
+    }
+}
+
+impl fmt::Debug for Place {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}:{:?}", self.source.name, self.span)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

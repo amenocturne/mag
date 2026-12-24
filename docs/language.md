@@ -128,6 +128,23 @@ let entry<K, V>: fn(K, V) -> Entry<K, V> = |key, value| =>
   Entry<K, V> {key: key, value: value}
 ```
 
+A lambda has no type syntax of its own. It takes its parameter types, and what
+is known of its result type, from the type expected where it is written: the
+annotation of a binding, a parameter, a record field, constructor payload, or
+list element, the result of a function, or an ascription. Blocks and the
+branches of `if` and `match` pass that type on. A lambda that is called where it
+is written takes its parameter types from the arguments.
+
+A generic call checks its other arguments first, then uses its expected result
+type, and only then checks its lambdas. By then the type of every parameter must
+be known in full; what is still open in the result type comes from the body. If
+the arguments that are not lambdas fit several overloads, the one without type
+parameters is preferred as usual, and otherwise the call is an error: the body
+of a lambda never selects an overload. An empty list doesn't determine a type,
+so `fold(|out, item| => ..., [], items)` needs an expected result type or a
+typed initial value. The explicit form is an ascription,
+`(|a, b| => expression): fn(A, B) -> C`.
+
 The body of a generic function sees its type parameters, so a generic function
 declared inside it may not reuse one of their names, at any depth. With
 `outer<T>` around it, `inner<T>` is an error that points at both declarations;

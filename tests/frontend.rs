@@ -1779,29 +1779,36 @@ artifact {
 }
 
 #[test]
-fn a_failed_look_at_an_ascription_leaves_the_error_at_the_lambda() {
-    for (ascription, message) in [
+fn a_wrong_ascription_of_a_lambda_is_reported_where_it_is_wrong() {
+    for (ascription, message, column) in [
         (
             "fn(List<List<Int>>) -> List<List<Int>",
-            "lambda requires a complete expected function type from a let annotation or ascription",
+            "expected ',' or '>' after type argument",
+            66,
         ),
         (
             "List<List<Int>>",
-            "lambda expected type must be a function type",
+            "a lambda cannot be a List<List<Int>>",
+            10,
+        ),
+        (
+            "fn(Int, Int) -> Int",
+            "a lambda with parameters |value| cannot be a fn(Int, Int) -> Int",
+            10,
         ),
     ] {
         let source = format!("let f = (|value| => value): {ascription}\nartifact(1)\n");
         let error = compile(&source, Path::new(".")).unwrap_err();
         let mag::error::MagError::Syntax(diagnostic) = error else {
-            panic!("{ascription}: expected a syntax error, got {error:?}");
+            panic!("{ascription}: expected a located error, got {error:?}");
         };
         assert_eq!(diagnostic.message, message, "{ascription}");
-        assert_eq!(diagnostic.location.start.column, 10, "{ascription}");
+        assert_eq!(diagnostic.location.start.column, column, "{ascription}");
     }
 }
 
 #[test]
-fn a_look_that_split_closers_and_failed_leaves_them_for_the_real_type() {
+fn an_error_in_the_ascription_of_a_lambda_is_reported_there() {
     let error = compile(
         "let f: fn(Int) -> Int = (|x| => x): fn(List<List<Int>> Int) -> Int\nartifact(1)\n",
         Path::new("."),

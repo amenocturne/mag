@@ -1,10 +1,11 @@
 use crate::authored::{
-    BlockItem, ConstructorArguments, Expr, Function, NamePath, Type, TypeArgument,
+    BlockItem, ConstructorArguments, Expr, Function, Lambda, NamePath, Type, TypeArgument,
 };
 use crate::checked::{
     BindingId, CheckedBinding, CheckedBlock, CheckedExpr, CheckedExprKind, CheckedFn,
     CheckedMatchArm, CheckedParam, ConstructorDecl, ConstructorDeclarationId, TypeDeclBody, Value,
 };
+use crate::diagnostic::{ByteSpan, SyntaxDiagnostic};
 use crate::env::Env;
 use crate::error::MagError;
 use crate::types::MagType;
@@ -81,7 +82,7 @@ pub(crate) fn compile_resolved_function(
         });
     }
     let (checked_body, equality_variables) = with_equality_obligation_scope(|| {
-        compile_block_in(env, &[parameter_scope], body, Some(result))
+        compile_block_in(env, &[parameter_scope], body, Some(result), true)
     })?;
     let equality_params = type_params
         .iter()
@@ -126,6 +127,15 @@ fn block_expr(item: &BlockItem) -> Option<&Expr> {
 fn function_parameter_names(expression: &Expr) -> Option<Vec<String>> {
     let function = match expression {
         Expr::Function(function) => function,
+        Expr::Lambda(lambda) => {
+            return Some(
+                lambda
+                    .params
+                    .iter()
+                    .map(|parameter| parameter.name.clone())
+                    .collect(),
+            )
+        }
         Expr::Ascribe { value, .. } | Expr::Annotate { value, .. } => {
             return function_parameter_names(value)
         }
@@ -391,12 +401,22 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
             )?)))
         }
         Expr::Function(function) => infer_fn_signature(env, locals, function),
+        Expr::Lambda(_) => Err(MagError::Type(NEEDS_CHECKING.into())),
         Expr::Call {
             callee,
             type_args,
             args,
         } => infer_call(env, locals, callee, type_args.as_deref(), args),
     }
+}
+
+/// Inference reads the types an expression states and visits no function body.
+/// The type of a lambda comes from its context and its body, so an expression
+/// that depends on one is typed by checking it instead.
+const NEEDS_CHECKING: &str = "the type of a lambda is known only once it is checked";
+
+fn needs_checking(error: &MagError) -> bool {
+    matches!(error, MagError::Type(message) if message == NEEDS_CHECKING)
 }
 
 fn infer_list(env: &Env, locals: &[CheckedScope], items: &[Expr]) -> Result<MagType, MagError> {
@@ -587,7 +607,7 @@ fn infer_call(
             return match matching.as_slice() {
                 [(_, result)] => Ok(result.clone()),
                 [] if builtin && explicit_type_args.is_none() => {
-                    infer_builtin(env, locals, name, args)
+                    infer_builtin(env, name, args, |index| infer(env, locals, &args[index]))
                 }
                 [] => Err(MagError::Type(format!("no overload {name} matches call"))),
                 _ => Err(MagError::Type(format!(
@@ -595,7 +615,7 @@ fn infer_call(
                 ))),
             };
         } else if builtin && explicit_type_args.is_none() {
-            return infer_builtin(env, locals, name, args);
+            return infer_builtin(env, name, args, |index| infer(env, locals, &args[index]));
         }
         let names_value = !local_candidates(locals, name).is_empty()
             || env_candidates
@@ -1262,11 +1282,12 @@ fn validate_equality_requirements(
     Ok(())
 }
 
+/// The result type of a builtin call, from the types of its arguments.
 fn infer_builtin(
     env: &Env,
-    locals: &[CheckedScope],
     name: &str,
     args: &[Expr],
+    argument: impl Fn(usize) -> Result<MagType, MagError>,
 ) -> Result<MagType, MagError> {
     let exact = |expected| {
         if args.len() == expected {
@@ -1286,7 +1307,7 @@ fn infer_builtin(
                     args.len()
                 )));
             }
-            let key = match infer(env, locals, &args[0])? {
+            let key = match argument(0)? {
                 MagType::TypeTag(key) => *key,
                 actual => {
                     return Err(MagError::Type(format!(
@@ -1295,8 +1316,8 @@ fn infer_builtin(
                 }
             };
             require_equality_admissible(env, &key)?;
-            let value = if let Some(value) = args.get(1) {
-                match infer(env, locals, value)? {
+            let value = if args.len() > 1 {
+                match argument(1)? {
                     MagType::TypeTag(value) => *value,
                     actual => {
                         return Err(MagError::Type(format!(
@@ -1317,15 +1338,15 @@ fn infer_builtin(
                     2
                 },
             )?;
-            let target = infer(env, locals, &args[0])?;
+            let target = argument(0)?;
             let MagType::Map(key, value) = target else {
                 return Err(MagError::Type(format!("{name} expects Map, got {target}")));
             };
             require_equality_admissible(env, &key)?;
-            let actual_key = infer(env, locals, &args[1])?;
+            let actual_key = argument(1)?;
             compatible(env, &actual_key, &key, &mut HashMap::new()).map_err(MagError::Type)?;
             if matches!(name, "__map_insert" | "__map_put" | "__map_get_or") {
-                let actual_value = infer(env, locals, &args[2])?;
+                let actual_value = argument(2)?;
                 compatible(env, &actual_value, &value, &mut HashMap::new())
                     .map_err(MagError::Type)?;
                 if name == "__map_get_or" {
@@ -1341,8 +1362,8 @@ fn infer_builtin(
         }
         "__map_union_left" => {
             exact(2)?;
-            let left = infer(env, locals, &args[0])?;
-            let right = infer(env, locals, &args[1])?;
+            let left = argument(0)?;
+            let right = argument(1)?;
             compatible(env, &right, &left, &mut HashMap::new()).map_err(MagError::Type)?;
             let MagType::Map(key, value) = left else {
                 return Err(MagError::Type(format!(
@@ -1354,7 +1375,7 @@ fn infer_builtin(
         }
         "__map_count" => {
             exact(1)?;
-            match infer(env, locals, &args[0])? {
+            match argument(0)? {
                 MagType::Map(key, _) => {
                     require_equality_admissible(env, &key)?;
                     Ok(MagType::Int)
@@ -1366,7 +1387,7 @@ fn infer_builtin(
         }
         "__set_empty" => {
             exact(1)?;
-            let item = match infer(env, locals, &args[0])? {
+            let item = match argument(0)? {
                 MagType::TypeTag(item) => *item,
                 actual => {
                     return Err(MagError::Type(format!(
@@ -1379,12 +1400,12 @@ fn infer_builtin(
         }
         "__set_insert" | "__set_contains" => {
             exact(2)?;
-            let target = infer(env, locals, &args[0])?;
+            let target = argument(0)?;
             let MagType::Set(item) = target else {
                 return Err(MagError::Type(format!("{name} expects Set, got {target}")));
             };
             require_equality_admissible(env, &item)?;
-            let actual = infer(env, locals, &args[1])?;
+            let actual = argument(1)?;
             compatible(env, &actual, &item, &mut HashMap::new()).map_err(MagError::Type)?;
             if name == "__set_insert" {
                 Ok(MagType::Set(item))
@@ -1394,7 +1415,7 @@ fn infer_builtin(
         }
         "__set_count" => {
             exact(1)?;
-            match infer(env, locals, &args[0])? {
+            match argument(0)? {
                 MagType::Set(item) => {
                     require_equality_admissible(env, &item)?;
                     Ok(MagType::Int)
@@ -1406,13 +1427,13 @@ fn infer_builtin(
         }
         "get" => {
             exact(2)?;
-            let target = infer(env, locals, &args[0])?;
+            let target = argument(0)?;
             if matches!(target, MagType::HostInputs | MagType::Map(_, _)) {
                 return Err(MagError::Type(format!(
                     "get expects a record, got {target}"
                 )));
             }
-            let key_type = infer(env, locals, &args[1])?;
+            let key_type = argument(1)?;
             compatible(env, &key_type, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             let key = match &args[1] {
@@ -1424,11 +1445,11 @@ fn infer_builtin(
         }
         "assoc" => {
             exact(3)?;
-            let target = infer(env, locals, &args[0])?;
+            let target = argument(0)?;
             if matches!(target, MagType::Map(_, _)) {
                 return Err(MagError::Type("assoc expects a record".into()));
             }
-            let key_type = infer(env, locals, &args[1])?;
+            let key_type = argument(1)?;
             compatible(env, &key_type, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             let key = match &args[1] {
@@ -1437,13 +1458,13 @@ fn infer_builtin(
             };
             let expected = field_type(env, &target, key)
                 .ok_or_else(|| MagError::Type(format!("cannot assoc {:?} into {target}", key)))?;
-            let value = infer(env, locals, &args[2])?;
+            let value = argument(2)?;
             compatible(env, &value, &expected, &mut HashMap::new()).map_err(MagError::Type)?;
             Ok(target)
         }
         "count" => {
             exact(1)?;
-            let actual = infer(env, locals, &args[0])?;
+            let actual = argument(0)?;
             if matches!(actual, MagType::List(_) | MagType::String)
                 || named_field_types(env, &actual).is_some()
             {
@@ -1456,8 +1477,8 @@ fn infer_builtin(
         }
         "=" => {
             exact(2)?;
-            let left = infer(env, locals, &args[0])?;
-            let right = infer(env, locals, &args[1])?;
+            let left = argument(0)?;
+            let right = argument(1)?;
             compatible(env, &left, &right, &mut HashMap::new()).map_err(MagError::Type)?;
             require_equality_admissible(env, &left)?;
             require_equality_admissible(env, &right)?;
@@ -1465,15 +1486,15 @@ fn infer_builtin(
         }
         "not" => {
             exact(1)?;
-            let actual = infer(env, locals, &args[0])?;
+            let actual = argument(0)?;
             compatible(env, &actual, &MagType::Bool, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             Ok(MagType::Bool)
         }
         "int_mul" | "int_gt" => {
             exact(2)?;
-            for argument in args {
-                let actual = infer(env, locals, argument)?;
+            for index in 0..args.len() {
+                let actual = argument(index)?;
                 compatible(env, &actual, &MagType::Int, &mut HashMap::new())
                     .map_err(MagError::Type)?;
             }
@@ -1485,9 +1506,9 @@ fn infer_builtin(
         }
         "host_input" => {
             exact(2)?;
-            let key = infer(env, locals, &args[0])?;
+            let key = argument(0)?;
             compatible(env, &key, &MagType::String, &mut HashMap::new()).map_err(MagError::Type)?;
-            match infer(env, locals, &args[1])? {
+            match argument(1)? {
                 MagType::TypeTag(expected) => Ok(*expected),
                 actual => Err(MagError::Type(format!(
                     "host_input expects TypeTag, got {actual}"
@@ -1496,7 +1517,7 @@ fn infer_builtin(
         }
         "type_evidence" => {
             exact(1)?;
-            match infer(env, locals, &args[0])? {
+            match argument(0)? {
                 MagType::TypeTag(_) => Ok(MagType::TypeDescriptor),
                 actual => Err(MagError::Type(format!(
                     "type_evidence expects TypeTag, got {actual}"
@@ -1505,7 +1526,7 @@ fn infer_builtin(
         }
         "type_schema" => {
             exact(1)?;
-            match infer(env, locals, &args[0])? {
+            match argument(0)? {
                 MagType::TypeTag(_) => Ok(MagType::TypeSchema),
                 actual => Err(MagError::Type(format!(
                     "type_schema expects TypeTag, got {actual}"
@@ -1514,7 +1535,7 @@ fn infer_builtin(
         }
         "type_constructor" => {
             exact(1)?;
-            let descriptor = infer(env, locals, &args[0])?;
+            let descriptor = argument(0)?;
             compatible(
                 env,
                 &descriptor,
@@ -1526,7 +1547,7 @@ fn infer_builtin(
         }
         "adt_constructor_payload" => {
             exact(2)?;
-            let descriptor = infer(env, locals, &args[0])?;
+            let descriptor = argument(0)?;
             compatible(
                 env,
                 &descriptor,
@@ -1534,14 +1555,14 @@ fn infer_builtin(
                 &mut HashMap::new(),
             )
             .map_err(MagError::Type)?;
-            let name = infer(env, locals, &args[1])?;
+            let name = argument(1)?;
             compatible(env, &name, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             Ok(MagType::TypeDescriptor)
         }
         "type_arguments" | "type_components" => {
             exact(1)?;
-            let descriptor = infer(env, locals, &args[0])?;
+            let descriptor = argument(0)?;
             compatible(
                 env,
                 &descriptor,
@@ -1553,7 +1574,7 @@ fn infer_builtin(
         }
         "list_type" => {
             exact(1)?;
-            let descriptor = infer(env, locals, &args[0])?;
+            let descriptor = argument(0)?;
             compatible(
                 env,
                 &descriptor,
@@ -1565,7 +1586,7 @@ fn infer_builtin(
         }
         "descriptor_schema" => {
             exact(1)?;
-            let descriptor = infer(env, locals, &args[0])?;
+            let descriptor = argument(0)?;
             compatible(
                 env,
                 &descriptor,
@@ -1577,7 +1598,7 @@ fn infer_builtin(
         }
         "type_id" => {
             exact(1)?;
-            let descriptor = infer(env, locals, &args[0])?;
+            let descriptor = argument(0)?;
             compatible(
                 env,
                 &descriptor,
@@ -1589,8 +1610,8 @@ fn infer_builtin(
         }
         "value_type_id" => {
             exact(2)?;
-            let actual = infer(env, locals, &args[0])?;
-            match infer(env, locals, &args[1])? {
+            let actual = argument(0)?;
+            match argument(1)? {
                 MagType::TypeTag(expected) => {
                     compatible(env, &expected, &actual, &mut HashMap::new())
                         .map_err(MagError::Type)?;
@@ -1606,8 +1627,8 @@ fn infer_builtin(
         }
         "value_type_evidence" => {
             exact(2)?;
-            let _ = infer(env, locals, &args[0])?;
-            let evidence = infer(env, locals, &args[1])?;
+            let _ = argument(0)?;
+            let evidence = argument(1)?;
             compatible(
                 env,
                 &evidence,
@@ -1619,8 +1640,8 @@ fn infer_builtin(
         }
         "or" => {
             exact(2)?;
-            let a = infer(env, locals, &args[0])?;
-            let b = infer(env, locals, &args[1])?;
+            let a = argument(0)?;
+            let b = argument(1)?;
             compatible(env, &a, &b, &mut HashMap::new()).map_err(|_| {
                 MagError::Type(format!(
                     "or operands must return one compatible type, got {a} and {b}"
@@ -1631,12 +1652,12 @@ fn infer_builtin(
         "str" => Ok(MagType::String),
         "canonical" => {
             exact(1)?;
-            let _ = infer(env, locals, &args[0])?;
+            let _ = argument(0)?;
             Ok(MagType::String)
         }
         "function_name" => {
             exact(1)?;
-            match infer(env, locals, &args[0])? {
+            match argument(0)? {
                 MagType::Function(_, _) => Ok(MagType::String),
                 actual => Err(MagError::Type(format!(
                     "function_name expects a function, got {actual}"
@@ -1645,8 +1666,8 @@ fn infer_builtin(
         }
         "conforms" => {
             exact(2)?;
-            let _ = infer(env, locals, &args[0])?;
-            let evidence = infer(env, locals, &args[1])?;
+            let _ = argument(0)?;
+            let evidence = argument(1)?;
             compatible(
                 env,
                 &evidence,
@@ -1658,27 +1679,27 @@ fn infer_builtin(
         }
         "fail" => {
             exact(1)?;
-            let _ = infer(env, locals, &args[0])?;
+            let _ = argument(0)?;
             Ok(MagType::Never)
         }
         "pack" => {
             exact(1)?;
-            let _ = infer(env, locals, &args[0])?;
+            let _ = argument(0)?;
             Ok(MagType::PackedValue)
         }
         "packed_empty_record" => {
             exact(1)?;
-            let value = infer(env, locals, &args[0])?;
+            let value = argument(0)?;
             compatible(env, &value, &MagType::PackedValue, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             Ok(MagType::Bool)
         }
         "packed_path_strings" => {
             exact(3)?;
-            let value = infer(env, locals, &args[0])?;
+            let value = argument(0)?;
             compatible(env, &value, &MagType::PackedValue, &mut HashMap::new())
                 .map_err(MagError::Type)?;
-            let path = infer(env, locals, &args[1])?;
+            let path = argument(1)?;
             compatible(
                 env,
                 &path,
@@ -1686,7 +1707,7 @@ fn infer_builtin(
                 &mut HashMap::new(),
             )
             .map_err(MagError::Type)?;
-            let list = infer(env, locals, &args[2])?;
+            let list = argument(2)?;
             compatible(env, &list, &MagType::Bool, &mut HashMap::new()).map_err(MagError::Type)?;
             Ok(MagType::List(Box::new(MagType::String)))
         }
@@ -1696,10 +1717,10 @@ fn infer_builtin(
             } else {
                 2
             })?;
-            let value = infer(env, locals, &args[0])?;
+            let value = argument(0)?;
             compatible(env, &value, &MagType::PackedValue, &mut HashMap::new())
                 .map_err(MagError::Type)?;
-            let key = infer(env, locals, &args[1])?;
+            let key = argument(1)?;
             let expected_key = if name == "packed_record_has_only_keys" {
                 MagType::List(Box::new(MagType::String))
             } else {
@@ -1707,7 +1728,7 @@ fn infer_builtin(
             };
             compatible(env, &key, &expected_key, &mut HashMap::new()).map_err(MagError::Type)?;
             if name == "packed_field_conforms" {
-                let descriptor = infer(env, locals, &args[2])?;
+                let descriptor = argument(2)?;
                 compatible(
                     env,
                     &descriptor,
@@ -1724,7 +1745,7 @@ fn infer_builtin(
         | "descriptor_input_assignments"
         | "descriptor_output_covered_by" => {
             exact(2)?;
-            let descriptor = infer(env, locals, &args[0])?;
+            let descriptor = argument(0)?;
             compatible(
                 env,
                 &descriptor,
@@ -1737,7 +1758,7 @@ fn infer_builtin(
             } else {
                 MagType::List(Box::new(MagType::TypeDescriptor))
             };
-            let value = infer(env, locals, &args[1])?;
+            let value = argument(1)?;
             compatible(env, &value, &expected, &mut HashMap::new()).map_err(MagError::Type)?;
             if name == "descriptor_input_assignments" {
                 Ok(MagType::List(Box::new(MagType::Int)))
@@ -1747,7 +1768,7 @@ fn infer_builtin(
         }
         "descriptor_table" => {
             exact(1)?;
-            let descriptors = infer(env, locals, &args[0])?;
+            let descriptors = argument(0)?;
             compatible(
                 env,
                 &descriptors,
@@ -1767,17 +1788,17 @@ fn infer_builtin(
                     args.len()
                 )));
             }
-            let path = infer(env, locals, &args[0])?;
+            let path = argument(0)?;
             compatible(env, &path, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             if args.len() == 2 {
-                let _ = infer(env, locals, &args[1])?;
+                let _ = argument(1)?;
             }
             Ok(MagType::String)
         }
         "read_json" => {
             exact(1)?;
-            let path = infer(env, locals, &args[0])?;
+            let path = argument(0)?;
             compatible(env, &path, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             Ok(MagType::JsonValue)
@@ -1788,15 +1809,15 @@ fn infer_builtin(
         }
         "strip_margin" => {
             exact(1)?;
-            let value = infer(env, locals, &args[0])?;
+            let value = argument(0)?;
             compatible(env, &value, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             Ok(MagType::String)
         }
         "replace" => {
             exact(3)?;
-            for argument in args {
-                let value = infer(env, locals, argument)?;
+            for index in 0..args.len() {
+                let value = argument(index)?;
                 compatible(env, &value, &MagType::String, &mut HashMap::new())
                     .map_err(MagError::Type)?;
             }
@@ -1804,15 +1825,15 @@ fn infer_builtin(
         }
         "concat" => {
             exact(2)?;
-            let a = infer(env, locals, &args[0])?;
-            let b = infer(env, locals, &args[1])?;
+            let a = argument(0)?;
+            let b = argument(1)?;
             compatible(env, &a, &b, &mut HashMap::new()).map_err(MagError::Type)?;
             Ok(a)
         }
         "remove_at" => {
             exact(2)?;
-            let collection = infer(env, locals, &args[0])?;
-            let index = infer(env, locals, &args[1])?;
+            let collection = argument(0)?;
+            let index = argument(1)?;
             compatible(env, &index, &MagType::Int, &mut HashMap::new()).map_err(MagError::Type)?;
             match collection {
                 MagType::List(_) => Ok(collection),
@@ -1823,7 +1844,7 @@ fn infer_builtin(
         }
         "keys" => {
             exact(1)?;
-            let actual = infer(env, locals, &args[0])?;
+            let actual = argument(0)?;
             // A JSON value may be an object; its keys are checked when the
             // program runs, like every other use of JSON data.
             if named_field_types(env, &actual).is_some() || actual == MagType::JsonValue {
@@ -1836,15 +1857,15 @@ fn infer_builtin(
         }
         "first" => {
             exact(1)?;
-            match infer(env, locals, &args[0])? {
+            match argument(0)? {
                 MagType::List(item) => Ok(*item),
                 actual => Err(MagError::Type(format!("first expects List, got {actual}"))),
             }
         }
         "map" | "filter" | "flat_map" | "sort_by" | "group_by" => {
             exact(2)?;
-            let fun = infer(env, locals, &args[0])?;
-            let collection = infer(env, locals, &args[1])?;
+            let fun = argument(0)?;
+            let collection = argument(1)?;
             let item = match collection {
                 MagType::List(t) => *t,
                 _ => return Err(MagError::Type(format!("{name} expects List"))),
@@ -1887,8 +1908,8 @@ fn infer_builtin(
         }
         "indexed_map" => {
             exact(2)?;
-            let fun = infer(env, locals, &args[0])?;
-            let collection = infer(env, locals, &args[1])?;
+            let fun = argument(0)?;
+            let collection = argument(1)?;
             let item = match collection {
                 MagType::List(t) => *t,
                 _ => return Err(MagError::Type("indexed_map expects List".into())),
@@ -1909,9 +1930,9 @@ fn infer_builtin(
         }
         "fold" => {
             exact(3)?;
-            let fun = infer(env, locals, &args[0])?;
-            let init = infer(env, locals, &args[1])?;
-            let collection = infer(env, locals, &args[2])?;
+            let fun = argument(0)?;
+            let init = argument(1)?;
+            let collection = argument(2)?;
             let item = match collection {
                 MagType::List(t) => *t,
                 _ => return Err(MagError::Type("fold expects List".into())),
@@ -2525,14 +2546,17 @@ fn finalize_block_equality_requirements(
 /// point at stable binding identities. Evaluation never has to repeat name or
 /// overload resolution.
 pub fn compile_block(env: &Env, expressions: &[BlockItem]) -> Result<CheckedBlock, MagError> {
-    compile_block_in(env, &[], expressions, None)
+    compile_block_in(env, &[], expressions, None, false)
 }
 
+/// `declared` says that `result_expected` is the declared type of a function. A
+/// mismatch is then reported by the caller, as what the function returns.
 fn compile_block_in(
     env: &Env,
     outer: &[CheckedScope],
     expressions: &[BlockItem],
     result_expected: Option<&MagType>,
+    declared: bool,
 ) -> Result<CheckedBlock, MagError> {
     let allocated = expressions
         .iter()
@@ -2571,7 +2595,9 @@ fn compile_block_in(
     // Strict initializers are inferred as a dependency fixpoint. Function
     // bodies are intentionally not visited here: their signatures provide the
     // complete peer inventory before any body is checked.
-    while !pending.is_empty() {
+    let mut lambda_dependent = Vec::new();
+    let mut checked_early = HashMap::new();
+    while !pending.is_empty() || !lambda_dependent.is_empty() {
         let mut next = Vec::new();
         let mut progressed = false;
         for (name, initializer, id) in pending {
@@ -2581,7 +2607,7 @@ fn compile_block_in(
                 let candidates = visible_candidates(env, outer, &current, source);
                 match candidates.as_slice() {
                     [candidate] if !candidate.generic_binders.is_empty() => {
-                        Ok(instantiate_candidate(candidate, &Instance::fresh()).0)
+                        Ok(instantiate_candidate(candidate, Instance::fresh()).0)
                     }
                     _ => infer(env, &types, initializer),
                 }
@@ -2592,34 +2618,48 @@ fn compile_block_in(
             drop(types);
             match inferred {
                 Ok(ty) => {
-                    insert_checked_candidate(
-                        env,
-                        outer,
-                        &mut current,
-                        name,
-                        CheckedCandidate {
-                            id,
-                            ty,
-                            generic_binders: vec![],
-                            parameter_names: function_parameter_names(initializer),
-                            contributes_type_vars: false,
-                        },
-                    )?;
+                    insert_strict_candidate(env, outer, &mut current, name, initializer, id, ty)?;
                     progressed = true;
                 }
                 Err(MagError::Unresolved(symbol)) if declared_names.contains(symbol.as_str()) => {
                     next.push((name, initializer, id));
                 }
-                Err(error @ MagError::Unresolved(_)) => return Err(error),
+                Err(error) if needs_checking(&error) => {
+                    lambda_dependent.push((name, initializer, id));
+                }
                 Err(error) => return Err(error),
             }
         }
         if !progressed {
-            let names = next.iter().map(|(name, _, _)| *name).collect::<Vec<_>>();
-            return Err(MagError::Type(format!(
-                "cannot infer recursive strict bindings: {}",
-                names.join(", ")
-            )));
+            // Checking an initializer needs the types of all the peers it
+            // names, so the ones inference can type go first.
+            let untyped = next
+                .iter()
+                .chain(&lambda_dependent)
+                .map(|(name, _, _)| *name)
+                .collect::<HashSet<_>>();
+            let ready = lambda_dependent
+                .iter()
+                .position(|(_, initializer, _)| !names_any(initializer, &untyped, &mut Vec::new()));
+            let Some(ready) = ready else {
+                let names = next
+                    .iter()
+                    .chain(&lambda_dependent)
+                    .map(|(name, _, _)| *name)
+                    .collect::<Vec<_>>();
+                return Err(MagError::Type(format!(
+                    "cannot infer recursive strict bindings: {}",
+                    names.join(", ")
+                )));
+            };
+            let (name, initializer, id) = lambda_dependent.remove(ready);
+            let mut scopes = outer.to_vec();
+            scopes.push(current.clone());
+            let checked = compile_expr(env, &scopes, initializer, None)?;
+            drop(scopes);
+            let ty = checked.ty.clone();
+            insert_strict_candidate(env, outer, &mut current, name, initializer, id, ty)?;
+            checked_early.insert(id, checked);
         }
         pending = next;
     }
@@ -2641,6 +2681,8 @@ fn compile_block_in(
                 Some(&candidate.ty),
                 Some(id),
             )?
+        } else if let Some(checked) = checked_early.remove(&id) {
+            checked
         } else {
             compile_expr(env, &scopes, initializer, Some(&candidate.ty))?
         };
@@ -2670,7 +2712,15 @@ fn compile_block_in(
                 .flatten();
             let checked = match compile_expr(env, &scopes, expression, expected) {
                 Ok(checked) => checked,
-                Err(_) if expected.is_some() => compile_expr(env, &scopes, expression, None)?,
+                Err(error) if declared && expected.is_some() => {
+                    compile_expr(env, &scopes, expression, None).map_err(|retry| {
+                        if needs_context(&retry) {
+                            error
+                        } else {
+                            retry
+                        }
+                    })?
+                }
                 Err(error) => return Err(error),
             };
             checked_expressions.push(checked);
@@ -2686,6 +2736,112 @@ fn compile_block_in(
         bindings,
         expressions: checked_expressions,
     })
+}
+
+fn insert_strict_candidate(
+    env: &Env,
+    outer: &[CheckedScope],
+    current: &mut CheckedScope,
+    name: &str,
+    initializer: &Expr,
+    id: BindingId,
+    ty: MagType,
+) -> Result<(), MagError> {
+    let candidate = CheckedCandidate {
+        id,
+        ty,
+        generic_binders: vec![],
+        parameter_names: function_parameter_names(initializer),
+        contributes_type_vars: false,
+    };
+    insert_checked_candidate(env, outer, current, name, candidate)
+}
+
+/// Whether an expression refers to one of `names`; `bound` holds the names bound
+/// inside the expression around the part being read.
+fn names_any<'a>(expr: &'a Expr, names: &HashSet<&str>, bound: &mut Vec<&'a str>) -> bool {
+    fn in_block<'a>(
+        parameters: impl Iterator<Item = &'a str>,
+        body: &'a [BlockItem],
+        names: &HashSet<&str>,
+        bound: &mut Vec<&'a str>,
+    ) -> bool {
+        let outside = bound.len();
+        bound.extend(parameters);
+        bound.extend(body.iter().filter_map(|item| match item {
+            BlockItem::Let { name, .. } => Some(name.as_str()),
+            _ => None,
+        }));
+        let found = body.iter().any(|item| match item {
+            BlockItem::Let { value, .. } | BlockItem::Expr(value) => names_any(value, names, bound),
+        });
+        bound.truncate(outside);
+        found
+    }
+    let refers = |path: &NamePath, bound: &[&str]| {
+        path.segments()
+            .first()
+            .is_some_and(|name| names.contains(name.as_str()) && !bound.contains(&name.as_str()))
+    };
+    match expr {
+        Expr::Name(path) => refers(path, bound),
+        Expr::Vector(items) | Expr::Tuple(items) => {
+            items.iter().any(|item| names_any(item, names, bound))
+        }
+        Expr::Fields(fields) => fields
+            .iter()
+            .any(|(_, value)| names_any(value, names, bound)),
+        Expr::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => [condition, then_branch, else_branch]
+            .into_iter()
+            .any(|part| names_any(part, names, bound)),
+        Expr::Construct { arguments, .. } => match arguments {
+            ConstructorArguments::Positional(values) => {
+                values.iter().any(|value| names_any(value, names, bound))
+            }
+            ConstructorArguments::Named(fields) => fields
+                .iter()
+                .any(|(_, value)| names_any(value, names, bound)),
+            ConstructorArguments::Bare => false,
+        },
+        Expr::Match { value, arms } => {
+            names_any(value, names, bound)
+                || arms.iter().any(|arm| {
+                    let outside = bound.len();
+                    bound.extend(arm.binding.as_deref());
+                    let found = names_any(&arm.body, names, bound);
+                    bound.truncate(outside);
+                    found
+                })
+        }
+        Expr::Call { callee, args, .. } => {
+            names_any(callee, names, bound) || args.iter().any(|arg| names_any(arg, names, bound))
+        }
+        Expr::Function(function) => in_block(
+            function.params.iter().map(|param| param.name.as_str()),
+            &function.body,
+            names,
+            bound,
+        ),
+        Expr::Lambda(lambda) => in_block(
+            lambda.params.iter().map(|param| param.name.as_str()),
+            &lambda.body,
+            names,
+            bound,
+        ),
+        Expr::Ascribe { value, .. } | Expr::Annotate { value, .. } => {
+            names_any(value, names, bound)
+        }
+        Expr::Unit
+        | Expr::Str(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::TypeTag(_) => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2848,6 +3004,7 @@ fn compile_expr(
         Expr::Annotate { target, value } => compile_annotate(env, scopes, target, value)?,
         Expr::TypeTag(target) => compile_type_tag(env, scopes, target)?,
         Expr::Function(function) => compile_function(env, scopes, None, function, expected, None)?,
+        Expr::Lambda(lambda) => compile_lambda(env, scopes, lambda, expected)?,
         Expr::Call {
             callee,
             type_args,
@@ -2865,8 +3022,8 @@ fn compile_expr(
 }
 
 /// Applies a solved substitution to every type recorded in a checked
-/// expression. Function literals are left alone: their types are authored in
-/// full, so they carry no inference variables of an enclosing call.
+/// expression. Of a function literal, only a result type and the expression that
+/// returns it can carry inference variables of an enclosing call.
 fn resolve_checked_types(expression: &mut CheckedExpr, substitution: &HashMap<String, MagType>) {
     if substitution.is_empty() {
         return;
@@ -2926,8 +3083,16 @@ fn resolve_checked_types(expression: &mut CheckedExpr, substitution: &HashMap<St
         | CheckedExprKind::Int(_)
         | CheckedExprKind::Float(_)
         | CheckedExprKind::Bool(_)
-        | CheckedExprKind::BindingRef(_)
-        | CheckedExprKind::Function(_) => {}
+        | CheckedExprKind::BindingRef(_) => {}
+        CheckedExprKind::Function(function) => {
+            if !internal_type_variables(&function.result).is_empty() {
+                let function = Arc::make_mut(function);
+                function.result = substitute_fully(&function.result, substitution);
+                if let Some(returned) = Arc::make_mut(&mut function.body).expressions.last_mut() {
+                    resolve_checked_types(returned, substitution);
+                }
+            }
+        }
     }
 }
 
@@ -2946,7 +3111,7 @@ fn compile_symbol(
         .iter()
         .filter_map(|candidate| {
             let (candidate_type, mut bindable) =
-                instantiate_candidate(candidate, &Instance::fresh());
+                instantiate_candidate(candidate, Instance::fresh());
             let resolved = if let Some(expected) = expected {
                 bindable.extend(internal_type_variables(expected));
                 let mut substitution = HashMap::new();
@@ -3025,10 +3190,14 @@ fn compile_vector(
     items: &[Expr],
     expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
-    if let Some(MagType::Product(_)) = expected {
+    if let Some(MagType::Product(types)) = expected {
+        let types = (types.len() == items.len()).then_some(types);
         let checked_items = items
             .iter()
-            .map(|item| compile_expr(env, scopes, item, None))
+            .enumerate()
+            .map(|(index, item)| {
+                compile_convertible(env, scopes, item, types.map(|types| &types[index]))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let actual = checked_items
             .iter()
@@ -3194,6 +3363,9 @@ fn compile_call(
         return Err(MagError::Type(
             "explicit type arguments require an immediate call to a named generic function".into(),
         ));
+    }
+    if let Expr::Lambda(lambda) = callee_expression {
+        return compile_lambda_call(env, scopes, lambda, expressions, expected);
     }
     let callee = compile_expr(env, scopes, callee_expression, None)?;
     let MagType::Function(params, result) = &callee.ty else {
@@ -3735,9 +3907,11 @@ fn compile_ascribe(
         return compile_construct(env, scopes, owner, constructor, fields, expected);
     }
     let target = parse_checked_type(env, scopes, authored_target)?;
+    let underlying = newtype_underlying(env, &target);
     let source_expected = match source {
         Expr::Fields(_) => Some(&target),
         Expr::Name(name) if all_candidates(env, scopes, name).len() != 1 => Some(&target),
+        Expr::Lambda(_) => Some(underlying.as_ref().unwrap_or(&target)),
         _ => None,
     };
     let value = match source {
@@ -3751,17 +3925,14 @@ fn compile_ascribe(
             callee,
             type_args,
             args,
-        } if newtype_underlying(env, &target).is_some() => {
-            let underlying = newtype_underlying(env, &target).ok_or_else(|| {
-                MagError::Type(format!("missing newtype target for ascription to {target}"))
-            })?;
+        } if underlying.is_some() => {
             match compile_call(
                 env,
                 scopes,
                 callee,
                 type_args.as_deref(),
                 args,
-                Some(&underlying),
+                underlying.as_ref(),
             ) {
                 Ok(value) => value,
                 Err(context_error) => {
@@ -3797,7 +3968,8 @@ fn compile_ascribe(
             args,
             Some(&target),
         )?,
-        source => compile_expr(env, scopes, source, source_expected)?,
+        source if source_expected.is_some() => compile_expr(env, scopes, source, source_expected)?,
+        source => compile_convertible(env, scopes, source, Some(&target))?,
     };
     if (contains_newtype(env, &value.ty) || contains_newtype(env, &target))
         && compatible_static(env, &value.ty, &target, &mut HashMap::new()).is_err()
@@ -3815,6 +3987,22 @@ fn compile_ascribe(
             value: Box::new(value),
         },
     ))
+}
+
+/// Checks a value that an ascription may still convert to `target`, or refine
+/// when it runs. The target is a context only for what has no type without one.
+fn compile_convertible(
+    env: &Env,
+    scopes: &[CheckedScope],
+    source: &Expr,
+    target: Option<&MagType>,
+) -> Result<CheckedExpr, MagError> {
+    match compile_expr(env, scopes, source, None) {
+        Err(error) if target.is_some() && needs_context(&error) => {
+            compile_expr(env, scopes, source, target)
+        }
+        value => value,
+    }
 }
 
 fn compile_annotate(
@@ -3897,18 +4085,36 @@ fn compile_type_tag(
     ))
 }
 
-#[derive(Clone)]
-struct CallCandidateRejection {
-    candidate: CheckedCandidate,
+/// A candidate as one call uses it.
+#[derive(Clone, Copy)]
+struct CallCandidate<'a> {
+    candidate: &'a CheckedCandidate,
     instance: Instance,
     value_arity: usize,
     explicit_type_arity: Option<usize>,
-    checked_arguments: usize,
-    reason: CallRejectionReason,
     declaration_order: usize,
 }
 
-#[derive(Clone)]
+impl<'a> CallCandidate<'a> {
+    fn reject(
+        self,
+        checked_arguments: usize,
+        reason: CallRejectionReason,
+    ) -> CallCandidateRejection<'a> {
+        CallCandidateRejection {
+            origin: self,
+            checked_arguments,
+            reason,
+        }
+    }
+}
+
+struct CallCandidateRejection<'a> {
+    origin: CallCandidate<'a>,
+    checked_arguments: usize,
+    reason: CallRejectionReason,
+}
+
 enum CallRejectionReason {
     TypeArguments {
         error: String,
@@ -3938,6 +4144,10 @@ enum CallRejectionReason {
         actual: MagType,
         error: String,
     },
+    /// Neither the call nor its context says the type of a lambda.
+    LambdaContext {
+        diagnostic: Box<SyntaxDiagnostic>,
+    },
     HoleConflict {
         error: String,
     },
@@ -3946,12 +4156,13 @@ enum CallRejectionReason {
     },
 }
 
-impl CallCandidateRejection {
+impl CallCandidateRejection<'_> {
     fn closeness(&self) -> (usize, usize, usize) {
         let stage = match self.reason {
             CallRejectionReason::TypeArguments { .. } => 0,
             CallRejectionReason::ValueArity { .. } => 1,
             CallRejectionReason::Argument { .. }
+            | CallRejectionReason::LambdaContext { .. }
             | CallRejectionReason::SubstitutionConflict { .. } => 2,
             CallRejectionReason::ResultMismatch { .. } => 3,
             CallRejectionReason::HoleConflict { .. } => 4,
@@ -3960,18 +4171,23 @@ impl CallCandidateRejection {
         (
             self.checked_arguments,
             stage,
-            usize::MAX - self.declaration_order,
+            usize::MAX - self.origin.declaration_order,
         )
     }
 }
 
-fn render_call_rejections(name: &str, mut rejections: Vec<CallCandidateRejection>) -> MagError {
+fn render_call_rejections(name: &str, mut rejections: Vec<CallCandidateRejection<'_>>) -> MagError {
     rejections.sort_by_key(|rejection| std::cmp::Reverse(rejection.closeness()));
+    if let Some(CallRejectionReason::LambdaContext { diagnostic }) =
+        rejections.first().map(|rejection| &rejection.reason)
+    {
+        return MagError::Syntax(diagnostic.clone());
+    }
     let mut lines = vec![format!(
         "no overload {name} matches call; closest candidates:"
     )];
     for rejection in rejections {
-        let candidate = &rejection.candidate;
+        let candidate = rejection.origin.candidate;
         let signature = match &candidate.ty {
             MagType::Function(params, result) => {
                 let params = params
@@ -3998,18 +4214,19 @@ fn render_call_rejections(name: &str, mut rejections: Vec<CallCandidateRejection
             }
             ty => format!("{name}: {ty}"),
         };
-        let type_arity = rejection.explicit_type_arity.map_or_else(
+        let type_arity = rejection.origin.explicit_type_arity.map_or_else(
             || "type args inferred".into(),
             |arity| format!("{arity} explicit type args"),
         );
         let arities = format!(
             "candidate #{}; {} value args; {type_arity}",
-            candidate.id.0, rejection.value_arity,
+            candidate.id.0, rejection.origin.value_arity,
         );
         let reason = match rejection.reason {
             CallRejectionReason::TypeArguments { error }
             | CallRejectionReason::HoleConflict { error }
             | CallRejectionReason::Equality { error } => error,
+            CallRejectionReason::LambdaContext { diagnostic } => diagnostic.message,
             CallRejectionReason::ValueArity { expected, actual } => {
                 format!("expects {expected} value arguments, got {actual}")
             }
@@ -4055,7 +4272,7 @@ fn render_call_rejections(name: &str, mut rejections: Vec<CallCandidateRejection
                 format!("result expected {expected}, got {actual}: {error}")
             }
         };
-        let reason = rejection.instance.name_variables(candidate, &reason);
+        let reason = rejection.origin.instance.name_variables(candidate, &reason);
         lines.push(format!("- {signature} [{arities}]: {reason}"));
     }
     MagError::Type(lines.join("\n"))
@@ -4107,17 +4324,14 @@ fn compile_overloaded_call(
         candidates
     };
 
-    let mut matches = Vec::new();
+    let mut attempts = Vec::new();
     let mut rejections = Vec::new();
     for (declaration_order, candidate) in candidates.iter().enumerate() {
-        let instance = Instance::fresh();
-        let reject = |checked_arguments, reason| CallCandidateRejection {
-            candidate: candidate.clone(),
-            instance,
+        let origin = CallCandidate {
+            candidate,
+            instance: Instance::fresh(),
             value_arity: expressions.len(),
             explicit_type_arity: explicit_type_args.map(<[TypeArgument]>::len),
-            checked_arguments,
-            reason,
             declaration_order,
         };
         let (candidate_type, bindable, holes, type_bindings) = match instantiate_call_candidate(
@@ -4126,11 +4340,11 @@ fn compile_overloaded_call(
             name,
             candidate,
             explicit_type_args,
-            &instance,
+            origin.instance,
         ) {
             Ok(instantiated) => instantiated,
             Err(error) => {
-                rejections.push(reject(
+                rejections.push(origin.reject(
                     0,
                     CallRejectionReason::TypeArguments {
                         error: error.to_string(),
@@ -4139,8 +4353,8 @@ fn compile_overloaded_call(
                 continue;
             }
         };
-        let MagType::Function(params, result) = &candidate_type else {
-            rejections.push(reject(
+        let MagType::Function(params, result) = candidate_type else {
+            rejections.push(origin.reject(
                 0,
                 CallRejectionReason::TypeArguments {
                     error: format!("candidate is not callable: {candidate_type}"),
@@ -4149,7 +4363,7 @@ fn compile_overloaded_call(
             continue;
         };
         if params.len() != expressions.len() {
-            rejections.push(reject(
+            rejections.push(origin.reject(
                 0,
                 CallRejectionReason::ValueArity {
                     expected: params.len(),
@@ -4158,38 +4372,68 @@ fn compile_overloaded_call(
             ));
             continue;
         }
-        let compile_args = |seed| {
-            compile_call_args(
-                env,
-                scopes,
-                expressions,
-                params,
-                candidate.parameter_names.as_deref(),
-                &bindable,
-                &holes,
-                seed,
-            )
+        let site = CallSite {
+            context: (env, scopes),
+            expressions,
+            params,
+            result: *result,
+            expected: expected_result,
+            parameter_names: candidate.parameter_names.as_deref(),
+            bindable,
+            holes,
         };
         // When the arguments alone leave a type argument undetermined, the
         // expected result type is one more constraint of the same call.
-        let compiled = compile_args(HashMap::new()).or_else(|failure| {
-            let seed = expected_result.and_then(|expected| {
-                let mut seed = HashMap::new();
-                (has_type_variables(result)
-                    && constrain_result(env, result, expected, &mut seed, &bindable).is_ok()
-                    && !seed.is_empty())
-                .then_some(seed)
-            });
-            match seed {
-                Some(seed) => compile_args(seed).map_err(|_| failure),
-                None => Err(failure),
-            }
+        let (started, failure) = match site.start(HashMap::new()) {
+            Ok(args) => (Some(args), None),
+            Err(failure) => (
+                site.seed().and_then(|seed| site.start(seed).ok()),
+                Some(failure),
+            ),
+        };
+        attempts.push(CallAttempt {
+            origin,
+            site,
+            type_bindings,
+            started,
+            failure,
         });
-        let (args, mut substitution) = match compiled {
+    }
+    choose_before_lambdas(name, expressions, &mut attempts)?;
+
+    let mut matches = Vec::new();
+    for attempt in attempts {
+        let CallAttempt {
+            origin,
+            site,
+            type_bindings,
+            started,
+            failure,
+        } = attempt;
+        let compiled = match (started, failure) {
+            (Some(args), None) => site.finish(args).or_else(|failure| {
+                // The lambdas already had the expected result type.
+                let seed = (failure.needs_context.is_some() || !site.takes_lambda())
+                    .then(|| site.seed())
+                    .flatten();
+                match seed {
+                    Some(seed) => site
+                        .start(seed)
+                        .and_then(|args| site.finish(args))
+                        .map_err(|_| failure),
+                    None => Err(failure),
+                }
+            }),
+            (Some(args), Some(failure)) => site.finish(args).map_err(|_| failure),
+            (None, Some(failure)) => Err(failure),
+            (None, None) => continue,
+        };
+        let (mut args, mut substitution) = match compiled {
             Ok(checked) => checked,
             Err(failure) => {
-                let reason = match failure.conflicting_hole {
-                    Some((hole_index, hole_binder, actual)) => {
+                let reason = match (failure.needs_context, failure.conflicting_hole) {
+                    (Some(diagnostic), _) => CallRejectionReason::LambdaContext { diagnostic },
+                    (None, Some((hole_index, hole_binder, actual))) => {
                         CallRejectionReason::SubstitutionConflict {
                             index: failure.index,
                             name: failure.name,
@@ -4200,7 +4444,7 @@ fn compile_overloaded_call(
                             error: failure.error,
                         }
                     }
-                    None => CallRejectionReason::Argument {
+                    (None, None) => CallRejectionReason::Argument {
                         index: failure.index,
                         name: failure.name,
                         expected: failure.expected,
@@ -4208,16 +4452,23 @@ fn compile_overloaded_call(
                         error: failure.error,
                     },
                 };
-                rejections.push(reject(failure.checked_arguments, reason));
+                rejections.push(origin.reject(failure.checked_arguments, reason));
                 continue;
             }
         };
-        let output = substitute(result, &substitution);
+        let CallSite {
+            params,
+            result,
+            bindable,
+            holes,
+            ..
+        } = site;
+        let output = substitute(&result, &substitution);
         if let Some(expected) = expected_result {
             if let Err(error) =
                 constrain_result(env, &output, expected, &mut substitution, &bindable)
             {
-                rejections.push(reject(
+                rejections.push(origin.reject(
                     expressions.len(),
                     CallRejectionReason::ResultMismatch {
                         expected: expected.clone(),
@@ -4229,7 +4480,7 @@ fn compile_overloaded_call(
             }
         }
         if let Err(error) = validate_inferred_holes(name, &holes, &substitution) {
-            rejections.push(reject(
+            rejections.push(origin.reject(
                 expressions.len(),
                 CallRejectionReason::HoleConflict {
                     error: error.to_string(),
@@ -4239,10 +4490,10 @@ fn compile_overloaded_call(
         }
         if let Err(error) = validate_equality_requirements(
             env,
-            &instantiated_equality_requirements(env, candidate, &instance),
+            &instantiated_equality_requirements(env, origin.candidate, origin.instance),
             &substitution,
         ) {
-            rejections.push(reject(
+            rejections.push(origin.reject(
                 expressions.len(),
                 CallRejectionReason::Equality {
                     error: error.to_string(),
@@ -4250,7 +4501,7 @@ fn compile_overloaded_call(
             ));
             continue;
         }
-        let output = substitute_fully(result, &substitution);
+        let output = substitute_fully(&result, &substitution);
         let callee_type = MagType::Function(
             params
                 .iter()
@@ -4264,11 +4515,10 @@ fn compile_overloaded_call(
             .collect();
         // An argument checked before the call was solved may still mention
         // the call's inference variables; it is evaluated at its final type.
-        let mut args = args;
         for argument in &mut args {
             resolve_checked_types(argument, &substitution);
         }
-        matches.push((candidate, args, output, callee_type, type_bindings));
+        matches.push((origin.candidate, args, output, callee_type, type_bindings));
     }
     if matches.len() > 1 {
         let concrete = matches
@@ -4324,180 +4574,332 @@ struct CallArgumentFailure {
     expected: MagType,
     actual: Option<MagType>,
     conflicting_hole: Option<(usize, String, MagType)>,
+    /// The error, when it is that a lambda in the argument needs a type.
+    needs_context: Option<Box<SyntaxDiagnostic>>,
     error: String,
+}
+
+fn lambda_diagnostic(error: MagError) -> Option<Box<SyntaxDiagnostic>> {
+    match error {
+        MagError::Syntax(diagnostic) if diagnostic.code == LAMBDA_CONTEXT_CODE => Some(diagnostic),
+        _ => None,
+    }
 }
 
 type CompiledCallArgs = (Vec<CheckedExpr>, HashMap<String, MagType>);
 
-/// Compiles one call argument against its parameter and unifies their types.
-#[allow(clippy::too_many_arguments)]
-fn compile_call_arg(
-    env: &Env,
-    scopes: &[CheckedScope],
-    expressions: &[Expr],
-    params: &[MagType],
-    parameter_names: Option<&[String]>,
-    bindable: &HashSet<String>,
-    holes: &[InferredTypeArgumentHole],
-    index: usize,
-    checked_arguments: usize,
-    substitution: &mut HashMap<String, MagType>,
-) -> Result<CheckedExpr, Box<CallArgumentFailure>> {
-    let expression = &expressions[index];
-    let parameter = substitute_fully(&params[index], substitution);
-    let name = parameter_names.and_then(|names| names.get(index)).cloned();
-    let argument = compile_expr(env, scopes, expression, Some(&parameter)).map_err(|error| {
-        let actual = infer(env, scopes, expression).ok();
-        let conflicting_hole = actual.as_ref().and_then(|actual| {
-            conflicting_explicit_hole(env, actual, &params[index], substitution, bindable, holes)
-                .map(|(hole_index, binder)| (hole_index, binder, actual.clone()))
-        });
-        Box::new(CallArgumentFailure {
-            index,
-            name: name.clone(),
-            checked_arguments,
-            expected: parameter.clone(),
-            actual,
-            conflicting_hole,
-            error: error.to_string(),
-        })
-    })?;
-    compatible_with_bindable(env, &argument.ty, &parameter, substitution, bindable).map_err(
-        |error| {
-            Box::new(CallArgumentFailure {
-                index,
-                name,
-                checked_arguments,
-                expected: parameter,
-                actual: Some(argument.ty.clone()),
-                conflicting_hole: conflicting_explicit_hole(
-                    env,
-                    &argument.ty,
-                    &params[index],
-                    substitution,
-                    bindable,
-                    holes,
-                )
-                .map(|(hole_index, binder)| (hole_index, binder, argument.ty.clone())),
-                error,
-            })
-        },
-    )?;
-    Ok(argument)
+/// One call of one candidate: its arguments, and the signature of this use.
+struct CallSite<'a> {
+    context: (&'a Env, &'a [CheckedScope]),
+    expressions: &'a [Expr],
+    params: Vec<MagType>,
+    result: MagType,
+    expected: Option<&'a MagType>,
+    parameter_names: Option<&'a [String]>,
+    bindable: HashSet<String>,
+    holes: Vec<InferredTypeArgumentHole>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_call_args(
-    env: &Env,
-    scopes: &[CheckedScope],
-    expressions: &[Expr],
-    params: &[MagType],
-    parameter_names: Option<&[String]>,
-    bindable: &HashSet<String>,
-    holes: &[InferredTypeArgumentHole],
-    seed: HashMap<String, MagType>,
-) -> Result<CompiledCallArgs, Box<CallArgumentFailure>> {
-    let mut substitution = seed;
-    let mut args = vec![None; params.len()];
-    let mut checked_arguments = 0;
-    let mut order = (0..params.len()).collect::<Vec<_>>();
-    order.sort_by_key(|index| contains_union(&params[*index]));
-    // The arguments of one call are solved together. An argument that cannot
-    // be typed while its parameter still has undetermined type arguments
-    // waits until the other arguments have contributed their constraints.
-    let mut waiting = Vec::<(usize, usize, Box<CallArgumentFailure>)>::new();
-    for index in order {
-        let known = substitution.len();
-        match compile_call_arg(
-            env,
-            scopes,
-            expressions,
-            params,
-            parameter_names,
-            bindable,
-            holes,
-            index,
-            checked_arguments,
-            &mut substitution,
-        ) {
-            Ok(argument) => {
-                args[index] = Some(argument);
-                checked_arguments += 1;
-            }
-            Err(failure) if !internal_type_variables(&failure.expected).is_empty() => {
-                waiting.push((index, known, failure));
-            }
-            Err(failure) => return Err(failure),
-        }
+/// The arguments of a call checked so far, and what they say about its type
+/// arguments.
+struct CallArgs {
+    args: Vec<Option<CheckedExpr>>,
+    checked_arguments: usize,
+    substitution: HashMap<String, MagType>,
+    /// Arguments that could not be typed yet, with the number of type arguments
+    /// known at the time.
+    waiting: Vec<(usize, usize, Box<CallArgumentFailure>)>,
+}
+
+impl CallSite<'_> {
+    fn takes_lambda(&self) -> bool {
+        self.expressions
+            .iter()
+            .any(|expression| matches!(expression, Expr::Lambda(_)))
     }
-    while !waiting.is_empty() {
-        let mut still_waiting = Vec::new();
-        let mut progressed = false;
-        for (index, known, failure) in waiting {
-            if substitution.len() == known {
-                still_waiting.push((index, known, failure));
-                continue;
-            }
-            let known = substitution.len();
-            match compile_call_arg(
+
+    /// Adds what the expected result type says about the type arguments. Leaves
+    /// `substitution` alone when the call cannot return that type.
+    fn expect_result(&self, substitution: &mut HashMap<String, MagType>) -> bool {
+        let Some(expected) = self.expected else {
+            return true;
+        };
+        let output = substitute_fully(&self.result, substitution);
+        let mut constrained = substitution.clone();
+        let (env, _) = self.context;
+        let fits =
+            constrain_result(env, &output, expected, &mut constrained, &self.bindable).is_ok();
+        if fits {
+            *substitution = constrained;
+        }
+        fits
+    }
+
+    /// The type arguments that the expected result type alone determines.
+    fn seed(&self) -> Option<HashMap<String, MagType>> {
+        let mut seed = HashMap::new();
+        (has_type_variables(&self.result) && self.expect_result(&mut seed) && !seed.is_empty())
+            .then_some(seed)
+    }
+
+    /// Checks one argument against its parameter and unifies their types.
+    fn check(&self, index: usize, call: &mut CallArgs) -> Result<(), Box<CallArgumentFailure>> {
+        let (env, scopes) = self.context;
+        let expression = &self.expressions[index];
+        let parameter = substitute_fully(&self.params[index], &call.substitution);
+        let name = self.parameter_name(index);
+        let hole = |actual: &MagType, substitution: &HashMap<String, MagType>| {
+            conflicting_explicit_hole(
                 env,
-                scopes,
-                expressions,
-                params,
-                parameter_names,
-                bindable,
-                holes,
+                actual,
+                &self.params[index],
+                substitution,
+                &self.bindable,
+                &self.holes,
+            )
+            .map(|(hole_index, binder)| (hole_index, binder, actual.clone()))
+        };
+        let argument = match compile_expr(env, scopes, expression, Some(&parameter)) {
+            Ok(argument) => argument,
+            Err(error) => {
+                let actual = infer(env, scopes, expression).ok();
+                return Err(Box::new(CallArgumentFailure {
+                    index,
+                    name,
+                    checked_arguments: call.checked_arguments,
+                    expected: parameter,
+                    conflicting_hole: actual
+                        .as_ref()
+                        .and_then(|actual| hole(actual, &call.substitution)),
+                    actual,
+                    error: error.to_string(),
+                    needs_context: lambda_diagnostic(error),
+                }));
+            }
+        };
+        if let Err(error) = compatible_with_bindable(
+            env,
+            &argument.ty,
+            &parameter,
+            &mut call.substitution,
+            &self.bindable,
+        ) {
+            return Err(Box::new(CallArgumentFailure {
                 index,
-                checked_arguments,
-                &mut substitution,
-            ) {
-                Ok(argument) => {
-                    args[index] = Some(argument);
-                    checked_arguments += 1;
-                    progressed = true;
+                name,
+                checked_arguments: call.checked_arguments,
+                expected: parameter,
+                conflicting_hole: hole(&argument.ty, &call.substitution),
+                actual: Some(argument.ty),
+                needs_context: None,
+                error,
+            }));
+        }
+        call.args[index] = Some(argument);
+        call.checked_arguments += 1;
+        Ok(())
+    }
+
+    fn parameter_name(&self, index: usize) -> Option<String> {
+        self.parameter_names
+            .and_then(|names| names.get(index))
+            .cloned()
+    }
+
+    /// Checks the arguments in `order`. They are solved together: one that
+    /// cannot be typed while its parameter still has undetermined type arguments
+    /// waits until the others have contributed their constraints.
+    fn check_all(
+        &self,
+        order: impl Iterator<Item = usize>,
+        call: &mut CallArgs,
+    ) -> Result<(), Box<CallArgumentFailure>> {
+        for index in order {
+            let known = call.substitution.len();
+            match self.check(index, call) {
+                Ok(()) => {}
+                Err(failure) if !internal_type_variables(&failure.expected).is_empty() => {
+                    call.waiting.push((index, known, failure));
                 }
-                Err(failure) => still_waiting.push((index, known, failure)),
+                Err(failure) => return Err(failure),
             }
         }
-        waiting = still_waiting;
-        if !progressed {
-            break;
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            for (index, known, failure) in std::mem::take(&mut call.waiting) {
+                if call.substitution.len() == known {
+                    call.waiting.push((index, known, failure));
+                    continue;
+                }
+                let known = call.substitution.len();
+                match self.check(index, call) {
+                    Ok(()) => progressed = true,
+                    Err(failure) => call.waiting.push((index, known, failure)),
+                }
+            }
         }
+        Ok(())
     }
-    if let Some((_, _, failure)) = waiting.into_iter().next() {
-        return Err(failure);
+
+    /// Checks every argument except the lambdas.
+    fn start(&self, seed: HashMap<String, MagType>) -> Result<CallArgs, Box<CallArgumentFailure>> {
+        let mut call = CallArgs {
+            args: vec![None; self.params.len()],
+            checked_arguments: 0,
+            substitution: seed,
+            waiting: Vec::new(),
+        };
+        let mut order = (0..self.params.len())
+            .filter(|index| !matches!(self.expressions[*index], Expr::Lambda(_)))
+            .collect::<Vec<_>>();
+        order.sort_by_key(|index| contains_union(&self.params[*index]));
+        self.check_all(order.into_iter(), &mut call)?;
+        Ok(call)
     }
-    let args = args
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| {
+
+    /// Checks the lambdas, whose parameter types come from the other arguments
+    /// and then from the expected result type, and completes the call.
+    fn finish(&self, mut call: CallArgs) -> Result<CompiledCallArgs, Box<CallArgumentFailure>> {
+        if self.takes_lambda() {
+            self.expect_result(&mut call.substitution);
+            let lambdas = (0..self.params.len())
+                .filter(|index| matches!(self.expressions[*index], Expr::Lambda(_)));
+            self.check_all(lambdas, &mut call)?;
+        }
+        let CallArgs {
+            args,
+            checked_arguments,
+            substitution,
+            waiting,
+        } = call;
+        if let Some((_, _, failure)) = waiting.into_iter().next() {
+            return Err(failure);
+        }
+        let failure = |index: usize, expected, actual, error| {
             Box::new(CallArgumentFailure {
-                index: 0,
-                name: parameter_names.and_then(|names| names.first()).cloned(),
+                index,
+                name: self.parameter_name(index),
                 checked_arguments,
-                expected: params.first().cloned().unwrap_or(MagType::Unit),
-                actual: None,
+                expected,
+                actual,
                 conflicting_hole: None,
-                error: "internal error: unchecked call argument".into(),
+                needs_context: None,
+                error,
             })
-        })?;
-    for (index, (argument, parameter)) in args.iter().zip(params).enumerate() {
-        let expected = substitute(parameter, &substitution);
-        check_equality_specialization(env, argument, &expected, &substitution).map_err(
-            |error| {
-                Box::new(CallArgumentFailure {
-                    index,
-                    name: parameter_names.and_then(|names| names.get(index)).cloned(),
-                    checked_arguments,
+        };
+        let args = args
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                let expected = self.params.first().cloned().unwrap_or(MagType::Unit);
+                failure(
+                    0,
                     expected,
-                    actual: Some(argument.ty.clone()),
-                    conflicting_hole: None,
-                    error: error.to_string(),
-                })
-            },
-        )?;
+                    None,
+                    "internal error: unchecked call argument".into(),
+                )
+            })?;
+        let (env, _) = self.context;
+        for (index, (argument, parameter)) in args.iter().zip(&self.params).enumerate() {
+            let expected = substitute(parameter, &substitution);
+            if let Err(error) =
+                check_equality_specialization(env, argument, &expected, &substitution)
+            {
+                return Err(failure(
+                    index,
+                    expected,
+                    Some(argument.ty.clone()),
+                    error.to_string(),
+                ));
+            }
+        }
+        Ok((args, substitution))
     }
-    Ok((args, substitution))
+}
+
+/// A candidate of an overloaded call and the arguments checked for it so far.
+struct CallAttempt<'a> {
+    origin: CallCandidate<'a>,
+    site: CallSite<'a>,
+    type_bindings: BTreeMap<String, MagType>,
+    /// The arguments except the lambdas, unless one of them does not fit.
+    started: Option<CallArgs>,
+    /// Why they do not fit without the expected result type.
+    failure: Option<Box<CallArgumentFailure>>,
+}
+
+impl CallAttempt<'_> {
+    /// Whether everything known before the lambdas are checked fits.
+    fn may_match(&self) -> bool {
+        let Some(call) = &self.started else {
+            return false;
+        };
+        let mut substitution = call.substitution.clone();
+        let arguments = self.site.expressions.iter().zip(&self.site.params);
+        self.site.expect_result(&mut substitution)
+            && arguments
+                .filter_map(|(expression, parameter)| match expression {
+                    Expr::Lambda(lambda) => {
+                        Some((lambda, substitute_fully(parameter, &substitution)))
+                    }
+                    _ => None,
+                })
+                .all(|(lambda, parameter)| match parameter {
+                    MagType::Function(params, _) => params.len() == lambda.params.len(),
+                    MagType::Var(name) => name.starts_with('\0'),
+                    _ => false,
+                })
+    }
+}
+
+/// Settles which overload a call with lambdas means before their bodies are
+/// checked, so that a body never decides it. As among finished matches, the only
+/// candidate without type parameters is preferred.
+fn choose_before_lambdas(
+    name: &str,
+    expressions: &[Expr],
+    attempts: &mut Vec<CallAttempt<'_>>,
+) -> Result<(), MagError> {
+    let lambda = expressions.iter().find_map(|expression| match expression {
+        Expr::Lambda(lambda) => Some(lambda),
+        _ => None,
+    });
+    let Some(lambda) = lambda.filter(|_| attempts.len() > 1) else {
+        return Ok(());
+    };
+    let is_generic =
+        |attempt: &CallAttempt<'_>| !attempt.origin.candidate.generic_binders.is_empty();
+    let fitting = attempts
+        .iter()
+        .filter(|attempt| attempt.may_match())
+        .collect::<Vec<_>>();
+    if fitting.len() < 2 {
+        return Ok(());
+    }
+    if fitting
+        .iter()
+        .filter(|attempt| !is_generic(attempt))
+        .count()
+        == 1
+    {
+        attempts.retain(|attempt| !(is_generic(attempt) && attempt.may_match()));
+        return Ok(());
+    }
+    let signatures = fitting
+        .iter()
+        .map(|attempt| written_type(&attempt.origin.candidate.ty))
+        .collect::<Vec<_>>();
+    let unknown = vec!["_".to_owned(); lambda.params.len()];
+    Err(lambda_error(
+        lambda,
+        lambda.place.span,
+        format!(
+            "this lambda does not say which {name} is called: {}; {}",
+            signatures.join(" or "),
+            suggested_lambda_type(lambda, &unknown, None),
+        ),
+    ))
 }
 
 fn conflicting_explicit_hole(
@@ -4690,13 +5092,26 @@ fn compile_builtin_call(
         return compile_collection_builtin(env, scopes, name, id, expressions, expected);
     }
     if name == "fold" {
-        return compile_fold_builtin(env, scopes, id, expressions);
+        return compile_fold_builtin(env, scopes, id, expressions, expected);
     }
-    let result = infer_builtin(env, scopes, name, expressions)?;
-    let args = expressions
-        .iter()
-        .map(|expression| compile_expr(env, scopes, expression, None))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut args = Vec::<CheckedExpr>::with_capacity(expressions.len());
+    for expression in expressions {
+        let field = match (name, args.as_slice(), expressions) {
+            ("assoc", [record, _], [_, Expr::Str(field), _]) => {
+                field_type(env, &record.ty, Some(field))
+            }
+            _ => None,
+        };
+        args.push(compile_expr(env, scopes, expression, field.as_ref())?);
+    }
+    let result = infer_builtin(env, name, expressions, |index| {
+        args.get(index)
+            .map(|argument| argument.ty.clone())
+            .ok_or(MagError::Arity {
+                expected: index + 1,
+                got: args.len(),
+            })
+    })?;
     let callee_type = MagType::Function(
         args.iter().map(|argument| argument.ty.clone()).collect(),
         Box::new(result.clone()),
@@ -4754,6 +5169,7 @@ fn compile_collection_builtin(
     let callback =
         compile_expr(env, scopes, &expressions[0], Some(&callback_expected)).map_err(|error| {
             match name {
+                _ if needs_context(&error) => error,
                 "sort_by" | "group_by" => {
                     MagError::Type(format!("{name} callback must return String: {error}"))
                 }
@@ -4790,6 +5206,7 @@ fn compile_fold_builtin(
     scopes: &[CheckedScope],
     id: BindingId,
     expressions: &[Expr],
+    expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
     if expressions.len() != 3 {
         return Err(MagError::Arity {
@@ -4797,7 +5214,22 @@ fn compile_fold_builtin(
             got: expressions.len(),
         });
     }
-    let init = compile_expr(env, scopes, &expressions[1], None)?;
+    let mut init = compile_expr(env, scopes, &expressions[1], None)?;
+    if leaves_type_open(&init.ty) {
+        // An initial `[]` is a state of the type the fold returns, or of the
+        // type its callback takes.
+        let state = match expected {
+            Some(expected) if !leaves_type_open(expected) => Some(expected.clone()),
+            _ if matches!(expressions[0], Expr::Lambda(_)) => None,
+            _ => match compile_expr(env, scopes, &expressions[0], None)?.ty {
+                MagType::Function(params, _) => params.into_iter().next(),
+                _ => None,
+            },
+        };
+        if let Some(state) = state {
+            init = compile_expr(env, scopes, &expressions[1], Some(&state)).unwrap_or(init);
+        }
+    }
     let collection = compile_expr(env, scopes, &expressions[2], None)?;
     let MagType::List(item) = &collection.ty else {
         return Err(MagError::Type("fold expects List".into()));
@@ -4891,32 +5323,22 @@ fn compile_function(
             }],
         );
     }
-    let mut checked_params = Vec::with_capacity(function.params.len());
-    for (parameter_name, ty) in function.params {
-        let id = env.allocate_binding_id(&parameter_name, Some(ty.clone()));
-        insert_checked_candidate(
-            env,
-            scopes,
-            &mut parameter_scope,
-            &parameter_name,
-            CheckedCandidate {
-                id,
-                ty: ty.clone(),
-                generic_binders: vec![],
-                parameter_names: None,
-                contributes_type_vars: false,
-            },
-        )?;
-        checked_params.push(CheckedParam {
-            id,
-            name: parameter_name,
-            ty,
-        });
-    }
+    let checked_params = bind_parameters(
+        env,
+        scopes,
+        &mut parameter_scope,
+        function.params.into_iter(),
+    )?;
     let mut body_scopes = scopes.to_vec();
     body_scopes.push(parameter_scope);
     let (body, equality_variables) = with_equality_obligation_scope(|| {
-        compile_block_in(env, &body_scopes, &function.body, Some(&function.result))
+        compile_block_in(
+            env,
+            &body_scopes,
+            &function.body,
+            Some(&function.result),
+            true,
+        )
     })?;
     record_equality_variables(
         equality_variables
@@ -4959,6 +5381,278 @@ fn compile_function(
             body: Arc::new(body),
         })),
     ))
+}
+
+fn bind_parameters(
+    env: &Env,
+    scopes: &[CheckedScope],
+    parameter_scope: &mut CheckedScope,
+    params: impl Iterator<Item = (String, MagType)>,
+) -> Result<Vec<CheckedParam>, MagError> {
+    params
+        .map(|(name, ty)| {
+            let id = env.allocate_binding_id(&name, Some(ty.clone()));
+            let candidate = CheckedCandidate {
+                id,
+                ty: ty.clone(),
+                generic_binders: vec![],
+                parameter_names: None,
+                contributes_type_vars: false,
+            };
+            insert_checked_candidate(env, scopes, parameter_scope, &name, candidate)?;
+            Ok(CheckedParam { id, name, ty })
+        })
+        .collect()
+}
+
+/// Checks a lambda against the function type its context expects. The context
+/// must say every parameter type; the parts of the result type it leaves open
+/// are taken from the body.
+fn compile_lambda(
+    env: &Env,
+    scopes: &[CheckedScope],
+    lambda: &Lambda,
+    expected: Option<&MagType>,
+) -> Result<CheckedExpr, MagError> {
+    let (params, result) = match expected {
+        Some(MagType::Function(params, result)) => (params.as_slice(), Some(result.as_ref())),
+        Some(MagType::Var(name)) if name.starts_with('\0') => (&[][..], None),
+        None => (&[][..], None),
+        Some(other) => {
+            return Err(lambda_error(
+                lambda,
+                lambda.place.span,
+                format!("a lambda cannot be a {}", written_type(other)),
+            ))
+        }
+    };
+    if let Some(expected) =
+        expected.filter(|_| result.is_some() && params.len() != lambda.params.len())
+    {
+        return Err(lambda_error(
+            lambda,
+            lambda.place.span,
+            format!(
+                "a lambda with parameters |{}| cannot be a {}",
+                lambda.names(),
+                written_type(expected)
+            ),
+        ));
+    }
+    if let Some((index, parameter)) = lambda
+        .params
+        .iter()
+        .enumerate()
+        .find(|(index, _)| params.get(*index).is_none_or(leaves_type_open))
+    {
+        let known = (0..lambda.params.len())
+            .map(|index| params.get(index).map_or_else(|| "_".into(), written_type))
+            .collect::<Vec<_>>();
+        let part = if known[index] == "_" { "" } else { " in full" };
+        return Err(lambda_error(
+            lambda,
+            parameter.span,
+            format!(
+                "the type of lambda parameter {} is not known here{part}; {}",
+                parameter.name,
+                suggested_lambda_type(lambda, &known, result),
+            ),
+        ));
+    }
+    let open = result.is_none_or(leaves_type_open);
+    let returned = match result {
+        Some(result) if !open => result.clone(),
+        // The context's variables are not the lambda's own: the body gets fresh
+        // ones, and what it finds out goes back with the type of the lambda.
+        Some(result) => with_fresh_variables(result),
+        None => fresh_lambda_variable(),
+    };
+    let params = params.to_vec();
+    let function = check_lambda_body(env, scopes, lambda, params.clone(), &returned)?;
+    if open && leaves_type_open(&function.result) {
+        let known = params.iter().map(written_type).collect::<Vec<_>>();
+        return Err(lambda_error(
+            lambda,
+            lambda.place.span,
+            format!(
+                "the type this lambda returns is not known in full; {}",
+                suggested_lambda_type(lambda, &known, Some(&function.result)),
+            ),
+        ));
+    }
+    Ok(checked(
+        MagType::Function(params, Box::new(function.result.clone())),
+        CheckedExprKind::Function(Arc::new(function)),
+    ))
+}
+
+/// Checks a lambda that is called where it is written, as every block is. The
+/// arguments say the parameter types.
+fn compile_lambda_call(
+    env: &Env,
+    scopes: &[CheckedScope],
+    lambda: &Lambda,
+    expressions: &[Expr],
+    expected: Option<&MagType>,
+) -> Result<CheckedExpr, MagError> {
+    if lambda.params.len() != expressions.len() {
+        return Err(MagError::Arity {
+            expected: lambda.params.len(),
+            got: expressions.len(),
+        });
+    }
+    let args = expressions
+        .iter()
+        .map(|expression| compile_expr(env, scopes, expression, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    let params = args.iter().map(|arg| arg.ty.clone()).collect::<Vec<_>>();
+    let returned = expected.cloned().unwrap_or_else(fresh_lambda_variable);
+    let function = check_lambda_body(env, scopes, lambda, params.clone(), &returned)?;
+    let result = function.result.clone();
+    Ok(checked(
+        result.clone(),
+        CheckedExprKind::Call {
+            callee: Box::new(checked(
+                MagType::Function(params, Box::new(result)),
+                CheckedExprKind::Function(Arc::new(function)),
+            )),
+            args,
+            type_bindings: BTreeMap::new(),
+        },
+    ))
+}
+
+/// Checks the body of a lambda against `returned`, which may have inference
+/// variables; the result type of the function has what the body says for them.
+fn check_lambda_body(
+    env: &Env,
+    scopes: &[CheckedScope],
+    lambda: &Lambda,
+    params: Vec<MagType>,
+    returned: &MagType,
+) -> Result<CheckedFn, MagError> {
+    let mut parameter_scope = CheckedScope::default();
+    let names = lambda.params.iter().map(|parameter| parameter.name.clone());
+    let params = bind_parameters(env, scopes, &mut parameter_scope, names.zip(params))?;
+    let mut body_scopes = scopes.to_vec();
+    body_scopes.push(parameter_scope);
+    // A bare variable expects nothing, and says so to what needs a context.
+    let body_expected =
+        Some(returned).filter(|ty| !matches!(ty, MagType::Var(name) if name.starts_with('\0')));
+    let (mut body, equality_variables) = with_equality_obligation_scope(|| {
+        compile_block_in(env, &body_scopes, &lambda.body, body_expected, false)
+    })?;
+    record_equality_variables(equality_variables);
+    let actual = body
+        .expressions
+        .last()
+        .map_or(MagType::Unit, |expression| expression.ty.clone());
+    let mut substitution = HashMap::new();
+    compatible_static(env, &actual, returned, &mut substitution).map_err(|message| {
+        MagError::Type(format!(
+            "lambda returns {}, expected {}: {message}",
+            written_type(&actual),
+            written_type(returned)
+        ))
+    })?;
+    if let Some(returned) = body.expressions.last_mut() {
+        resolve_checked_types(returned, &substitution);
+    }
+    Ok(CheckedFn {
+        name: None,
+        type_params: vec![],
+        equality_params: vec![],
+        params,
+        result: substitute_fully(returned, &substitution),
+        body: Arc::new(body),
+    })
+}
+
+fn fresh_lambda_variable() -> MagType {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    MagType::Var(format!(
+        "\0lambda{}.",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
+fn with_fresh_variables(ty: &MagType) -> MagType {
+    let variables = internal_type_variables(ty)
+        .into_iter()
+        .map(|name| (name, fresh_lambda_variable()))
+        .collect();
+    substitute(ty, &variables)
+}
+
+const LAMBDA_CONTEXT_CODE: &str = "MAG3001";
+
+/// Whether checking failed because the context doesn't say the type of a lambda.
+fn needs_context(error: &MagError) -> bool {
+    matches!(error, MagError::Syntax(diagnostic) if diagnostic.code == LAMBDA_CONTEXT_CODE)
+}
+
+fn lambda_error(lambda: &Lambda, span: ByteSpan, message: String) -> MagError {
+    MagError::Syntax(Box::new(SyntaxDiagnostic::new(
+        LAMBDA_CONTEXT_CODE,
+        "typecheck",
+        message,
+        &lambda.place.source,
+        span,
+        None,
+    )))
+}
+
+fn suggested_lambda_type(lambda: &Lambda, params: &[String], result: Option<&MagType>) -> String {
+    let signature = format!(
+        "fn({}) -> {}",
+        params.join(", "),
+        result.map_or_else(|| "_".into(), written_type)
+    );
+    format!(
+        "write ((|{}| => ...): {signature}){}",
+        lambda.names(),
+        if signature
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .any(|word| word == "_")
+        {
+            " with a type for each _"
+        } else {
+            ""
+        }
+    )
+}
+
+/// A type as a program writes it, with `_` for what is not known.
+fn written_type(ty: &MagType) -> String {
+    let list = |types: &[MagType]| {
+        types
+            .iter()
+            .map(written_type)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match ty {
+        MagType::Var(name) if name.starts_with('\0') => "_".into(),
+        MagType::EmptyList => "List<_>".into(),
+        MagType::Named(name, arguments) => {
+            let own = format!("{}.", crate::env::PROGRAM);
+            let name = name.strip_prefix(&own).unwrap_or(name);
+            if arguments.is_empty() {
+                name.into()
+            } else {
+                format!("{name}<{}>", list(arguments))
+            }
+        }
+        MagType::TypeTag(item) => format!("TypeTag<{}>", written_type(item)),
+        MagType::List(item) => format!("List<{}>", written_type(item)),
+        MagType::Set(item) => format!("Set<{}>", written_type(item)),
+        MagType::Map(key, value) => format!("Map<{}, {}>", written_type(key), written_type(value)),
+        MagType::Product(items) => format!("({})", list(items)),
+        MagType::Function(params, result) => {
+            format!("fn({}) -> {}", list(params), written_type(result))
+        }
+        _ => ty.to_string(),
+    }
 }
 
 fn parse_checked_type(
@@ -5179,7 +5873,7 @@ impl Instance {
 fn instantiated_equality_requirements(
     env: &Env,
     candidate: &CheckedCandidate,
-    instance: &Instance,
+    instance: Instance,
 ) -> Vec<MagType> {
     let substitutions = instance.substitution(candidate);
     let mut requirements = env.equality_requirements(candidate.id);
@@ -5213,7 +5907,7 @@ fn instantiate_call_candidate(
     name: &str,
     candidate: &CheckedCandidate,
     explicit_type_args: Option<&[TypeArgument]>,
-    instance: &Instance,
+    instance: Instance,
 ) -> Result<InstantiatedCallCandidate, MagError> {
     let Some(arguments) = explicit_type_args else {
         let (ty, bindable) = instantiate_candidate(candidate, instance);
@@ -5279,7 +5973,7 @@ fn validate_inferred_holes(
 
 fn instantiate_candidate(
     candidate: &CheckedCandidate,
-    instance: &Instance,
+    instance: Instance,
 ) -> (MagType, HashSet<String>) {
     let substitutions = instance.substitution(candidate);
     let bindable = substitutions
