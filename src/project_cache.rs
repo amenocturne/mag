@@ -366,5 +366,4 @@ fn publish(bucket: &Path, provenance: &Provenance, bytes: &[u8]) -> io::Result<(
 }
 
 #[cfg(test)]
-#[path = "project_cache_tests.rs"]
 mod tests;
