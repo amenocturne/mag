@@ -2528,3 +2528,68 @@ artifact {
         json!({"own": "<program>.Item", "imported": "main.Item"})
     );
 }
+
+#[test]
+fn a_constructor_payload_is_not_a_type_of_a_module_named_like_the_constructor_owner() {
+    let root = workspace("inline-payload-module");
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::write(
+        root.join("pkg.mag"),
+        r#"
+type A = C {name: String} | D
+let make: fn() -> A = | | => A.C("own")
+let take: fn(A.C) -> String = |payload| => payload.name
+let use: fn(A) -> String = |a| => match a {
+  case C(payload) => take(payload),
+  case D => "none",
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/A.mag"),
+        r#"
+type C {name: String}
+let make: fn() -> C = | | => C {name: "from another module"}
+"#,
+    )
+    .unwrap();
+    let imports = "import pkg as owner\nimport pkg.A as other\n";
+    let artifact = compile(
+        &format!("{imports}artifact(owner.use(owner.make()))"),
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!("own"));
+
+    let error = compile(
+        &format!("{imports}artifact(owner.take(other.make()))"),
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("expected pkg:A.C, got pkg.A.C"), "{error}");
+}
+
+#[test]
+fn a_quoted_type_name_with_a_dot_is_not_a_type_of_another_module() {
+    let root = workspace("dotted-type-name");
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::write(
+        root.join("pkg.mag"),
+        "type `A.C` {name: String}\nlet take: fn(`A.C`) -> String = |payload| => payload.name\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/A.mag"),
+        "type C {name: String}\nlet make: fn() -> C = | | => C {name: \"x\"}\n",
+    )
+    .unwrap();
+    let error = compile(
+        "import pkg as owner\nimport pkg.A as other\nartifact(owner.take(other.make()))",
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("expected pkg:A.C, got pkg.A.C"), "{error}");
+}

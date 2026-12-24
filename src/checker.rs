@@ -956,7 +956,8 @@ fn inline_field_order(
     let MagType::Named(name, _) = payload_type else {
         return None;
     };
-    if *name != format!("{}.{}", constructor.owner, constructor.name) {
+    if crate::env::inline_payload_name(&constructor.owner, &constructor.name).as_ref() != Some(name)
+    {
         return None;
     }
     match env.type_decl(name)?.body {

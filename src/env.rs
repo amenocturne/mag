@@ -243,6 +243,23 @@ pub enum BindingForce {
 /// name has only letters, digits, `_`, `-` and dots.
 pub(crate) const PROGRAM: &str = "<program>";
 
+/// The full name of a type. A local name with a dot of its own, such as the
+/// inline payload `Decision.Rejected`, follows a colon: after a dot it would
+/// read as the type `Rejected` of a module `module.Decision`.
+fn type_name(module: &str, local: &str) -> String {
+    let separator = if local.contains('.') { ':' } else { '.' };
+    format!("{module}{separator}{local}")
+}
+
+/// The full name of the record a constructor declares inline.
+pub(crate) fn inline_payload_name(owner: &str, constructor: &str) -> Option<String> {
+    let (module, local) = match owner.split_once(':') {
+        Some((module, local)) if local.contains('.') => (module, local),
+        _ => owner.rsplit_once('.')?,
+    };
+    Some(type_name(module, &format!("{local}.{constructor}")))
+}
+
 #[derive(Debug)]
 pub struct Env {
     observer: Option<crate::observation::Observer>,
@@ -428,7 +445,7 @@ impl Env {
         &self.module
     }
     pub fn qualify(&self, local: &str) -> String {
-        format!("{}.{local}", self.module)
+        type_name(&self.module, local)
     }
     pub fn push_scope(&mut self) {
         self.scopes.push(Self::allocate_frame_in(&self.state));

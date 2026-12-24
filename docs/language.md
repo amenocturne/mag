@@ -81,7 +81,10 @@ select types through explicit generic arguments instead.
 A nominal type is named after the module that declares it, as in
 `core.types.Option`. The program itself is not a module, and its types are named
 `<program>.Finding`. No module can have that name, so a type of the program is
-never the type of a module it imports, whatever that module is called.
+never the type of a module it imports, whatever that module is called. The
+record a constructor declares inline has a colon after the module, as in
+`<program>:Decision.Rejected`, so it is never the type `Rejected` of a module
+called `Decision`.
 
 Descriptor operations do not forge witnesses or cast values:
 
