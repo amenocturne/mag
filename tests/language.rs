@@ -3301,3 +3301,27 @@ artifact {{
     let error = compile(&source, &root).unwrap_err().to_string();
     assert!(error.contains("expected Int, got T"), "{error}");
 }
+
+#[test]
+fn nested_constructor_fields_that_end_in_a_lambda_are_checked_once() {
+    let root = workspace("nested-lambda-fields");
+    // Checking each of these blocks twice at every level would take minutes.
+    let nested = (0..20).fold("1".to_owned(), |inner, depth| {
+        format!("run(Rule.With(f: {{ let k{depth} = {inner}\n |x{depth}| => int_mul(k{depth}, x{depth}) }}, value: 1))")
+    });
+    let source = format!(
+        "type Rule<T> = With {{f: fn(T) -> T, value: T}}\nlet run<T>: fn(Rule<T>) -> T = |rule| => match rule {{ case With(with) => with.value }}\nlet unused: fn(Int) -> Int = |n| => {nested}\nartifact(1)"
+    );
+    assert_eq!(compile(&source, &root).unwrap(), json!(1));
+
+    let error = compile(
+        "type Rule<T> = With {f: fn(T) -> T, g: fn(T) -> T}\nartifact(match Rule.With(f: |x| => x, g: |y| => y) { case With(with) => 1 })",
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("the type of lambda parameter x is not known here"),
+        "{error}"
+    );
+}

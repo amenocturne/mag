@@ -3541,15 +3541,26 @@ fn compile_construct(
             }
             // Like the arguments of a call, the fields of one construction
             // are solved together: a field whose type is still undetermined
-            // waits for the constraints of the others.
+            // waits for the constraints of the others. A lambda that lacks a
+            // parameter type waits unchecked, because a block around it would be
+            // checked in vain.
             let mut waiting = fields.iter().collect::<Vec<_>>();
+            let mut check_all = false;
             loop {
                 let mut still_waiting = Vec::new();
+                let mut unchecked = false;
                 let mut first_error = None;
                 let before = checked_fields.len();
                 for field in waiting {
                     let (name, value, declared) = field;
                     let field_expected = substitute_fully(declared, &substitution);
+                    let lacks_parameter = matches!(&field_expected, MagType::Function(params, _)
+                        if params.iter().any(leaves_type_open));
+                    if !check_all && lacks_parameter && resulting_lambda(value).is_some() {
+                        unchecked = true;
+                        still_waiting.push(field);
+                        continue;
+                    }
                     let compiled = compile_expr(env, scopes, value, Some(&field_expected))
                         .map_err(|error| match error {
                             MagError::Type(_) => field_error(&constructor, name, error),
@@ -3570,10 +3581,13 @@ fn compile_construct(
                     }
                 }
                 waiting = still_waiting;
+                if waiting.is_empty() {
+                    break;
+                }
+                let progressed = checked_fields.len() > before;
                 match first_error {
-                    None => break,
-                    Some(error) if checked_fields.len() == before => return Err(error),
-                    Some(_) => {}
+                    Some(error) if !progressed && !unchecked => return Err(error),
+                    _ => check_all = !progressed,
                 }
             }
             (
