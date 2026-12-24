@@ -241,7 +241,7 @@ impl Env {
 
     /// The names that every module starts with.
     pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
-        let functions = crate::checker::BUILTIN_NAMES.iter().copied();
+        let functions = crate::checker::builtin_names().into_iter();
         let generic_types = BUILTIN_GENERIC_TYPES.iter().map(|(name, _)| *name);
         let types = BUILTIN_TYPES.iter().map(|(name, _)| *name);
         functions.chain(generic_types).chain(types)
@@ -265,7 +265,7 @@ impl Env {
             profiler,
             pending_import_collisions: Arc::default(),
         };
-        for &name in crate::checker::BUILTIN_NAMES {
+        for name in crate::checker::builtin_names() {
             env.define(name, Value::BuiltinFn(name.into()));
         }
         for (name, params) in BUILTIN_GENERIC_TYPES {

@@ -1,35 +1,26 @@
-use super::builtins::{builtin_overload_types, collides_with_builtin, BUILTIN_NAMES};
+use super::builtins::{builtin_names, builtin_types, collides_with_builtin};
 use super::compatible::compatible_in;
 use crate::env::Env;
 use crate::types::MagType;
 use std::collections::{HashMap, HashSet};
 
 #[test]
-fn every_visible_builtin_has_collision_signatures() {
+fn a_declaration_with_the_type_of_a_builtin_collides_with_it() {
     let env = Env::new();
-    for &name in BUILTIN_NAMES {
-        let signatures = if name == "str" {
-            let representative = MagType::Function(vec![MagType::Int], Box::new(MagType::String));
-            builtin_overload_types(name, Some(&representative))
-        } else {
-            builtin_overload_types(name, None)
-        };
-        assert!(
-            !signatures.is_empty(),
-            "visible builtin {name} has no signature inventory"
-        );
-        for signature in signatures {
-            assert!(
-                collides_with_builtin(&env, name, &signature),
-                "visible builtin {name} does not recognize signature {signature}"
-            );
+    for name in builtin_names() {
+        for ty in builtin_types(name) {
+            assert!(collides_with_builtin(&env, name, ty), "{name}: {ty}");
         }
     }
+    let show = MagType::Function(vec![MagType::Int; 3], Box::new(MagType::String));
+    assert!(collides_with_builtin(&env, "str", &show));
+    let measure = MagType::Function(vec![MagType::Int; 3], Box::new(MagType::Int));
+    assert!(!collides_with_builtin(&env, "str", &measure));
 }
 
 #[test]
 fn visible_word_builtins_use_canonical_snake_case() {
-    for &name in BUILTIN_NAMES {
+    for name in builtin_names() {
         if name.chars().any(char::is_alphanumeric) {
             assert!(
                 !name.contains('-') && !name.contains('?'),

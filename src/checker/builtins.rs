@@ -6,18 +6,133 @@ use super::function::resulting_lambda;
 use super::messages::written_type;
 use super::names::CheckedScope;
 use super::records::{field_type, named_field_types};
+use super::resolve::resolve_type;
 use super::variables::{inference_variables, leaves_type_open};
 use super::{checked, compile_expr};
 use crate::authored::Expr;
 use crate::checked::{BindingId, CheckedExpr, CheckedExprKind, Value};
 use crate::env::Env;
 use crate::error::MagError;
+use crate::syntax::parse_type;
 use crate::types::MagType;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+/// Every builtin function with the types it can be called with, one in a line. The
+/// letters stand for any type, and `Never` is the type of a call that does not return.
+/// `str` takes any number of arguments.
+const BUILTINS: &str = "
+__map_empty: fn(TypeTag<K>) -> Map<K, V>
+__map_empty: fn(TypeTag<K>, TypeTag<V>) -> Map<K, V>
+__map_insert: fn(Map<K, V>, K, V) -> Map<K, V>
+__map_put: fn(Map<K, V>, K, V) -> Map<K, V>
+__map_get: fn(Map<K, V>, K) -> V
+__map_get_or: fn(Map<K, V>, K, V) -> V
+__map_contains: fn(Map<K, V>, K) -> Bool
+__map_count: fn(Map<K, V>) -> Int
+__map_union_left: fn(Map<K, V>, Map<K, V>) -> Map<K, V>
+__set_empty: fn(TypeTag<T>) -> Set<T>
+__set_insert: fn(Set<T>, T) -> Set<T>
+__set_contains: fn(Set<T>, T) -> Bool
+__set_count: fn(Set<T>) -> Int
+
+map: fn(fn(T) -> U, List<T>) -> List<U>
+indexed_map: fn(fn(Int, T) -> U, List<T>) -> List<U>
+flat_map: fn(fn(T) -> List<U>, List<T>) -> List<U>
+filter: fn(fn(T) -> Bool, List<T>) -> List<T>
+fold: fn(fn(S, T) -> S, S, List<T>) -> S
+group_by: fn(fn(T) -> String, List<T>) -> Map<String, List<T>>
+sort_by: fn(fn(T) -> String, List<T>) -> List<T>
+first: fn(List<T>) -> T
+remove_at: fn(List<T>, Int) -> List<T>
+concat: fn(List<T>, List<T>) -> List<T>
+concat: fn(String, String) -> String
+count: fn(List<T>) -> Int
+count: fn(String) -> Int
+
+get: fn(JsonValue, String) -> JsonValue
+assoc: fn(T, String, U) -> T
+keys: fn(T) -> List<String>
+
+=: fn(T, T) -> Bool
+or: fn(T, T) -> T
+not: fn(Bool) -> Bool
+int_mul: fn(Int, Int) -> Int
+int_gt: fn(Int, Int) -> Bool
+str: fn(T) -> String
+strip_margin: fn(String) -> String
+replace: fn(String, String, String) -> String
+canonical: fn(T) -> String
+function_name: fn(fn(T) -> U) -> String
+
+fail: fn(T) -> Never
+artifact: fn(T) -> Artifact
+read: fn(String) -> String
+read: fn(String, T) -> String
+read_json: fn(String) -> JsonValue
+host_input: fn(String, TypeTag<T>) -> T
+
+type_evidence: fn(TypeTag<T>) -> TypeDescriptor
+type_schema: fn(TypeTag<T>) -> TypeSchema
+type_id: fn(TypeDescriptor) -> SemanticTypeId
+type_constructor: fn(TypeDescriptor) -> String
+type_arguments: fn(TypeDescriptor) -> List<TypeDescriptor>
+type_components: fn(TypeDescriptor) -> List<TypeDescriptor>
+list_type: fn(TypeDescriptor) -> TypeDescriptor
+adt_constructor_payload: fn(TypeDescriptor, String) -> TypeDescriptor
+value_type_id: fn(T, TypeTag<T>) -> SemanticTypeId
+value_type_id: fn(T, TypeDescriptor) -> SemanticTypeId
+value_type_evidence: fn(T, TypeDescriptor) -> TypeDescriptor
+conforms: fn(T, TypeDescriptor) -> Bool
+descriptor_schema: fn(TypeDescriptor) -> TypeSchema
+descriptor_accepts: fn(TypeDescriptor, TypeDescriptor) -> Bool
+descriptor_accepts_value: fn(TypeDescriptor, TypeDescriptor) -> Bool
+descriptor_input_covered_by: fn(TypeDescriptor, List<TypeDescriptor>) -> Bool
+descriptor_input_assignments: fn(TypeDescriptor, List<TypeDescriptor>) -> List<Int>
+descriptor_output_covered_by: fn(TypeDescriptor, List<TypeDescriptor>) -> Bool
+descriptor_table: fn(List<TypeDescriptor>) -> Map<String, TypeDescriptor>
+
+pack: fn(T) -> PackedValue
+packed_empty_record: fn(PackedValue) -> Bool
+packed_path_strings: fn(PackedValue, List<String>, Bool) -> List<String>
+packed_record_has_only_key: fn(PackedValue, String) -> Bool
+packed_record_has_only_keys: fn(PackedValue, List<String>) -> Bool
+packed_field_conforms: fn(PackedValue, String, TypeDescriptor) -> Bool
+";
+
+fn builtins() -> impl Iterator<Item = (&'static str, &'static str)> {
+    BUILTINS.lines().filter_map(|line| line.split_once(": "))
+}
+
+pub(crate) fn builtin_names() -> BTreeSet<&'static str> {
+    builtins().map(|(name, _)| name).collect()
+}
+
+/// The types of a builtin, with inference variables for the letters.
+pub(crate) fn builtin_types(name: &str) -> &'static [MagType] {
+    static TYPES: LazyLock<HashMap<&str, Vec<MagType>>> = LazyLock::new(|| {
+        let env = Env::new();
+        let variables = ["K", "V", "S", "T", "U", "Never"].map(str::to_owned).into();
+        let mut types = HashMap::<_, Vec<_>>::new();
+        for (name, text) in builtins() {
+            let ty = parse_type(text).and_then(|ty| resolve_type(&env, &ty, &variables));
+            let ty = ty.unwrap_or_else(|error| unreachable!("the type {text}: {error}"));
+            let ty = ty.replace_variables(&mut |name| {
+                Some(match name {
+                    "Never" => MagType::Never,
+                    name => MagType::Var(format!("\0builtin.{name}")),
+                })
+            });
+            types.entry(name).or_default().push(ty);
+        }
+        types
+    });
+    TYPES.get(name).map_or(&[], Vec::as_slice)
+}
 
 /// The result type of a builtin call, from the types of its arguments. A builtin
 /// whose parameters are not all of a fixed type has a rule of its own here; the
-/// others follow [`builtin_overload_types`].
+/// others follow [`BUILTINS`].
 pub(super) fn infer_builtin<E: From<MagError>>(
     env: &Env,
     name: &str,
@@ -348,8 +463,7 @@ pub(super) fn infer_builtin<E: From<MagError>>(
             Ok(result)
         }
         _ => {
-            let signature = builtin_overload_types(name, None).pop();
-            let Some(MagType::Function(params, result)) = signature else {
+            let Some(MagType::Function(params, result)) = builtin_types(name).last() else {
                 return Err(MagError::Type(format!("no type rule for builtin {name}")).into());
             };
             exact(params.len())?;
@@ -360,222 +474,24 @@ pub(super) fn infer_builtin<E: From<MagError>>(
                     fits(&actual, parameter)?;
                 }
             }
-            Ok(*result)
+            Ok((**result).clone())
         }
     }
 }
 
-pub(crate) const BUILTIN_NAMES: &[&str] = &[
-    "__map_empty",
-    "__map_insert",
-    "__map_put",
-    "__map_get",
-    "__map_get_or",
-    "__map_contains",
-    "__map_count",
-    "__map_union_left",
-    "__set_empty",
-    "__set_insert",
-    "__set_contains",
-    "__set_count",
-    "str",
-    "strip_margin",
-    "replace",
-    "map",
-    "group_by",
-    "indexed_map",
-    "filter",
-    "flat_map",
-    "fold",
-    "concat",
-    "get",
-    "assoc",
-    "keys",
-    "count",
-    "first",
-    "canonical",
-    "function_name",
-    "sort_by",
-    "remove_at",
-    "conforms",
-    "or",
-    "not",
-    "int_mul",
-    "int_gt",
-    "=",
-    "fail",
-    "type_evidence",
-    "read",
-    "read_json",
-    "artifact",
-    "type_schema",
-    "type_constructor",
-    "adt_constructor_payload",
-    "type_arguments",
-    "type_components",
-    "list_type",
-    "descriptor_schema",
-    "type_id",
-    "value_type_id",
-    "value_type_evidence",
-    "pack",
-    "packed_empty_record",
-    "packed_path_strings",
-    "packed_record_has_only_key",
-    "packed_record_has_only_keys",
-    "packed_field_conforms",
-    "descriptor_accepts",
-    "descriptor_accepts_value",
-    "descriptor_input_covered_by",
-    "descriptor_input_assignments",
-    "descriptor_output_covered_by",
-    "descriptor_table",
-    "host_input",
-];
-
-/// The types a builtin can be called with, against which declarations of its name
-/// are compared. `str` takes any number of arguments and returns text, so it has
-/// the type of `candidate`.
-pub(super) fn builtin_overload_types(name: &str, candidate: Option<&MagType>) -> Vec<MagType> {
-    use MagType::{Bool, Int, JsonValue, PackedValue, TypeDescriptor};
-    let var = |name: &str| MagType::Var(format!("\0builtin.{name}"));
-    let function =
-        |params: Vec<MagType>, result: MagType| MagType::Function(params, Box::new(result));
-    let list = |item: MagType| MagType::List(Box::new(item));
-    let set = || MagType::Set(Box::new(var("item")));
-    let map = || MagType::Map(Box::new(var("key")), Box::new(var("value")));
-    let tag = |name: &str| MagType::TypeTag(Box::new(var(name)));
-    let string = || MagType::String;
-    let items = || list(var("item"));
-    let results = || list(var("result"));
-    let signature = |params, result| vec![function(params, result)];
-    let over_items = |callback_result, result| {
-        vec![function(
-            vec![function(vec![var("item")], callback_result), items()],
-            result,
-        )]
-    };
-    match name {
-        "__map_empty" => vec![
-            function(vec![tag("key")], map()),
-            function(vec![tag("key"), tag("value")], map()),
-        ],
-        "__map_insert" | "__map_put" => signature(vec![map(), var("key"), var("value")], map()),
-        "__map_get_or" => signature(vec![map(), var("key"), var("value")], var("value")),
-        "__map_get" => signature(vec![map(), var("key")], var("value")),
-        "__map_contains" => signature(vec![map(), var("key")], Bool),
-        "__map_count" => signature(vec![map()], Int),
-        "__map_union_left" => signature(vec![map(), map()], map()),
-        "__set_empty" => signature(vec![tag("item")], set()),
-        "__set_insert" => signature(vec![set(), var("item")], set()),
-        "__set_contains" => signature(vec![set(), var("item")], Bool),
-        "__set_count" => signature(vec![set()], Int),
-        "str" => match candidate {
-            Some(MagType::Function(params, _)) => signature(params.clone(), string()),
-            _ => vec![],
-        },
-        "strip_margin" => signature(vec![string()], string()),
-        "replace" => signature(vec![string(), string(), string()], string()),
-        "count" => vec![function(vec![items()], Int), function(vec![string()], Int)],
-        "first" => signature(vec![items()], var("item")),
-        "remove_at" => signature(vec![items(), Int], items()),
-        "concat" => vec![
-            function(vec![items(), items()], items()),
-            function(vec![string(), string()], string()),
-        ],
-        "not" => signature(vec![Bool], Bool),
-        "int_mul" => signature(vec![Int, Int], Int),
-        "int_gt" => signature(vec![Int, Int], Bool),
-        "=" => signature(vec![var("value"), var("value")], Bool),
-        "or" => {
-            let mut signatures = signature(vec![var("value"), var("value")], var("value"));
-            if let Some(MagType::Function(params, _)) = candidate {
-                if params.len() == 2 && params[0] == params[1] {
-                    signatures.push(function(params.clone(), params[0].clone()));
-                }
-            }
-            signatures
-        }
-        "host_input" => signature(vec![string(), tag("value")], var("value")),
-        "type_evidence" => signature(vec![tag("value")], TypeDescriptor),
-        "type_schema" => signature(vec![tag("value")], MagType::TypeSchema),
-        "type_constructor" => signature(vec![TypeDescriptor], string()),
-        "adt_constructor_payload" => signature(vec![TypeDescriptor, string()], TypeDescriptor),
-        "type_arguments" | "type_components" => {
-            signature(vec![TypeDescriptor], list(TypeDescriptor))
-        }
-        "list_type" => signature(vec![TypeDescriptor], TypeDescriptor),
-        "descriptor_schema" => signature(vec![TypeDescriptor], MagType::TypeSchema),
-        "type_id" => signature(vec![TypeDescriptor], MagType::SemanticTypeId),
-        "value_type_id" => vec![
-            function(vec![var("value"), tag("value")], MagType::SemanticTypeId),
-            function(vec![var("value"), TypeDescriptor], MagType::SemanticTypeId),
-        ],
-        "value_type_evidence" => signature(vec![var("value"), TypeDescriptor], TypeDescriptor),
-        "canonical" => signature(vec![var("value")], string()),
-        "function_name" => signature(vec![function(vec![var("input")], var("output"))], string()),
-        "conforms" => signature(vec![var("value"), TypeDescriptor], Bool),
-        "fail" => signature(vec![var("value")], MagType::Never),
-        "pack" => signature(vec![var("value")], PackedValue),
-        "packed_empty_record" => signature(vec![PackedValue], Bool),
-        "packed_path_strings" => signature(vec![PackedValue, list(string()), Bool], list(string())),
-        "packed_record_has_only_key" => signature(vec![PackedValue, string()], Bool),
-        "packed_record_has_only_keys" => signature(vec![PackedValue, list(string())], Bool),
-        "packed_field_conforms" => signature(vec![PackedValue, string(), TypeDescriptor], Bool),
-        "descriptor_accepts" | "descriptor_accepts_value" => {
-            signature(vec![TypeDescriptor, TypeDescriptor], Bool)
-        }
-        "descriptor_input_covered_by" | "descriptor_output_covered_by" => {
-            signature(vec![TypeDescriptor, list(TypeDescriptor)], Bool)
-        }
-        "descriptor_input_assignments" => {
-            signature(vec![TypeDescriptor, list(TypeDescriptor)], list(Int))
-        }
-        "descriptor_table" => signature(
-            vec![list(TypeDescriptor)],
-            MagType::Map(Box::new(string()), Box::new(TypeDescriptor)),
-        ),
-        "read" => vec![
-            function(vec![string()], string()),
-            function(vec![string(), var("fallback")], string()),
-        ],
-        "read_json" => signature(vec![string()], JsonValue),
-        "artifact" => signature(vec![var("value")], MagType::Artifact),
-        "keys" => signature(vec![var("named")], list(string())),
-        "get" => signature(vec![JsonValue, string()], JsonValue),
-        "assoc" => signature(vec![var("named"), string(), var("field")], var("named")),
-        "map" => over_items(var("result"), results()),
-        "flat_map" => over_items(results(), results()),
-        "filter" => over_items(Bool, items()),
-        "sort_by" => over_items(string(), items()),
-        "group_by" => over_items(
-            string(),
-            MagType::Map(Box::new(string()), Box::new(items())),
-        ),
-        "indexed_map" => signature(
-            vec![function(vec![Int, var("item")], var("result")), items()],
-            results(),
-        ),
-        "fold" => signature(
-            vec![
-                function(vec![var("state"), var("item")], var("state")),
-                var("state"),
-                items(),
-            ],
-            var("state"),
-        ),
-        _ => vec![],
-    }
-}
-
+/// Whether a declaration can be called like a builtin of its name.
 pub(super) fn collides_with_builtin(env: &Env, name: &str, candidate: &MagType) -> bool {
-    builtin_overload_types(name, Some(candidate))
-        .iter()
-        .any(|builtin| {
-            let bindable = inference_variables(builtin);
-            compatible_with_bindable(env, candidate, builtin, &mut HashMap::new(), &bindable)
-                .is_ok()
-        })
+    let fits = |builtin: &MagType| {
+        let bindable = inference_variables(builtin);
+        compatible_with_bindable(env, candidate, builtin, &mut HashMap::new(), &bindable).is_ok()
+    };
+    match (name, candidate) {
+        ("str", MagType::Function(params, _)) => fits(&MagType::Function(
+            params.clone(),
+            Box::new(MagType::String),
+        )),
+        _ => builtin_types(name).iter().any(fits),
+    }
 }
 
 pub(super) fn builtin_id(env: &Env, name: &str) -> Option<BindingId> {

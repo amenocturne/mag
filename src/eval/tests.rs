@@ -249,3 +249,20 @@ fn a_fold_holds_one_accumulator_and_a_map_every_result() {
     let wrap = env.lookup("wrap").unwrap();
     assert_eq!(held_after("map", &[wrap, items]), 64);
 }
+
+#[test]
+fn every_builtin_of_the_checker_can_be_called() {
+    let env = Env::new();
+    let _fuel = fuel::install(100);
+    for name in crate::checker::builtin_names() {
+        for ty in crate::checker::builtin_types(name) {
+            let MagType::Function(params, _) = ty else {
+                panic!("{name}: {ty}")
+            };
+            let args = vec![Value::Unit; params.len()];
+            if let Err(error) = builtin(&env, name, &args) {
+                assert!(!error.to_string().contains("no builtin"), "{error}");
+            }
+        }
+    }
+}

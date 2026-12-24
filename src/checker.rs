@@ -35,7 +35,9 @@ use crate::types::MagType;
 use ascription::{compile_annotate, compile_ascribe};
 pub(crate) use block::compile_block;
 use branches::{branches_differ, compile_if, compile_match, infer_match};
-pub(crate) use builtins::BUILTIN_NAMES;
+pub(crate) use builtins::builtin_names;
+#[cfg(test)]
+pub(crate) use builtins::builtin_types;
 pub(crate) use call::{check_call, check_resolved_call};
 use call::{compile_call, infer_call};
 use compatible::{common_shape, compatible, compatible_static};

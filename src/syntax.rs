@@ -47,6 +47,12 @@ pub(crate) fn parse_source(
     Parser::new(source, tokens)?.parse_module()
 }
 
+pub(crate) fn parse_type(text: &str) -> Result<authored::Type, MagError> {
+    let source = SourceSnapshot::named("<type>", text);
+    let tokens = Lexer::new(&source).tokenize()?;
+    Parser::new(&source, tokens)?.parse_type()
+}
+
 struct Parser<'a> {
     source: &'a SourceSnapshot,
     /// The same source, for the forms the checker may report errors about.
