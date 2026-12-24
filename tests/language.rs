@@ -2506,3 +2506,22 @@ fn a_quoted_type_name_with_a_dot_is_not_a_type_of_another_module() {
     .to_string();
     assert!(error.contains("expected pkg:A.C, got pkg.A.C"), "{error}");
 }
+
+#[test]
+fn a_generic_call_inside_its_own_argument_has_type_arguments_of_its_own() {
+    let root = workspace("generic-call-in-its-own-argument");
+    let wrap = "let wrap<T>: fn(T) -> List<T> = |value| => [value]\n";
+    assert_eq!(
+        compile(&format!("{wrap}artifact(wrap(wrap(3)))"), &root).unwrap(),
+        json!([[3]])
+    );
+
+    let error = compile(
+        "let head<Item>: fn(List<Item>) -> Item = |items| => first(items)\nartifact(head(3))",
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("expected (List Item), got Int"), "{error}");
+    assert!(!error.contains('\0'), "{error}");
+}

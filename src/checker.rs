@@ -10,6 +10,7 @@ use crate::error::MagError;
 use crate::types::MagType;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
 use std::sync::Arc;
 
 thread_local! {
@@ -2542,7 +2543,7 @@ fn compile_block_in(
                 let candidates = visible_candidates(env, outer, &current, source);
                 match candidates.as_slice() {
                     [candidate] if !candidate.generic_binders.is_empty() => {
-                        Ok(instantiate_candidate(candidate).0)
+                        Ok(instantiate_candidate(candidate, &Instance::fresh()).0)
                     }
                     _ => infer(env, &types, initializer),
                 }
@@ -2906,7 +2907,8 @@ fn compile_symbol(
     let mut matches = candidates
         .iter()
         .filter_map(|candidate| {
-            let (candidate_type, mut bindable) = instantiate_candidate(candidate);
+            let (candidate_type, mut bindable) =
+                instantiate_candidate(candidate, &Instance::fresh());
             let resolved = if let Some(expected) = expected {
                 bindable.extend(internal_type_variables(expected));
                 let mut substitution = HashMap::new();
@@ -3855,6 +3857,7 @@ fn compile_type_tag(
 #[derive(Clone)]
 struct CallCandidateRejection {
     candidate: CheckedCandidate,
+    instance: Instance,
     value_arity: usize,
     explicit_type_arity: Option<usize>,
     checked_arguments: usize,
@@ -4009,6 +4012,7 @@ fn render_call_rejections(name: &str, mut rejections: Vec<CallCandidateRejection
                 format!("result expected {expected}, got {actual}: {error}")
             }
         };
+        let reason = rejection.instance.name_variables(candidate, &reason);
         lines.push(format!("- {signature} [{arities}]: {reason}"));
     }
     MagError::Type(lines.join("\n"))
@@ -4063,27 +4067,35 @@ fn compile_overloaded_call(
     let mut matches = Vec::new();
     let mut rejections = Vec::new();
     for (declaration_order, candidate) in candidates.iter().enumerate() {
+        let instance = Instance::fresh();
         let reject = |checked_arguments, reason| CallCandidateRejection {
             candidate: candidate.clone(),
+            instance,
             value_arity: expressions.len(),
             explicit_type_arity: explicit_type_args.map(<[TypeArgument]>::len),
             checked_arguments,
             reason,
             declaration_order,
         };
-        let (candidate_type, bindable, holes, type_bindings) =
-            match instantiate_call_candidate(env, scopes, name, candidate, explicit_type_args) {
-                Ok(instantiated) => instantiated,
-                Err(error) => {
-                    rejections.push(reject(
-                        0,
-                        CallRejectionReason::TypeArguments {
-                            error: error.to_string(),
-                        },
-                    ));
-                    continue;
-                }
-            };
+        let (candidate_type, bindable, holes, type_bindings) = match instantiate_call_candidate(
+            env,
+            scopes,
+            name,
+            candidate,
+            explicit_type_args,
+            &instance,
+        ) {
+            Ok(instantiated) => instantiated,
+            Err(error) => {
+                rejections.push(reject(
+                    0,
+                    CallRejectionReason::TypeArguments {
+                        error: error.to_string(),
+                    },
+                ));
+                continue;
+            }
+        };
         let MagType::Function(params, result) = &candidate_type else {
             rejections.push(reject(
                 0,
@@ -4184,7 +4196,7 @@ fn compile_overloaded_call(
         }
         if let Err(error) = validate_equality_requirements(
             env,
-            &instantiated_equality_requirements(env, candidate),
+            &instantiated_equality_requirements(env, candidate, &instance),
             &substitution,
         ) {
             rejections.push(reject(
@@ -5081,18 +5093,52 @@ fn contains_union(ty: &MagType) -> bool {
     }
 }
 
-fn instantiated_equality_requirements(env: &Env, candidate: &CheckedCandidate) -> Vec<MagType> {
-    let substitutions = candidate
-        .generic_binders
-        .iter()
-        .enumerate()
-        .map(|(index, binder)| {
-            (
-                binder.clone(),
-                MagType::Var(format!("\0binding{}.{index}", candidate.id.0)),
-            )
-        })
-        .collect::<HashMap<_, _>>();
+/// One use of a generic binding. Its type parameters become inference variables
+/// of that use alone, so a call inside an argument of the same function never
+/// shares a variable with the call around it.
+#[derive(Clone, Copy)]
+struct Instance(u64);
+
+impl Instance {
+    fn fresh() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn variable(&self, index: usize) -> String {
+        // The closing dot keeps one name from being a prefix of another.
+        format!("\0use{}.{index}.", self.0)
+    }
+
+    /// The type parameters of `candidate` paired with this use's variables.
+    fn substitution(&self, candidate: &CheckedCandidate) -> HashMap<String, MagType> {
+        candidate
+            .generic_binders
+            .iter()
+            .enumerate()
+            .map(|(index, binder)| (binder.clone(), MagType::Var(self.variable(index))))
+            .collect()
+    }
+
+    /// Writes this use's variables under the names their parameters have in
+    /// the declaration.
+    fn name_variables(&self, candidate: &CheckedCandidate, message: &str) -> String {
+        candidate
+            .generic_binders
+            .iter()
+            .enumerate()
+            .fold(message.to_owned(), |message, (index, binder)| {
+                message.replace(&self.variable(index), binder)
+            })
+    }
+}
+
+fn instantiated_equality_requirements(
+    env: &Env,
+    candidate: &CheckedCandidate,
+    instance: &Instance,
+) -> Vec<MagType> {
+    let substitutions = instance.substitution(candidate);
     let mut requirements = env.equality_requirements(candidate.id);
     if requirements.is_empty() {
         if let Ok(Value::Fn(function)) = env.ready_binding(candidate.id) {
@@ -5124,20 +5170,11 @@ fn instantiate_call_candidate(
     name: &str,
     candidate: &CheckedCandidate,
     explicit_type_args: Option<&[TypeArgument]>,
+    instance: &Instance,
 ) -> Result<InstantiatedCallCandidate, MagError> {
     let Some(arguments) = explicit_type_args else {
-        let (ty, bindable) = instantiate_candidate(candidate);
-        let bindings = candidate
-            .generic_binders
-            .iter()
-            .enumerate()
-            .map(|(index, binder)| {
-                (
-                    binder.clone(),
-                    MagType::Var(format!("\0binding{}.{index}", candidate.id.0)),
-                )
-            })
-            .collect();
+        let (ty, bindable) = instantiate_candidate(candidate, instance);
+        let bindings = instance.substitution(candidate).into_iter().collect();
         return Ok((ty, bindable, Vec::new(), bindings));
     };
     if arguments.len() != candidate.generic_binders.len() {
@@ -5154,7 +5191,7 @@ fn instantiate_call_candidate(
         let ty = match argument {
             TypeArgument::Explicit(ty) => parse_checked_type(env, scopes, ty)?,
             TypeArgument::Infer => {
-                let variable = format!("\0binding{}.{}", candidate.id.0, index);
+                let variable = instance.variable(index);
                 bindable.insert(variable.clone());
                 holes.push((index, binder.clone(), variable.clone()));
                 MagType::Var(variable)
@@ -5197,18 +5234,11 @@ fn validate_inferred_holes(
     }
 }
 
-fn instantiate_candidate(candidate: &CheckedCandidate) -> (MagType, HashSet<String>) {
-    let substitutions = candidate
-        .generic_binders
-        .iter()
-        .enumerate()
-        .map(|(index, binder)| {
-            (
-                binder.clone(),
-                MagType::Var(format!("\0binding{}.{index}", candidate.id.0)),
-            )
-        })
-        .collect::<HashMap<_, _>>();
+fn instantiate_candidate(
+    candidate: &CheckedCandidate,
+    instance: &Instance,
+) -> (MagType, HashSet<String>) {
+    let substitutions = instance.substitution(candidate);
     let bindable = substitutions
         .values()
         .filter_map(|ty| match ty {
