@@ -568,8 +568,9 @@ fn resolve(
                 .zip(args.iter().cloned())
                 .collect();
             let concrete = match decl.body {
-                crate::ast::TypeDeclBody::Fields(crate::ast::FieldTypes {
-                    types: fields, ..
+                crate::checked::TypeDeclBody::Fields(crate::checked::FieldTypes {
+                    types: fields,
+                    ..
                 }) => ConcreteType::Named {
                     name: name.clone(),
                     arguments,
@@ -589,12 +590,12 @@ fn resolve(
                             .collect::<Result<_, MagError>>()?,
                     },
                 },
-                crate::ast::TypeDeclBody::TransparentAlias(body) => resolve(
+                crate::checked::TypeDeclBody::TransparentAlias(body) => resolve(
                     env,
                     &crate::checker::substitute(&body, &substitutions),
                     resolving,
                 )?,
-                crate::ast::TypeDeclBody::Alias(body) => ConcreteType::Named {
+                crate::checked::TypeDeclBody::Alias(body) => ConcreteType::Named {
                     name: name.clone(),
                     arguments,
                     body: ConcreteNamedBody::Alias {
@@ -605,7 +606,7 @@ fn resolve(
                         )?),
                     },
                 },
-                crate::ast::TypeDeclBody::Adt(mut constructors) => {
+                crate::checked::TypeDeclBody::Adt(mut constructors) => {
                     constructors.sort_by(|left, right| left.id.name.cmp(&right.id.name));
                     ConcreteType::Adt {
                         name: name.clone(),
@@ -628,7 +629,7 @@ fn resolve(
                             .collect::<Result<Vec<_>, MagError>>()?,
                     }
                 }
-                crate::ast::TypeDeclBody::Native => {
+                crate::checked::TypeDeclBody::Native => {
                     return Err(MagError::Type(format!(
                         "native type {} did not lower to its concrete representation",
                         decl.name
@@ -719,7 +720,7 @@ fn join(types: &[MagType]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{TypeDecl, Value};
+    use crate::checked::{TypeDecl, Value};
 
     fn env_with_types() -> Env {
         let mut env = Env::new();
@@ -733,7 +734,9 @@ mod tests {
                 Value::TypeDecl(TypeDecl {
                     name: format!("main.{local}"),
                     params: vec![],
-                    body: crate::ast::TypeDeclBody::Fields(crate::ast::FieldTypes::sorted(fields)),
+                    body: crate::checked::TypeDeclBody::Fields(crate::checked::FieldTypes::sorted(
+                        fields,
+                    )),
                 }),
             );
         }

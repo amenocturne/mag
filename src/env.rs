@@ -1,4 +1,4 @@
-use crate::ast::{
+use crate::checked::{
     BindingId, BindingSlot, CheckedExpr, FnValue, FrameId, Scope, ScopeFrame, TypeDecl, Value,
 };
 use crate::error::MagError;
@@ -352,7 +352,7 @@ impl Env {
                 Value::TypeDecl(TypeDecl {
                     name: format!("core.{name}"),
                     params: params.into_iter().map(str::to_owned).collect(),
-                    body: crate::ast::TypeDeclBody::Native,
+                    body: crate::checked::TypeDeclBody::Native,
                 }),
             );
         }
@@ -1331,7 +1331,7 @@ mod frame_arena_tests {
         super::Value::TypeDecl(super::TypeDecl {
             name: name.into(),
             params: vec![],
-            body: crate::ast::TypeDeclBody::Alias(crate::types::MagType::Int),
+            body: crate::checked::TypeDeclBody::Alias(crate::types::MagType::Int),
         })
     }
 
@@ -1366,13 +1366,13 @@ mod frame_arena_tests {
             params: vec![],
             param_types: vec![],
             return_type: crate::types::MagType::Unit,
-            checked: Arc::new(crate::ast::CheckedFn {
+            checked: Arc::new(crate::checked::CheckedFn {
                 name: None,
                 type_params: vec![],
                 equality_params: vec![],
                 params: vec![],
                 result: crate::types::MagType::Unit,
-                body: Arc::new(crate::ast::CheckedBlock {
+                body: Arc::new(crate::checked::CheckedBlock {
                     frame_layout: vec![],
                     bindings: vec![],
                     expressions: vec![],

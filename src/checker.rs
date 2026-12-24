@@ -1,9 +1,9 @@
-use crate::ast::{
-    BindingId, CheckedBinding, CheckedBlock, CheckedExpr, CheckedExprKind, CheckedFn,
-    CheckedMatchArm, CheckedParam, ConstructorDecl, ConstructorDeclarationId, TypeDeclBody, Value,
-};
 use crate::authored::{
     BlockItem, ConstructorArguments, Expr, Function, NamePath, Type, TypeArgument,
+};
+use crate::checked::{
+    BindingId, CheckedBinding, CheckedBlock, CheckedExpr, CheckedExprKind, CheckedFn,
+    CheckedMatchArm, CheckedParam, ConstructorDecl, ConstructorDeclarationId, TypeDeclBody, Value,
 };
 use crate::env::Env;
 use crate::error::MagError;
@@ -165,7 +165,7 @@ fn infer_fn_signature_scoped(
 
 pub fn check_call(
     env: &Env,
-    function: &crate::ast::FnValue,
+    function: &crate::checked::FnValue,
     args: &[Value],
 ) -> Result<(MagType, HashMap<String, MagType>), MagError> {
     if function.param_types.len() != args.len() {
@@ -208,7 +208,7 @@ pub fn check_call(
 
 pub fn check_resolved_call(
     env: &Env,
-    function: &crate::ast::FnValue,
+    function: &crate::checked::FnValue,
     resolved: &MagType,
     explicit_bindings: &BTreeMap<String, MagType>,
 ) -> Result<(MagType, HashMap<String, MagType>), MagError> {
@@ -1166,7 +1166,7 @@ fn equality_admissible_in(
                 .zip(arguments.iter().cloned())
                 .collect::<HashMap<_, _>>();
             let result = match declaration.body {
-                TypeDeclBody::Fields(crate::ast::FieldTypes { types: fields, .. }) => {
+                TypeDeclBody::Fields(crate::checked::FieldTypes { types: fields, .. }) => {
                     fields.values().try_for_each(|field| {
                         equality_admissible_in(
                             env,
@@ -5022,7 +5022,7 @@ pub(crate) fn resolve_type(
 /// other nominal declaration stand for themselves.
 pub(crate) fn declared_type_identity(
     env: &Env,
-    declaration: &crate::ast::TypeDecl,
+    declaration: &crate::checked::TypeDecl,
 ) -> Result<MagType, MagError> {
     let arguments = (0..declaration.params.len())
         .map(|index| MagType::Var(format!("${index}")))
@@ -5367,7 +5367,7 @@ pub(crate) fn named_field_types(env: &Env, ty: &MagType) -> Option<BTreeMap<Stri
             .zip(args.iter().cloned())
             .collect();
         match decl.body {
-            TypeDeclBody::Fields(crate::ast::FieldTypes { types: fields, .. }) => Some(
+            TypeDeclBody::Fields(crate::checked::FieldTypes { types: fields, .. }) => Some(
                 fields
                     .iter()
                     .map(|(name, ty)| (name.clone(), substitute(ty, &substitutions)))

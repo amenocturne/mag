@@ -1,8 +1,8 @@
-use crate::ast::{
+use crate::authored::{Form, Module, TypeDeclaration, TypeDeclarationBody};
+use crate::checked::{
     BindingId, CheckedBlock, CheckedExpr, CheckedExprKind, ConstructorDecl,
     ConstructorDeclarationId, FnValue, FrameId, TypeDecl, TypeDeclBody, Value,
 };
-use crate::authored::{Form, Module, TypeDeclaration, TypeDeclarationBody};
 use crate::env::{BindingForce, BindingHandle, Env};
 use crate::error::MagError;
 use crate::profile::Phase;
@@ -257,7 +257,7 @@ fn eval_type_declaration(env: &mut Env, authored: &TypeDeclaration) -> Result<Va
     let vars = authored.params.iter().cloned().collect();
     let qualified = env.qualify(&authored.name);
     let body = match &authored.body {
-        TypeDeclarationBody::Fields(fields) => TypeDeclBody::Fields(crate::ast::FieldTypes {
+        TypeDeclarationBody::Fields(fields) => TypeDeclBody::Fields(crate::checked::FieldTypes {
             types: crate::checker::resolve_field_types(env, fields, &vars)?,
             declared_order: fields.iter().map(|(name, _)| name.clone()).collect(),
         }),
@@ -330,7 +330,7 @@ fn eval_checked_block(env: &mut Env, block: &CheckedBlock) -> Result<Value, MagE
     Ok(result)
 }
 
-fn force_binding(env: &mut Env, id: crate::ast::BindingId) -> Result<Value, MagError> {
+fn force_binding(env: &mut Env, id: crate::checked::BindingId) -> Result<Value, MagError> {
     let handle = env.binding_handle(id)?;
     let _force = match enter_force(env, &handle) {
         Ok(force) => force,
@@ -677,22 +677,24 @@ fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError
                 .zip(args.iter().cloned())
                 .collect();
             match decl.body {
-                TypeDeclBody::Fields(crate::ast::FieldTypes { types: fields, .. }) => match value {
-                    Value::Fields(map) => {
-                        map.len() == fields.len()
-                            && fields.iter().all(|(key, field)| {
-                                map.get(key).is_some_and(|value| {
-                                    validate_value(
-                                        env,
-                                        value,
-                                        &crate::checker::substitute(field, &substitutions),
-                                    )
-                                    .is_ok()
+                TypeDeclBody::Fields(crate::checked::FieldTypes { types: fields, .. }) => {
+                    match value {
+                        Value::Fields(map) => {
+                            map.len() == fields.len()
+                                && fields.iter().all(|(key, field)| {
+                                    map.get(key).is_some_and(|value| {
+                                        validate_value(
+                                            env,
+                                            value,
+                                            &crate::checker::substitute(field, &substitutions),
+                                        )
+                                        .is_ok()
+                                    })
                                 })
-                            })
+                        }
+                        _ => false,
                     }
-                    _ => false,
-                },
+                }
                 TypeDeclBody::TransparentAlias(body) | TypeDeclBody::Alias(body) => validate_value(
                     env,
                     value,

@@ -1,5 +1,5 @@
-pub mod ast;
 pub(crate) mod authored;
+pub mod checked;
 mod checker;
 pub mod diagnostic;
 pub mod env;
@@ -15,7 +15,7 @@ pub mod schema;
 mod syntax;
 pub mod types;
 
-use ast::Value;
+use checked::Value;
 use env::Env;
 use error::MagError;
 use profile::{CompileProfiler, Phase};

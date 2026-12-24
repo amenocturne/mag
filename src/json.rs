@@ -1,4 +1,4 @@
-use crate::ast::Value;
+use crate::checked::Value;
 use crate::checker::substitute;
 use crate::env::Env;
 use crate::error::MagError;
@@ -624,8 +624,9 @@ fn decode_typed_value(
                 .zip(args.iter().cloned())
                 .collect();
             match decl.body {
-                crate::ast::TypeDeclBody::Fields(crate::ast::FieldTypes {
-                    types: fields, ..
+                crate::checked::TypeDeclBody::Fields(crate::checked::FieldTypes {
+                    types: fields,
+                    ..
                 }) => Value::Typed(
                     std::sync::Arc::new(decode_field_values(
                         env,
@@ -639,8 +640,8 @@ fn decode_typed_value(
                     )?),
                     ty.clone(),
                 ),
-                crate::ast::TypeDeclBody::TransparentAlias(body)
-                | crate::ast::TypeDeclBody::Alias(body) => Value::Typed(
+                crate::checked::TypeDeclBody::TransparentAlias(body)
+                | crate::checked::TypeDeclBody::Alias(body) => Value::Typed(
                     std::sync::Arc::new(decode_typed_value(
                         env,
                         value,
@@ -649,7 +650,7 @@ fn decode_typed_value(
                     )?),
                     ty.clone(),
                 ),
-                crate::ast::TypeDeclBody::Adt(constructors) => {
+                crate::checked::TypeDeclBody::Adt(constructors) => {
                     let object = value
                         .as_object()
                         .ok_or_else(|| MagError::Type(format!("expected ADT envelope for {ty}")))?;
@@ -687,7 +688,7 @@ fn decode_typed_value(
                         )?),
                     }
                 }
-                crate::ast::TypeDeclBody::Native => {
+                crate::checked::TypeDeclBody::Native => {
                     return Err(MagError::Type(format!(
                         "native type {name} cannot be decoded as a nominal value"
                     )))
@@ -823,10 +824,12 @@ mod tests {
         let mut env = Env::new();
         env.define(
             name,
-            Value::TypeDecl(crate::ast::TypeDecl {
+            Value::TypeDecl(crate::checked::TypeDecl {
                 name: format!("main.{name}"),
                 params: vec![],
-                body: crate::ast::TypeDeclBody::Fields(crate::ast::FieldTypes::sorted(fields)),
+                body: crate::checked::TypeDeclBody::Fields(crate::checked::FieldTypes::sorted(
+                    fields,
+                )),
             }),
         );
         env

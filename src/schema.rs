@@ -1804,10 +1804,13 @@ mod tests {
         let mut env = Env::new();
         env.define(
             "main.Node",
-            crate::ast::Value::TypeDecl(crate::ast::TypeDecl {
+            crate::checked::Value::TypeDecl(crate::checked::TypeDecl {
                 name: "main.Node".into(),
                 params: vec![],
-                body: crate::ast::TypeDeclBody::Alias(MagType::Named("main.Node".into(), vec![])),
+                body: crate::checked::TypeDeclBody::Alias(MagType::Named(
+                    "main.Node".into(),
+                    vec![],
+                )),
             }),
         );
         let error = TypeSchema::reify(&env, &MagType::Named("main.Node".into(), vec![]))

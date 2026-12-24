@@ -1,3 +1,6 @@
+//! What the checker produces and the evaluator runs: checked code, type
+//! declarations and values. The syntax tree is in `authored.rs`.
+
 use crate::types::MagType;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
