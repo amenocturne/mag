@@ -5164,6 +5164,12 @@ fn compile_builtin_call(
         };
         args.push(compile_expr(env, scopes, expression, field.as_ref())?);
     }
+    if let ("=" | "or" | "concat", [left, right]) = (name, args.as_mut_slice()) {
+        if let Ok(common) = common_type(env, &left.ty, &right.ty) {
+            settle(env, left, &common);
+            settle(env, right, &common);
+        }
+    }
     let result = infer_builtin(env, name, expressions, |index| {
         args.get(index)
             .map(|argument| argument.ty.clone())

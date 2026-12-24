@@ -3036,3 +3036,22 @@ artifact {
         json!({"branches": true, "arms": true, "elements": true, "ascribed": true, "inline": true})
     );
 }
+
+#[test]
+fn the_operands_of_a_builtin_settle_each_others_type_arguments() {
+    let root = workspace("open-type-arguments-of-operands");
+    let artifact = compile(
+        r#"
+type Maybe<T> = None | Some(T)
+let none<T>: fn() -> Maybe<T> = | | => Maybe<T>.None
+let empty = Maybe<Int>.None
+artifact {
+  equal: ((=)(empty, none()), (=)(none(), empty)),
+  joined: (=)(concat([empty], [none()]), [empty, empty]),
+}
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!({"equal": [true, true], "joined": true}));
+}
