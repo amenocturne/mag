@@ -489,6 +489,18 @@ fn common_type(env: &Env, left: &MagType, right: &MagType) -> Result<MagType, St
     covered(left, right).or_else(|error| covered(right, left).map_err(|_| error))
 }
 
+/// Gives a value the type it has together with others, such as the branch of an
+/// `if`. The type arguments the value left open are part of what it evaluates to.
+fn settle(env: &Env, value: &mut CheckedExpr, ty: &MagType) {
+    if internal_type_variables(&value.ty).is_empty() {
+        return;
+    }
+    let mut substitution = HashMap::new();
+    if compatible_static(env, &value.ty, ty, &mut substitution).is_ok() {
+        resolve_checked_types(value, &substitution);
+    }
+}
+
 /// Whether a type leaves something for its context to say: an undetermined
 /// type argument, or the element type of an empty list.
 fn leaves_type_open(ty: &MagType) -> bool {
@@ -3288,6 +3300,11 @@ fn compile_vector(
         }
         checked_items.push(value);
     }
+    if let Some(ty) = &item_type {
+        for item in &mut checked_items {
+            settle(env, item, ty);
+        }
+    }
     let ty = item_type
         .map(|item| MagType::List(Box::new(item)))
         .unwrap_or(MagType::EmptyList);
@@ -3686,8 +3703,12 @@ fn compile_match(
         });
     }
     ensure_adt_exhaustive(&constructors, &seen)?;
+    let result = result.unwrap_or(MagType::Unit);
+    for arm in &mut arms {
+        settle(env, &mut arm.body, &result);
+    }
     Ok(checked(
-        result.unwrap_or(MagType::Unit),
+        result,
         CheckedExprKind::Match {
             value: Box::new(value),
             arms,
@@ -3913,8 +3934,8 @@ fn compile_if(
     expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
     let condition = compile_expr(env, scopes, condition, Some(&MagType::Bool))?;
-    let then_branch = compile_expr(env, scopes, then_expression, expected)?;
-    let else_branch = compile_expr(env, scopes, else_expression, expected)?;
+    let mut then_branch = compile_expr(env, scopes, then_expression, expected)?;
+    let mut else_branch = compile_expr(env, scopes, else_expression, expected)?;
     let ty = if then_branch.ty == MagType::Never {
         else_branch.ty.clone()
     } else if else_branch.ty == MagType::Never {
@@ -3927,6 +3948,8 @@ fn compile_if(
             ))
         })?
     };
+    settle(env, &mut then_branch, &ty);
+    settle(env, &mut else_branch, &ty);
     Ok(checked(
         ty,
         CheckedExprKind::If {
@@ -3960,7 +3983,7 @@ fn compile_ascribe(
         Expr::Lambda(_) => Some(underlying.as_ref().unwrap_or(&target)),
         _ => None,
     };
-    let value = match source {
+    let mut value = match source {
         Expr::Fields(fields) => compile_map(env, scopes, fields, Some(&target))?,
         Expr::Vector(values) if matches!(target, MagType::Product(_)) => {
             compile_vector(env, scopes, values, Some(&target))?
@@ -4026,6 +4049,7 @@ fn compile_ascribe(
             value.ty
         )));
     }
+    settle(env, &mut value, &target);
     Ok(checked(
         target.clone(),
         CheckedExprKind::Ascribe {

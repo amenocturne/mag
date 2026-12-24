@@ -3007,3 +3007,32 @@ artifact {
         json!({"box": "1", "bag": ["1", "2"], "bind": "1"})
     );
 }
+
+#[test]
+fn a_value_takes_the_type_arguments_it_left_open_from_its_neighbours() {
+    let root = workspace("open-type-arguments-of-neighbours");
+    let artifact = compile(
+        r#"
+type Maybe<T> = None | Some(T)
+let none<T>: fn() -> Maybe<T> = | | => Maybe<T>.None
+let empty = Maybe<Int>.None
+let branches = map(|n| => if true then none() else Maybe.Some(n), [1])
+let arms = map(|m| => match m { case None => none(), case Some(n) => Maybe.Some(n) }, [empty])
+let elements = map(|n| => [none(), Maybe.Some(n)], [1])
+let ascribed = (none(), 1): (Maybe<Int>, Int)
+artifact {
+  branches: (=)(branches, [empty]),
+  arms: (=)(arms, [empty]),
+  elements: (=)(elements, [[empty, Maybe.Some(1)]]),
+  ascribed: (=)(ascribed, (empty, 1)),
+  inline: (=)(if true then none() else Maybe.Some(1), empty),
+}
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"branches": true, "arms": true, "elements": true, "ascribed": true, "inline": true})
+    );
+}
