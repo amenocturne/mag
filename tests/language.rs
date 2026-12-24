@@ -2981,3 +2981,29 @@ fn a_mistake_in_a_lambda_body_is_not_blamed_on_the_context() {
         assert!(error.contains(message), "{source}: {error}");
     }
 }
+
+#[test]
+fn arguments_that_are_not_lambdas_select_among_generic_overloads() {
+    let root = workspace("lambda-generic-overloads");
+    let artifact = compile(
+        r#"
+type Box<T> {value: T}
+type Bag<T> {values: List<T>}
+let over<A, B>: fn(fn(A) -> B, Box<A>) -> B = |f, box| => f(box.value)
+let over<A, B>: fn(fn(A) -> B, Bag<A>) -> List<B> = |f, bag| => map(f, bag.values)
+let bind<A, B>: fn(A, fn(A) -> B) -> B = |value, f| => f(value)
+let bind<A, B>: fn(List<A>, fn(A) -> List<B>) -> List<B> = |values, f| => flat_map(f, values)
+artifact {
+  box: over(|n| => str(n), Box<Int> {value: 1}),
+  bag: over(|n| => str(n), Bag<Int> {values: [1, 2]}),
+  bind: bind(1, |n| => str(n)),
+}
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"box": "1", "bag": ["1", "2"], "bind": "1"})
+    );
+}

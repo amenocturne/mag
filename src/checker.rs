@@ -4746,6 +4746,28 @@ impl CallSite<'_> {
         Ok(())
     }
 
+    /// Whether an argument that waits for more type arguments can fit at all. One
+    /// whose type is known may be of another type than its parameter whatever
+    /// the type arguments are: `1` is no `List<A>`.
+    fn may_fit_later(
+        &self,
+        failure: &CallArgumentFailure,
+        substitution: &HashMap<String, MagType>,
+    ) -> bool {
+        let (env, _) = self.context;
+        let parameter = substitute_fully(&self.params[failure.index], substitution);
+        failure.actual.as_ref().is_none_or(|actual| {
+            compatible_with_bindable(
+                env,
+                actual,
+                &parameter,
+                &mut substitution.clone(),
+                &self.bindable,
+            )
+            .is_ok()
+        })
+    }
+
     fn parameter_name(&self, index: usize) -> Option<String> {
         self.parameter_names
             .and_then(|names| names.get(index))
@@ -4884,6 +4906,10 @@ impl CallAttempt<'_> {
         let mut substitution = call.substitution.clone();
         let arguments = self.site.expressions.iter().zip(&self.site.params);
         self.site.expect_result(&mut substitution)
+            && call
+                .waiting
+                .iter()
+                .all(|(_, _, failure)| self.site.may_fit_later(failure, &substitution))
             && arguments
                 .filter_map(|(expression, parameter)| match expression {
                     Expr::Lambda(lambda) => {
