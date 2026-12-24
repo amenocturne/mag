@@ -3284,6 +3284,15 @@ artifact {{
 }
 
 #[test]
+fn a_call_of_a_returned_function_says_the_type_arguments_of_both_calls() {
+    let root = workspace("returned-function");
+    let source = format!(
+        "{OPEN_VALUES}let word: Maybe<String> = later(1)(2)\nlet number: fn() -> Maybe<Int> = | | => later(1)(2)\nartifact([(=)(word, none<String>()), (=)(number(), none<Int>())])"
+    );
+    assert_eq!(compile(&source, &root).unwrap(), json!([true, true]));
+}
+
+#[test]
 fn the_name_of_a_type_parameter_does_not_matter() {
     let root = workspace("type-parameter-names");
     // The functions that are called name theirs `T` too.

@@ -17,7 +17,7 @@ use super::overload::compile_overloaded_call;
 use super::resolve::resolve_type;
 use super::values::value_type;
 use super::variables::{inference_variables, substitute_fully, type_variables, Instance};
-use super::{checked, compile_expr, infer, InferError};
+use super::{checked, compile_expr, infer, resolve_checked_types, InferError};
 use crate::authored::{Expr, TypeArgument};
 use crate::checked::{CheckedExpr, CheckedExprKind, Value};
 use crate::env::Env;
@@ -341,7 +341,7 @@ pub(super) fn compile_call(
     if let Expr::Lambda(lambda) = callee_expression {
         return compile_lambda_call(env, scopes, lambda, expressions, expected);
     }
-    let callee = compile_expr(env, scopes, callee_expression, None)?;
+    let mut callee = compile_expr(env, scopes, callee_expression, None)?;
     let MagType::Function(params, result) = &callee.ty else {
         return Err(MagError::Type(format!("cannot call {}", callee.ty)));
     };
@@ -366,6 +366,11 @@ pub(super) fn compile_call(
         constrain_result(env, &result, expected, &mut substitution, &bindable)?;
     }
     let result = result.substitute(&substitution);
+    // The function may be the result of a call that left its type arguments open.
+    resolve_checked_types(&mut callee, &substitution);
+    for argument in &mut args {
+        resolve_checked_types(argument, &substitution);
+    }
     Ok(checked(
         result,
         CheckedExprKind::Call {
