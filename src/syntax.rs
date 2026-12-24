@@ -1207,11 +1207,11 @@ impl<'a> Parser<'a> {
         while self.sequence_continues(Closer::Punct(')'), "parenthesized expression")? {
             items.push(self.parse_expr(None)?);
         }
+        // An expected type is checked where the tuple is used, an ascription only
+        // when the program runs.
         let target = match expected {
-            Some(authored::Type::Product(types)) if types.len() == items.len() => {
-                Some(authored::Type::Product(types.clone()))
-            }
-            _ => items
+            Some(_) => None,
+            None => items
                 .iter()
                 .map(obvious_expr_type)
                 .collect::<Option<Vec<_>>>()

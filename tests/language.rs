@@ -3154,3 +3154,28 @@ artifact {show: show(2), named: named, times: times(4)}
     .unwrap();
     assert_eq!(artifact, json!({"show": "4", "named": "3", "times": 12}));
 }
+
+#[test]
+fn a_tuple_is_checked_against_the_type_expected_of_it() {
+    let root = workspace("expected-tuple");
+    // Nothing calls these functions, so only the checker can see the mistake.
+    for source in [
+        "let f: fn() -> (String, Int) = | | => (\"a\", true)\nartifact(1)",
+        "let f: fn() -> (Int, Int) = | | => if true then (1, 2) else (1, \"b\")\nartifact(1)",
+    ] {
+        let error = compile(source, &root).unwrap_err().to_string();
+        assert!(error.contains("type error"), "{source}: {error}");
+    }
+
+    let artifact = compile(
+        r#"
+type Maybe<T> = None | Some(T)
+let ap<A, B>: fn(fn(A) -> B, A) -> B = |f, value| => f(value)
+let pair: (Maybe<Int>, Maybe<Int>) = (Maybe.None, ap(|n| => Maybe.None, 1))
+artifact((=)(pair, (Maybe<Int>.None, Maybe<Int>.None)))
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!(true));
+}
