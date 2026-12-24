@@ -5277,7 +5277,7 @@ fn compile_collection_builtin(
             got: expressions.len(),
         });
     }
-    let collection = compile_expr(env, scopes, &expressions[1], None)?;
+    let mut collection = compile_expr(env, scopes, &expressions[1], None)?;
     let MagType::List(item) = &collection.ty else {
         return Err(MagError::Type(format!("{name} expects List")));
     };
@@ -5314,9 +5314,12 @@ fn compile_collection_builtin(
                 _ => error,
             }
         })?;
-    let MagType::Function(_, result) = &callback.ty else {
+    let MagType::Function(params, result) = &callback.ty else {
         unreachable!("callback expectation guarantees a function")
     };
+    if let Some(item) = params.last() {
+        settle(env, &mut collection, &MagType::List(Box::new(item.clone())));
+    }
     let output = match name {
         "filter" | "sort_by" => collection.ty.clone(),
         "group_by" => MagType::Map(Box::new(MagType::String), Box::new(collection.ty.clone())),
@@ -5367,7 +5370,7 @@ fn compile_fold_builtin(
             init = compile_expr(env, scopes, &expressions[1], Some(&state)).unwrap_or(init);
         }
     }
-    let collection = compile_expr(env, scopes, &expressions[2], None)?;
+    let mut collection = compile_expr(env, scopes, &expressions[2], None)?;
     let MagType::List(item) = &collection.ty else {
         return Err(MagError::Type("fold expects List".into()));
     };
@@ -5376,6 +5379,12 @@ fn compile_fold_builtin(
         Box::new(init.ty.clone()),
     );
     let callback = compile_expr(env, scopes, &expressions[0], Some(&callback_expected))?;
+    if let MagType::Function(params, _) = &callback.ty {
+        if let [state, item] = params.as_slice() {
+            settle(env, &mut init, state);
+            settle(env, &mut collection, &MagType::List(Box::new(item.clone())));
+        }
+    }
     let output = init.ty.clone();
     let callee_type = MagType::Function(
         vec![callback.ty.clone(), init.ty.clone(), collection.ty.clone()],

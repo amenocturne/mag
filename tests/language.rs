@@ -3060,12 +3060,16 @@ let empty = Maybe<Int>.None
 artifact {
   equal: ((=)(empty, none()), (=)(none(), empty)),
   joined: (=)(concat([empty], [none()]), [empty, empty]),
+  mapped: map((|m| => (=)(m, empty)): fn(Maybe<Int>) -> Bool, [none()]),
 }
         "#,
         &root,
     )
     .unwrap();
-    assert_eq!(artifact, json!({"equal": [true, true], "joined": true}));
+    assert_eq!(
+        artifact,
+        json!({"equal": [true, true], "joined": true, "mapped": [true]})
+    );
 }
 
 #[test]
