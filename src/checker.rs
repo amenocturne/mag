@@ -10,9 +10,9 @@ use crate::checked::{
 use crate::diagnostic::{ByteSpan, SyntaxDiagnostic};
 use crate::env::Env;
 use crate::error::MagError;
-use crate::types::MagType;
+use crate::types::{ConcreteType, MagType};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 thread_local! {
@@ -331,7 +331,7 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
 fn infer_name(env: &Env, locals: &[CheckedScope], name: &NamePath) -> Result<MagType, InferError> {
     let mut candidates = local_candidates(locals, name);
     if !candidates.is_empty() {
-        if matches!(candidates.as_slice(), [candidate] if !candidate.generic_binders.is_empty()) {
+        if matches!(candidates.as_slice(), [candidate] if !candidate.is_concrete()) {
             return Err(InferError::NeedsChecking);
         }
         prefer_only(&mut candidates, |candidate| !is_function(&candidate.ty));
@@ -1624,6 +1624,36 @@ impl CheckedCandidate {
             parameter_names: None,
         }
     }
+
+    fn is_concrete(&self) -> bool {
+        self.generic_binders.is_empty()
+    }
+
+    fn parameter_name(&self, index: usize) -> Option<&String> {
+        self.parameter_names.as_ref()?.get(index)
+    }
+
+    /// `name<A, B>(first: A, second: B) -> A`.
+    fn written_signature(&self, name: &str) -> String {
+        let MagType::Function(params, result) = &self.ty else {
+            return format!("{name}: {}", self.ty);
+        };
+        let params = params
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| match self.parameter_name(index) {
+                Some(parameter) => format!("{parameter}: {ty}"),
+                None => ty.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let binders = if self.is_concrete() {
+            String::new()
+        } else {
+            format!("<{}>", self.generic_binders.join(", "))
+        };
+        format!("{name}{binders}({params}) -> {result}")
+    }
 }
 
 /// What a function, a block or a match arm adds to the scopes around it.
@@ -2121,7 +2151,7 @@ fn compile_block_in(
             let inferred = if let Expr::Name(source) = initializer {
                 let candidates = visible_candidates(env, outer, &current, source);
                 match candidates.as_slice() {
-                    [candidate] if !candidate.generic_binders.is_empty() => {
+                    [candidate] if !candidate.is_concrete() => {
                         Ok(instantiate_candidate(candidate, Instance::fresh()).0)
                     }
                     _ => infer(env, &types, initializer),
@@ -2653,22 +2683,20 @@ fn compile_symbol(
                 bindable.extend(inference_variables(expected));
                 let mut substitution = HashMap::new();
                 // The expected type says what the type parameters of this use are.
-                let (actual, wanted) = if candidate.generic_binders.is_empty() {
+                let (actual, wanted) = if candidate.is_concrete() {
                     (&ty, expected)
                 } else {
                     (expected, &ty)
                 };
                 compatible_with_bindable(env, actual, wanted, &mut substitution, &bindable).ok()?;
-                if !candidate.generic_binders.is_empty() {
+                if !candidate.is_concrete() {
                     ty = ty.substitute(&substitution);
                 }
             }
             Some((candidate, ty))
         })
         .collect::<Vec<_>>();
-    prefer_only(&mut matches, |(candidate, _)| {
-        candidate.generic_binders.is_empty()
-    });
+    prefer_only(&mut matches, |(candidate, _)| candidate.is_concrete());
     if expected.is_none() {
         prefer_only(&mut matches, |(_, ty)| !is_function(ty));
     }
@@ -3420,88 +3448,105 @@ fn compile_type_tag(
     ))
 }
 
-/// A candidate as one call uses it.
+/// One use of a candidate, in a call.
 #[derive(Clone, Copy)]
 struct CallCandidate<'a> {
     candidate: &'a CheckedCandidate,
     instance: Instance,
-    value_arity: usize,
-    explicit_type_arity: Option<usize>,
     declaration_order: usize,
 }
 
 impl<'a> CallCandidate<'a> {
-    fn reject(
-        self,
-        checked_arguments: usize,
-        reason: CallRejectionReason,
-    ) -> CallCandidateRejection<'a> {
-        CallCandidateRejection {
+    fn reject(self, checked_arguments: usize, reason: CallRejectionReason) -> CallRejection<'a> {
+        CallRejection {
             origin: self,
             checked_arguments,
             reason,
         }
     }
+
+    /// The type each type parameter has in this use, and the arguments written `_`.
+    /// A parameter that no written argument says is a variable of this use.
+    fn type_bindings(
+        &self,
+        env: &Env,
+        scopes: &[CheckedScope],
+        explicit_type_args: Option<&[TypeArgument]>,
+    ) -> Result<(HashMap<String, MagType>, Vec<Hole>), MagError> {
+        let mut bindings = self.instance.substitution(self.candidate);
+        let mut holes = Vec::new();
+        let written = explicit_type_args.unwrap_or_default();
+        for (index, (binder, argument)) in self
+            .candidate
+            .generic_binders
+            .iter()
+            .zip(written)
+            .enumerate()
+        {
+            match argument {
+                TypeArgument::Explicit(ty) => {
+                    bindings.insert(binder.clone(), resolve_type_in(env, scopes, ty)?);
+                }
+                TypeArgument::Infer => holes.push(Hole {
+                    index,
+                    binder: binder.clone(),
+                    variable: self.instance.variable(index, binder),
+                }),
+            }
+        }
+        Ok((bindings, holes))
+    }
+
+    /// The types that must support equality in this use.
+    fn equality_requirements(&self, env: &Env) -> Vec<MagType> {
+        let substitution = self.instance.substitution(self.candidate);
+        binding_requirements(env, self.candidate.id)
+            .iter()
+            .map(|requirement| requirement.substitute(&substitution))
+            .collect()
+    }
 }
 
-struct CallCandidateRejection<'a> {
+/// A type argument written `_`.
+#[derive(Clone)]
+struct Hole {
+    index: usize,
+    binder: String,
+    variable: String,
+}
+
+struct CallRejection<'a> {
     origin: CallCandidate<'a>,
     checked_arguments: usize,
     reason: CallRejectionReason,
 }
 
 enum CallRejectionReason {
-    TypeArguments {
-        error: String,
-    },
+    TypeArguments(String),
     ValueArity {
         expected: usize,
         actual: usize,
     },
-    Argument {
-        index: usize,
-        name: Option<String>,
-        expected: MagType,
-        actual: Option<MagType>,
-        error: String,
-    },
-    ResultMismatch {
+    Argument(Box<CallArgumentFailure>),
+    Result {
         expected: MagType,
         actual: MagType,
         error: String,
     },
-    SubstitutionConflict {
-        index: usize,
-        name: Option<String>,
-        hole_index: usize,
-        hole_binder: String,
-        expected: MagType,
-        actual: MagType,
-        error: String,
-    },
-    /// An error inside an argument that knows its place in the source.
-    Located {
-        diagnostic: Box<SyntaxDiagnostic>,
-    },
-    HoleConflict {
-        error: String,
-    },
-    Equality {
-        error: String,
-    },
+    Holes(String),
+    Equality(String),
 }
 
-impl CallCandidateRejection<'_> {
+impl CallRejection<'_> {
+    /// How far the call got with this candidate.
     fn closeness(&self) -> (usize, usize, usize) {
         let stage = match self.reason {
-            CallRejectionReason::TypeArguments { .. } => 0,
+            CallRejectionReason::TypeArguments(_) => 0,
             CallRejectionReason::ValueArity { .. } => 1,
-            CallRejectionReason::Argument { .. }
-            | CallRejectionReason::Located { .. }
-            | CallRejectionReason::SubstitutionConflict { .. } => 2,
-            CallRejectionReason::ResultMismatch { .. } => 3,
-            CallRejectionReason::HoleConflict { .. } => 4,
-            CallRejectionReason::Equality { .. } => 5,
+            CallRejectionReason::Argument(_) => 2,
+            CallRejectionReason::Result { .. } => 3,
+            CallRejectionReason::Holes(_) => 4,
+            CallRejectionReason::Equality(_) => 5,
         };
         (
             self.checked_arguments,
@@ -3509,110 +3554,67 @@ impl CallCandidateRejection<'_> {
             usize::MAX - self.origin.declaration_order,
         )
     }
+
+    /// The reason, for a call of `name`.
+    fn message(&self, name: &str) -> String {
+        let message = match &self.reason {
+            CallRejectionReason::TypeArguments(error)
+            | CallRejectionReason::Holes(error)
+            | CallRejectionReason::Equality(error) => error.clone(),
+            CallRejectionReason::ValueArity { expected, actual } => {
+                format!("expects {expected} value arguments, got {actual}")
+            }
+            CallRejectionReason::Argument(failure) => failure.message(name),
+            CallRejectionReason::Result {
+                expected,
+                actual,
+                error,
+            } => format!("result expected {expected}, got {actual}: {error}"),
+        };
+        let CallCandidate {
+            instance,
+            candidate,
+            ..
+        } = self.origin;
+        instance.name_variables(candidate, &message)
+    }
 }
 
-fn render_call_rejections(name: &str, mut rejections: Vec<CallCandidateRejection<'_>>) -> MagError {
+fn render_call_rejections(
+    name: &str,
+    value_arity: usize,
+    explicit_type_arity: Option<usize>,
+    mut rejections: Vec<CallRejection<'_>>,
+) -> MagError {
     rejections.sort_by_key(|rejection| std::cmp::Reverse(rejection.closeness()));
-    if let Some(CallRejectionReason::Located { diagnostic }) =
+    if let Some(CallRejectionReason::Argument(failure)) =
         rejections.first().map(|rejection| &rejection.reason)
     {
-        return MagError::Syntax(diagnostic.clone());
+        if let Some(diagnostic) = &failure.located {
+            return MagError::Syntax(diagnostic.clone());
+        }
     }
+    let type_arity = explicit_type_arity.map_or_else(
+        || "type args inferred".into(),
+        |arity| format!("{arity} explicit type args"),
+    );
     let mut lines = vec![format!(
         "no overload {name} matches call; closest candidates:"
     )];
     for rejection in rejections {
         let candidate = rejection.origin.candidate;
-        let signature = match &candidate.ty {
-            MagType::Function(params, result) => {
-                let params = params
-                    .iter()
-                    .enumerate()
-                    .map(|(index, ty)| {
-                        candidate
-                            .parameter_names
-                            .as_ref()
-                            .and_then(|names| names.get(index))
-                            .map_or_else(
-                                || ty.to_string(),
-                                |parameter| format!("{parameter}: {ty}"),
-                            )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let binders = if candidate.generic_binders.is_empty() {
-                    String::new()
-                } else {
-                    format!("<{}>", candidate.generic_binders.join(", "))
-                };
-                format!("{name}{binders}({params}) -> {result}")
-            }
-            ty => format!("{name}: {ty}"),
-        };
-        let type_arity = rejection.origin.explicit_type_arity.map_or_else(
-            || "type args inferred".into(),
-            |arity| format!("{arity} explicit type args"),
-        );
-        let arities = format!(
-            "candidate #{}; {} value args; {type_arity}",
-            candidate.id.0, rejection.origin.value_arity,
-        );
-        let reason = match rejection.reason {
-            CallRejectionReason::TypeArguments { error }
-            | CallRejectionReason::HoleConflict { error }
-            | CallRejectionReason::Equality { error } => error,
-            CallRejectionReason::Located { diagnostic } => diagnostic.message,
-            CallRejectionReason::ValueArity { expected, actual } => {
-                format!("expects {expected} value arguments, got {actual}")
-            }
-            CallRejectionReason::Argument {
-                index,
-                name,
-                expected,
-                actual,
-                error,
-            } => {
-                let label = name.map_or_else(
-                    || format!("argument {}", index + 1),
-                    |name| format!("argument {} '{name}'", index + 1),
-                );
-                let actual = actual
-                    .map(|actual| format!(", got {actual}"))
-                    .unwrap_or_default();
-                format!("{label} expected {expected}{actual}: {error}")
-            }
-            CallRejectionReason::SubstitutionConflict {
-                index,
-                name: parameter_name,
-                hole_index,
-                hole_binder,
-                expected,
-                actual,
-                error,
-            } => {
-                let label = parameter_name.map_or_else(
-                    || format!("argument {}", index + 1),
-                    |parameter_name| format!("argument {} '{parameter_name}'", index + 1),
-                );
-                format!(
-                    "{label} expected {expected}, got {actual}: conflicting inference for explicit type argument hole in {name} at position {} ({hole_binder}): {error}",
-                    hole_index + 1,
-                )
-            }
-            CallRejectionReason::ResultMismatch {
-                expected,
-                actual,
-                error,
-            } => {
-                format!("result expected {expected}, got {actual}: {error}")
-            }
-        };
-        let reason = rejection.origin.instance.name_variables(candidate, &reason);
-        lines.push(format!("- {signature} [{arities}]: {reason}"));
+        lines.push(format!(
+            "- {} [candidate #{}; {value_arity} value args; {type_arity}]: {}",
+            candidate.written_signature(name),
+            candidate.id.0,
+            rejection.message(name),
+        ));
     }
     MagError::Type(lines.join("\n"))
 }
 
+/// Checks a call of a name that `candidates` can mean. Every candidate gets its own
+/// attempt; exactly one of them has to fit.
 fn compile_overloaded_call(
     env: &Env,
     scopes: &[CheckedScope],
@@ -3620,275 +3622,84 @@ fn compile_overloaded_call(
     candidates: &[CheckedCandidate],
     explicit_type_args: Option<&[TypeArgument]>,
     expressions: &[Expr],
-    expected_result: Option<&MagType>,
+    expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
-    let specialized_candidates;
-    let candidates = if let Some(arguments) = explicit_type_args {
-        if candidates
-            .iter()
-            .all(|candidate| candidate.generic_binders.is_empty())
-        {
-            return Err(MagError::Type(format!(
-                "{name} is not a generic function and does not accept explicit type arguments"
-            )));
-        }
-        specialized_candidates = candidates
-            .iter()
-            .filter(|candidate| candidate.generic_binders.len() == arguments.len())
-            .cloned()
-            .collect::<Vec<_>>();
-        if specialized_candidates.is_empty() {
-            let mut arities = candidates
-                .iter()
-                .map(|candidate| candidate.generic_binders.len())
-                .collect::<Vec<_>>();
-            arities.sort_unstable();
-            arities.dedup();
-            return Err(MagError::Type(format!(
-                "generic call {name} has no overload with exactly {} type arguments; declared arities: {}",
-                arguments.len(),
-                arities
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        specialized_candidates.as_slice()
-    } else {
-        candidates
+    let explicit_type_arity = explicit_type_args.map(<[TypeArgument]>::len);
+    let candidates = match explicit_type_arity {
+        Some(arity) => with_type_arity(name, candidates, arity)?,
+        None => candidates.iter().collect(),
     };
-
     let mut attempts = Vec::new();
     let mut rejections = Vec::new();
-    for (declaration_order, candidate) in candidates.iter().enumerate() {
+    for (declaration_order, candidate) in candidates.into_iter().enumerate() {
         let origin = CallCandidate {
             candidate,
             instance: Instance::fresh(),
-            value_arity: expressions.len(),
-            explicit_type_arity: explicit_type_args.map(<[TypeArgument]>::len),
             declaration_order,
         };
-        let (candidate_type, bindable, holes, type_bindings) = match instantiate_call_candidate(
+        match CallSite::new(
             env,
             scopes,
-            name,
-            candidate,
-            explicit_type_args,
-            origin.instance,
-        ) {
-            Ok(instantiated) => instantiated,
-            Err(error) => {
-                rejections.push(origin.reject(
-                    0,
-                    CallRejectionReason::TypeArguments {
-                        error: error.to_string(),
-                    },
-                ));
-                continue;
-            }
-        };
-        let MagType::Function(params, result) = candidate_type else {
-            rejections.push(origin.reject(
-                0,
-                CallRejectionReason::TypeArguments {
-                    error: format!("candidate is not callable: {candidate_type}"),
-                },
-            ));
-            continue;
-        };
-        if params.len() != expressions.len() {
-            rejections.push(origin.reject(
-                0,
-                CallRejectionReason::ValueArity {
-                    expected: params.len(),
-                    actual: expressions.len(),
-                },
-            ));
-            continue;
-        }
-        let site = CallSite {
-            context: (env, scopes),
-            expressions,
-            params,
-            result: *result,
-            expected: expected_result,
-            parameter_names: candidate.parameter_names.as_deref(),
-            bindable,
-            holes,
-        };
-        // When the arguments alone leave a type argument undetermined, the
-        // expected result type is one more constraint of the same call.
-        let (started, failure) = match site.start(HashMap::new()) {
-            // An empty list has not said which list a lambda returns.
-            Ok(args) if site.takes_lambda() && args.has_empty_list() => {
-                let seeded = site.seed().and_then(|seed| site.start(seed).ok());
-                (Some(seeded.unwrap_or(args)), None)
-            }
-            Ok(args) => (Some(args), None),
-            Err(failure) => (
-                site.seed().and_then(|seed| site.start(seed).ok()),
-                Some(failure),
-            ),
-        };
-        attempts.push(CallAttempt {
             origin,
-            site,
-            type_bindings,
-            started,
-            failure,
-        });
+            explicit_type_args,
+            expressions,
+            expected,
+        ) {
+            Ok(site) => attempts.push(CallAttempt {
+                started: StartedCall::new(&site),
+                site,
+            }),
+            Err(reason) => rejections.push(origin.reject(0, reason)),
+        }
     }
     choose_before_lambdas(name, expressions, &mut attempts)?;
 
     let mut matches = Vec::new();
     for attempt in attempts {
-        let CallAttempt {
-            origin,
-            site,
-            type_bindings,
-            started,
-            failure,
-        } = attempt;
-        let compiled = match (started, failure) {
-            (Some(args), None) => site.finish(args).or_else(|failure| {
-                // The lambdas already had the expected result type.
-                let seed = (failure.needs_context() || !site.takes_lambda())
-                    .then(|| site.seed())
-                    .flatten();
-                match seed {
-                    Some(seed) => site
-                        .start(seed)
-                        .and_then(|args| site.finish(args))
-                        .map_err(|_| failure),
-                    None => Err(failure),
-                }
-            }),
-            (Some(args), Some(failure)) => site.finish(args).map_err(|_| failure),
-            (None, Some(failure)) => Err(failure),
-            (None, None) => continue,
-        };
-        let (mut args, mut substitution) = match compiled {
-            Ok(checked) => checked,
-            Err(failure) => {
-                let reason = match (failure.located, failure.conflicting_hole) {
-                    (Some(diagnostic), _) => CallRejectionReason::Located { diagnostic },
-                    (None, Some((hole_index, hole_binder, actual))) => {
-                        CallRejectionReason::SubstitutionConflict {
-                            index: failure.index,
-                            name: failure.name,
-                            hole_index,
-                            hole_binder,
-                            expected: failure.expected,
-                            actual,
-                            error: failure.error,
-                        }
-                    }
-                    (None, None) => CallRejectionReason::Argument {
-                        index: failure.index,
-                        name: failure.name,
-                        expected: failure.expected,
-                        actual: failure.actual,
-                        error: failure.error,
-                    },
-                };
-                rejections.push(origin.reject(failure.checked_arguments, reason));
-                continue;
-            }
-        };
-        let CallSite {
-            params,
-            result,
-            bindable,
-            holes,
-            ..
-        } = site;
-        let output = result.substitute(&substitution);
-        if let Some(expected) = expected_result {
-            if let Err(error) =
-                constrain_result(env, &output, expected, &mut substitution, &bindable)
-            {
-                rejections.push(origin.reject(
-                    expressions.len(),
-                    CallRejectionReason::ResultMismatch {
-                        expected: expected.clone(),
-                        actual: output,
-                        error: error.to_string(),
-                    },
-                ));
-                continue;
-            }
+        let candidate = attempt.site.origin.candidate;
+        match attempt.finish(name) {
+            Ok(call) => matches.push((candidate, call)),
+            Err(rejection) => rejections.push(rejection),
         }
-        if let Err(error) = validate_inferred_holes(name, &holes, &substitution) {
-            rejections.push(origin.reject(
-                expressions.len(),
-                CallRejectionReason::HoleConflict {
-                    error: error.to_string(),
-                },
-            ));
-            continue;
-        }
-        if let Err(error) = validate_equality_requirements(
-            env,
-            &instantiated_equality_requirements(env, origin.candidate, origin.instance),
-            &substitution,
-        ) {
-            rejections.push(origin.reject(
-                expressions.len(),
-                CallRejectionReason::Equality {
-                    error: error.to_string(),
-                },
-            ));
-            continue;
-        }
-        let output = substitute_fully(&result, &substitution);
-        let callee_type = MagType::Function(
-            params
-                .iter()
-                .map(|parameter| substitute_fully(parameter, &substitution))
-                .collect(),
-            Box::new(output.clone()),
-        );
-        let type_bindings: BTreeMap<String, MagType> = type_bindings
-            .into_iter()
-            .map(|(name, ty)| (name, substitute_fully(&ty, &substitution)))
-            .collect();
-        // An argument checked before the call was solved may still mention
-        // the call's inference variables; it is evaluated at its final type.
-        for argument in &mut args {
-            resolve_checked_types(argument, &substitution);
-        }
-        matches.push((origin.candidate, args, output, callee_type, type_bindings));
     }
-    if matches.len() > 1 {
-        let concrete = matches
+    prefer_only(&mut matches, |(candidate, _)| candidate.is_concrete());
+    match matches.len() {
+        1 => Ok(matches.remove(0).1),
+        0 => Err(render_call_rejections(
+            name,
+            expressions.len(),
+            explicit_type_arity,
+            rejections,
+        )),
+        _ => Err(ambiguous_call(name)),
+    }
+}
+
+/// The candidates that a call with `arity` written type arguments can mean.
+fn with_type_arity<'a>(
+    name: &str,
+    candidates: &'a [CheckedCandidate],
+    arity: usize,
+) -> Result<Vec<&'a CheckedCandidate>, MagError> {
+    if candidates.iter().all(CheckedCandidate::is_concrete) {
+        return Err(not_generic(name));
+    }
+    let fitting = candidates
+        .iter()
+        .filter(|candidate| candidate.generic_binders.len() == arity)
+        .collect::<Vec<_>>();
+    if fitting.is_empty() {
+        let arities = candidates
             .iter()
-            .filter(|(candidate, _, _, _, _)| candidate.generic_binders.is_empty())
-            .count();
-        if concrete == 1 {
-            matches.retain(|(candidate, _, _, _, _)| candidate.generic_binders.is_empty());
-        }
+            .map(|candidate| candidate.generic_binders.len())
+            .collect::<BTreeSet<_>>();
+        let arities = arities.iter().map(usize::to_string).collect::<Vec<_>>();
+        return Err(MagError::Type(format!(
+            "generic call {name} has no overload with exactly {arity} type arguments; declared arities: {}",
+            arities.join(", ")
+        )));
     }
-    match matches.as_slice() {
-        [(candidate, args, result, callee_type, type_bindings)] => {
-            let callee = checked(
-                callee_type.clone(),
-                CheckedExprKind::BindingRef(candidate.id),
-            );
-            Ok(checked(
-                result.clone(),
-                CheckedExprKind::Call {
-                    callee: Box::new(callee),
-                    args: args.clone(),
-                    type_bindings: type_bindings.clone(),
-                },
-            ))
-        }
-        [] => Err(render_call_rejections(name, rejections)),
-        _ => Err(MagError::Type(format!(
-            "ambiguous overload {name} for call"
-        ))),
-    }
+    Ok(fitting)
 }
 
 fn constrain_result(
@@ -3913,7 +3724,8 @@ struct CallArgumentFailure {
     checked_arguments: usize,
     expected: MagType,
     actual: Option<MagType>,
-    conflicting_hole: Option<(usize, String, MagType)>,
+    /// A `_` for which the other arguments say something else than this one.
+    conflicting_hole: Option<Hole>,
     /// The error, when it knows its place in the source.
     located: Option<Box<SyntaxDiagnostic>>,
     error: String,
@@ -3926,20 +3738,44 @@ impl CallArgumentFailure {
             .as_ref()
             .is_some_and(|diagnostic| diagnostic.code == LAMBDA_CONTEXT_CODE)
     }
-}
 
-type CompiledCallArgs = (Vec<CheckedExpr>, HashMap<String, MagType>);
+    /// The reason, for a call of `function`.
+    fn message(&self, function: &str) -> String {
+        if let Some(diagnostic) = &self.located {
+            return diagnostic.message.clone();
+        }
+        let position = self.index + 1;
+        let name = self.name.as_ref();
+        let name = name.map_or_else(String::new, |name| format!(" '{name}'"));
+        let actual = self.actual.as_ref();
+        let actual = actual.map_or_else(String::new, |actual| format!(", got {actual}"));
+        let conflict = self.conflicting_hole.as_ref();
+        let conflict = conflict.map_or_else(String::new, |hole| {
+            format!(
+                "conflicting inference for explicit type argument hole in {function} at position {} ({}): ",
+                hole.index + 1,
+                hole.binder
+            )
+        });
+        format!(
+            "argument {position}{name} expected {}{actual}: {conflict}{}",
+            self.expected, self.error
+        )
+    }
+}
 
 /// One call of one candidate: its arguments, and the signature of this use.
 struct CallSite<'a> {
     context: (&'a Env, &'a [CheckedScope]),
+    origin: CallCandidate<'a>,
     expressions: &'a [Expr],
     params: Vec<MagType>,
     result: MagType,
     expected: Option<&'a MagType>,
-    parameter_names: Option<&'a [String]>,
+    type_bindings: HashMap<String, MagType>,
+    /// The variables of this use.
     bindable: HashSet<String>,
-    holes: Vec<InferredTypeArgumentHole>,
+    holes: Vec<Hole>,
 }
 
 /// The lambda an expression results in: itself, the last one of a block, or one
@@ -3988,7 +3824,48 @@ impl CallArgs {
     }
 }
 
-impl CallSite<'_> {
+impl<'a> CallSite<'a> {
+    fn new(
+        env: &'a Env,
+        scopes: &'a [CheckedScope],
+        origin: CallCandidate<'a>,
+        explicit_type_args: Option<&[TypeArgument]>,
+        expressions: &'a [Expr],
+        expected: Option<&'a MagType>,
+    ) -> Result<Self, CallRejectionReason> {
+        let (type_bindings, holes) = origin
+            .type_bindings(env, scopes, explicit_type_args)
+            .map_err(|error| CallRejectionReason::TypeArguments(error.to_string()))?;
+        let (params, result) = match origin.candidate.ty.substitute(&type_bindings) {
+            MagType::Function(params, result) => (params, *result),
+            ty => {
+                return Err(CallRejectionReason::TypeArguments(format!(
+                    "candidate is not callable: {ty}"
+                )))
+            }
+        };
+        if params.len() != expressions.len() {
+            return Err(CallRejectionReason::ValueArity {
+                expected: params.len(),
+                actual: expressions.len(),
+            });
+        }
+        Ok(Self {
+            context: (env, scopes),
+            origin,
+            expressions,
+            params,
+            result,
+            expected,
+            bindable: type_bindings
+                .values()
+                .flat_map(inference_variables)
+                .collect(),
+            type_bindings,
+            holes,
+        })
+    }
+
     fn takes_lambda(&self) -> bool {
         self.expressions
             .iter()
@@ -4025,17 +3902,6 @@ impl CallSite<'_> {
         let expression = &self.expressions[index];
         let parameter = substitute_fully(&self.params[index], &call.substitution);
         let name = self.parameter_name(index);
-        let hole = |actual: &MagType, substitution: &HashMap<String, MagType>| {
-            conflicting_explicit_hole(
-                env,
-                actual,
-                &self.params[index],
-                substitution,
-                &self.bindable,
-                &self.holes,
-            )
-            .map(|(hole_index, binder)| (hole_index, binder, actual.clone()))
-        };
         let argument = match compile_expr(env, scopes, expression, Some(&parameter)) {
             Ok(argument) => argument,
             Err(error) => {
@@ -4045,9 +3911,9 @@ impl CallSite<'_> {
                     name,
                     checked_arguments: call.checked_arguments,
                     expected: parameter,
-                    conflicting_hole: actual
-                        .as_ref()
-                        .and_then(|actual| hole(actual, &call.substitution)),
+                    conflicting_hole: actual.as_ref().and_then(|actual| {
+                        self.conflicting_hole(index, actual, &call.substitution)
+                    }),
                     actual,
                     error: error.to_string(),
                     located: match error {
@@ -4069,7 +3935,7 @@ impl CallSite<'_> {
                 name,
                 checked_arguments: call.checked_arguments,
                 expected: parameter,
-                conflicting_hole: hole(&argument.ty, &call.substitution),
+                conflicting_hole: self.conflicting_hole(index, &argument.ty, &call.substitution),
                 actual: Some(argument.ty),
                 located: None,
                 error,
@@ -4078,6 +3944,33 @@ impl CallSite<'_> {
         call.args[index] = Some(argument);
         call.checked_arguments += 1;
         Ok(())
+    }
+
+    /// The type argument written `_` without which this argument would fit.
+    fn conflicting_hole(
+        &self,
+        index: usize,
+        actual: &MagType,
+        substitution: &HashMap<String, MagType>,
+    ) -> Option<Hole> {
+        let (env, _) = self.context;
+        let parameter = &self.params[index];
+        let variables = type_variables(parameter);
+        let relevant = self
+            .holes
+            .iter()
+            .filter(|hole| {
+                variables.contains(&hole.variable) && substitution.contains_key(&hole.variable)
+            })
+            .collect::<Vec<_>>();
+        let first = relevant.first()?;
+        let mut without_holes = substitution.clone();
+        for hole in &relevant {
+            without_holes.remove(&hole.variable);
+        }
+        compatible_with_bindable(env, actual, parameter, &mut without_holes, &self.bindable)
+            .ok()?;
+        Some((*first).clone())
     }
 
     /// Whether an argument that waits for more type arguments can fit at all. One
@@ -4108,9 +4001,7 @@ impl CallSite<'_> {
     }
 
     fn parameter_name(&self, index: usize) -> Option<String> {
-        self.parameter_names
-            .and_then(|names| names.get(index))
-            .cloned()
+        self.origin.candidate.parameter_name(index).cloned()
     }
 
     /// Checks the arguments in `order`. They are solved together: one that
@@ -4157,17 +4048,19 @@ impl CallSite<'_> {
             substitution: seed,
             waiting: Vec::new(),
         };
-        let mut order = (0..self.params.len())
-            .filter(|index| resulting_lambda(&self.expressions[*index]).is_none())
-            .collect::<Vec<_>>();
-        order.sort_by_key(|index| has_type_variables(&self.params[*index]));
-        self.check_all(order.into_iter(), &mut call)?;
+        let values = concrete_first(&self.params)
+            .into_iter()
+            .filter(|index| resulting_lambda(&self.expressions[*index]).is_none());
+        self.check_all(values, &mut call)?;
         Ok(call)
     }
 
     /// Checks the lambdas, whose parameter types come from the other arguments
     /// and then from the expected result type, and completes the call.
-    fn finish(&self, mut call: CallArgs) -> Result<CompiledCallArgs, Box<CallArgumentFailure>> {
+    fn finish(
+        &self,
+        mut call: CallArgs,
+    ) -> Result<(Vec<CheckedExpr>, HashMap<String, MagType>), Box<CallArgumentFailure>> {
         if self.takes_lambda() {
             self.expect_result(&mut call.substitution);
             let lambdas = (0..self.params.len())
@@ -4232,19 +4125,116 @@ impl CallSite<'_> {
 
 /// A candidate of an overloaded call and the arguments checked for it so far.
 struct CallAttempt<'a> {
-    origin: CallCandidate<'a>,
     site: CallSite<'a>,
-    type_bindings: BTreeMap<String, MagType>,
-    /// The arguments except the lambdas, unless one of them does not fit.
-    started: Option<CallArgs>,
-    /// Why they do not fit without the expected result type.
-    failure: Option<Box<CallArgumentFailure>>,
+    started: StartedCall,
 }
 
-impl CallAttempt<'_> {
+/// The arguments of a call except its lambdas.
+enum StartedCall {
+    Fits(CallArgs),
+    /// They fit only with what the expected result type says about the type
+    /// arguments, and fail like this without it.
+    FitsResult(CallArgs, Box<CallArgumentFailure>),
+    Fails(Box<CallArgumentFailure>),
+}
+
+impl StartedCall {
+    fn new(site: &CallSite<'_>) -> Self {
+        // When the arguments alone leave a type argument undetermined, the
+        // expected result type is one more constraint of the same call.
+        let with_result = || site.seed().and_then(|seed| site.start(seed).ok());
+        match site.start(HashMap::new()) {
+            // An empty list has not said which list a lambda returns.
+            Ok(args) if site.takes_lambda() && args.has_empty_list() => {
+                Self::Fits(with_result().unwrap_or(args))
+            }
+            Ok(args) => Self::Fits(args),
+            Err(failure) => match with_result() {
+                Some(args) => Self::FitsResult(args, failure),
+                None => Self::Fails(failure),
+            },
+        }
+    }
+}
+
+impl<'a> CallAttempt<'a> {
+    /// Checks the lambdas and gives the call its type.
+    fn finish(self, name: &str) -> Result<CheckedExpr, CallRejection<'a>> {
+        let Self { site, started } = self;
+        let (env, _) = site.context;
+        let origin = site.origin;
+        let compiled = match started {
+            StartedCall::Fits(args) => site.finish(args).or_else(|failure| {
+                // The lambdas already had the expected result type.
+                let seed = (failure.needs_context() || !site.takes_lambda())
+                    .then(|| site.seed())
+                    .flatten();
+                match seed {
+                    Some(seed) => site
+                        .start(seed)
+                        .and_then(|args| site.finish(args))
+                        .map_err(|_| failure),
+                    None => Err(failure),
+                }
+            }),
+            StartedCall::FitsResult(args, failure) => site.finish(args).map_err(|_| failure),
+            StartedCall::Fails(failure) => Err(failure),
+        };
+        let (mut args, mut substitution) = compiled.map_err(|failure| {
+            origin.reject(
+                failure.checked_arguments,
+                CallRejectionReason::Argument(failure),
+            )
+        })?;
+        let reject = |reason| origin.reject(site.expressions.len(), reason);
+        let output = site.result.substitute(&substitution);
+        if let Some(expected) = site.expected {
+            constrain_result(env, &output, expected, &mut substitution, &site.bindable).map_err(
+                |error| {
+                    reject(CallRejectionReason::Result {
+                        expected: expected.clone(),
+                        actual: output,
+                        error: error.to_string(),
+                    })
+                },
+            )?;
+        }
+        validate_inferred_holes(name, &site.holes, &substitution)
+            .map_err(|error| reject(CallRejectionReason::Holes(error.to_string())))?;
+        validate_equality_requirements(env, &origin.equality_requirements(env), &substitution)
+            .map_err(|error| reject(CallRejectionReason::Equality(error.to_string())))?;
+        let resolved = |ty: &MagType| substitute_fully(ty, &substitution);
+        let result = resolved(&site.result);
+        let callee_type = MagType::Function(
+            site.params.iter().map(resolved).collect(),
+            Box::new(result.clone()),
+        );
+        let type_bindings = site
+            .type_bindings
+            .iter()
+            .map(|(name, ty)| (name.clone(), resolved(ty)))
+            .collect();
+        // An argument checked before the call was solved may still mention
+        // the call's inference variables; it is evaluated at its final type.
+        for argument in &mut args {
+            resolve_checked_types(argument, &substitution);
+        }
+        Ok(checked(
+            result,
+            CheckedExprKind::Call {
+                callee: Box::new(checked(
+                    callee_type,
+                    CheckedExprKind::BindingRef(origin.candidate.id),
+                )),
+                args,
+                type_bindings,
+            },
+        ))
+    }
+
     /// Whether everything known before the lambdas are checked fits.
     fn may_match(&self, types: &mut BTreeMap<usize, Result<MagType, MagError>>) -> bool {
-        let Some(call) = &self.started else {
+        let (StartedCall::Fits(call) | StartedCall::FitsResult(call, _)) = &self.started else {
             return false;
         };
         let mut substitution = call.substitution.clone();
@@ -4278,8 +4268,7 @@ fn choose_before_lambdas(
     let Some(lambda) = lambda.filter(|_| attempts.len() > 1) else {
         return Ok(());
     };
-    let is_generic =
-        |attempt: &CallAttempt<'_>| !attempt.origin.candidate.generic_binders.is_empty();
+    let is_generic = |attempt: &CallAttempt<'_>| !attempt.site.origin.candidate.is_concrete();
     let mut types = BTreeMap::new();
     let fits = attempts
         .iter()
@@ -4302,7 +4291,7 @@ fn choose_before_lambdas(
         return Err(error);
     }
     let signatures = fitting()
-        .map(|attempt| written_type(&attempt.origin.candidate.ty))
+        .map(|attempt| written_type(&attempt.site.origin.candidate.ty))
         .collect::<Vec<_>>();
     let unknown = vec!["_".to_owned(); lambda.params.len()];
     Err(lambda_error(
@@ -4314,34 +4303,6 @@ fn choose_before_lambdas(
             suggested_lambda_type(lambda, &unknown, None),
         ),
     ))
-}
-
-fn conflicting_explicit_hole(
-    env: &Env,
-    actual: &MagType,
-    parameter: &MagType,
-    substitution: &HashMap<String, MagType>,
-    bindable: &HashSet<String>,
-    holes: &[InferredTypeArgumentHole],
-) -> Option<(usize, String)> {
-    let parameter_variables = type_variables(parameter);
-    let relevant = holes
-        .iter()
-        .filter(|(_, _, variable)| {
-            parameter_variables.contains(variable) && substitution.contains_key(variable)
-        })
-        .collect::<Vec<_>>();
-    if relevant.is_empty() {
-        return None;
-    }
-    let mut without_hole_bindings = substitution.clone();
-    for (_, _, variable) in &relevant {
-        without_hole_bindings.remove(variable);
-    }
-    compatible_with_bindable(env, actual, parameter, &mut without_hole_bindings, bindable).ok()?;
-    relevant
-        .first()
-        .map(|(index, binder, _)| (*index, binder.clone()))
 }
 
 fn compile_artifact_expr(
@@ -5111,91 +5072,18 @@ impl Instance {
     }
 }
 
-fn instantiated_equality_requirements(
-    env: &Env,
-    candidate: &CheckedCandidate,
-    instance: Instance,
-) -> Vec<MagType> {
-    let substitutions = instance.substitution(candidate);
-    let mut requirements = env.equality_requirements(candidate.id);
-    if requirements.is_empty() {
-        if let Ok(Value::Fn(function)) = env.ready_binding(candidate.id) {
-            requirements = function.equality_requirements();
-        }
-    }
-    requirements
-        .iter()
-        .map(|requirement| requirement.substitute(&substitutions))
-        .collect()
-}
-
-type InferredTypeArgumentHole = (usize, String, String);
-type InstantiatedCallCandidate = (
-    MagType,
-    HashSet<String>,
-    Vec<InferredTypeArgumentHole>,
-    BTreeMap<String, MagType>,
-);
-
-fn instantiate_call_candidate(
-    env: &Env,
-    scopes: &[CheckedScope],
-    name: &str,
-    candidate: &CheckedCandidate,
-    explicit_type_args: Option<&[TypeArgument]>,
-    instance: Instance,
-) -> Result<InstantiatedCallCandidate, MagError> {
-    let Some(arguments) = explicit_type_args else {
-        let (ty, bindable) = instantiate_candidate(candidate, instance);
-        let bindings = instance.substitution(candidate).into_iter().collect();
-        return Ok((ty, bindable, Vec::new(), bindings));
-    };
-    if arguments.len() != candidate.generic_binders.len() {
-        return Err(MagError::Type(format!(
-            "generic call {name} expects exactly {} type arguments, got {}",
-            candidate.generic_binders.len(),
-            arguments.len()
-        )));
-    }
-    let mut substitutions = HashMap::new();
-    let mut bindable = HashSet::new();
-    let mut holes = Vec::new();
-    for (index, (binder, argument)) in candidate.generic_binders.iter().zip(arguments).enumerate() {
-        let ty = match argument {
-            TypeArgument::Explicit(ty) => resolve_type_in(env, scopes, ty)?,
-            TypeArgument::Infer => {
-                let variable = instance.variable(index, binder);
-                bindable.insert(variable.clone());
-                holes.push((index, binder.clone(), variable.clone()));
-                MagType::Var(variable)
-            }
-        };
-        substitutions.insert(binder.clone(), ty);
-    }
-    let bindings = substitutions
-        .iter()
-        .map(|(name, ty)| (name.clone(), ty.clone()))
-        .collect();
-    Ok((
-        candidate.ty.substitute(&substitutions),
-        bindable,
-        holes,
-        bindings,
-    ))
-}
-
 fn validate_inferred_holes(
     name: &str,
-    holes: &[InferredTypeArgumentHole],
+    holes: &[Hole],
     substitution: &HashMap<String, MagType>,
 ) -> Result<(), MagError> {
     let unresolved = holes
         .iter()
-        .filter_map(|(index, binder, variable)| {
-            let resolved = MagType::Var(variable.clone()).substitute(substitution);
-            (has_inference_variables(&resolved))
-                .then(|| format!("position {} ({binder})", index + 1))
+        .filter(|hole| {
+            let resolved = MagType::Var(hole.variable.clone()).substitute(substitution);
+            has_inference_variables(&resolved)
         })
+        .map(|hole| format!("position {} ({})", hole.index + 1, hole.binder))
         .collect::<Vec<_>>();
     if unresolved.is_empty() {
         Ok(())
@@ -5207,19 +5095,14 @@ fn validate_inferred_holes(
     }
 }
 
+/// The type of a candidate in one use, and the variables of that use.
 fn instantiate_candidate(
     candidate: &CheckedCandidate,
     instance: Instance,
 ) -> (MagType, HashSet<String>) {
-    let substitutions = instance.substitution(candidate);
-    let bindable = substitutions
-        .values()
-        .filter_map(|ty| match ty {
-            MagType::Var(name) => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
-    (candidate.ty.substitute(&substitutions), bindable)
+    let substitution = instance.substitution(candidate);
+    let variables = substitution.values().flat_map(inference_variables);
+    (candidate.ty.substitute(&substitution), variables.collect())
 }
 
 fn inference_variables(ty: &MagType) -> HashSet<String> {
@@ -5498,9 +5381,6 @@ fn compatible_in(
             }
             return bind_variable(name, actual, subst);
         }
-        if actual == expected {
-            return Ok(());
-        }
     }
     if let MagType::Var(name) = actual {
         if bindable.is_some_and(|bindable| bindable.contains(name)) {
@@ -5512,24 +5392,17 @@ fn compatible_in(
             return bind_variable(name, expected, subst);
         }
     }
-    if matches!(expected, MagType::Var(_)) {
-        return Err(format!("expected {expected}, got {actual}"));
-    }
-    if actual == expected {
-        return Ok(());
-    }
-    if matches!(actual, MagType::Never) {
-        return Ok(());
-    }
-    if matches!(actual, MagType::EmptyList) && matches!(expected, MagType::List(_)) {
-        return Ok(());
+    match (actual, expected) {
+        (_, MagType::Var(_)) => return Err(format!("expected {expected}, got {actual}")),
+        (MagType::Never, _) | (MagType::EmptyList, MagType::List(_)) => return Ok(()),
+        _ => {}
     }
     if let (Ok(actual), Ok(expected)) = (
-        crate::types::ConcreteType::resolve(env, actual),
-        crate::types::ConcreteType::resolve(env, expected),
+        ConcreteType::resolve(env, actual),
+        ConcreteType::resolve(env, expected),
     ) {
         return expected.accepts(&actual).then_some(()).ok_or_else(|| {
-            if matches!(expected, crate::types::ConcreteType::Named { .. }) {
+            if matches!(expected, ConcreteType::Named { .. }) {
                 format!(
                     "expected nominal {expected:?}, got {actual:?}; use as for explicit refinement"
                 )
@@ -5538,59 +5411,44 @@ fn compatible_in(
             }
         });
     }
-    match expected {
-        MagType::Named(expected_name, expected_args) => match actual {
-            MagType::Named(actual_name, actual_args)
-                if actual_name == expected_name && actual_args.len() == expected_args.len() =>
-            {
-                for (actual_arg, expected_arg) in actual_args.iter().zip(expected_args) {
-                    compatible_in(env, actual_arg, expected_arg, subst, bindable)?;
-                }
-                Ok(())
-            }
-            _ => Err(format!(
-                "expected nominal {expected}, got {actual}; use as for explicit refinement"
-            )),
-        },
-        MagType::TypeTag(expected_type) => match actual {
-            MagType::TypeTag(actual_type) => {
-                compatible_in(env, actual_type, expected_type, subst, bindable)
-            }
-            _ => Err(format!("expected {expected}, got {actual}")),
-        },
-        MagType::List(e) => match actual {
-            MagType::List(a) => compatible_in(env, a, e, subst, bindable),
-            _ => Err(format!("expected {expected}, got {actual}")),
-        },
-        MagType::Set(e) => match actual {
-            MagType::Set(a) => compatible_in(env, a, e, subst, bindable),
-            _ => Err(format!("expected {expected}, got {actual}")),
-        },
-        MagType::Map(ek, ev) => match actual {
-            MagType::Map(ak, av) => {
-                compatible_in(env, ak, ek, subst, bindable)?;
-                compatible_in(env, av, ev, subst, bindable)
-            }
-            _ => Err(format!("expected {expected}, got {actual}")),
-        },
-        MagType::Product(expected_items) => match actual {
-            MagType::Product(actual_items) if actual_items.len() == expected_items.len() => {
-                for (actual_item, expected_item) in actual_items.iter().zip(expected_items) {
-                    compatible_in(env, actual_item, expected_item, subst, bindable)?;
-                }
-                Ok(())
-            }
-            _ => Err(format!("expected {expected}, got {actual}")),
-        },
-        MagType::Function(ep, er) => match actual {
-            MagType::Function(ap, ar) if ap.len() == ep.len() => {
-                for (a, e) in ap.iter().zip(ep) {
-                    compatible_in(env, a, e, subst, bindable)?;
-                }
-                compatible_in(env, ar, er, subst, bindable)
-            }
-            _ => Err(format!("expected {expected}, got {actual}")),
-        },
+    let mut each = |actual: &[MagType], expected: &[MagType]| {
+        actual
+            .iter()
+            .zip(expected)
+            .try_for_each(|(actual, expected)| {
+                compatible_in(env, actual, expected, subst, bindable)
+            })
+    };
+    match (actual, expected) {
+        (MagType::Named(name, actual), MagType::Named(expected_name, expected))
+            if name == expected_name && actual.len() == expected.len() =>
+        {
+            each(actual, expected)
+        }
+        (_, MagType::Named(_, _)) => Err(format!(
+            "expected nominal {expected}, got {actual}; use as for explicit refinement"
+        )),
+        (MagType::TypeTag(actual), MagType::TypeTag(expected))
+        | (MagType::List(actual), MagType::List(expected))
+        | (MagType::Set(actual), MagType::Set(expected)) => {
+            compatible_in(env, actual, expected, subst, bindable)
+        }
+        (MagType::Map(key, value), MagType::Map(expected_key, expected_value)) => {
+            compatible_in(env, key, expected_key, subst, bindable)?;
+            compatible_in(env, value, expected_value, subst, bindable)
+        }
+        (MagType::Product(actual), MagType::Product(expected))
+            if actual.len() == expected.len() =>
+        {
+            each(actual, expected)
+        }
+        (
+            MagType::Function(params, result),
+            MagType::Function(expected_params, expected_result),
+        ) if params.len() == expected_params.len() => {
+            each(params, expected_params)?;
+            compatible_in(env, result, expected_result, subst, bindable)
+        }
         _ => Err(format!("expected {expected}, got {actual}")),
     }
 }
