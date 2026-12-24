@@ -1502,7 +1502,10 @@ fn circular_modules_report_the_cycle() {
     let error = compile_file_with_inputs(&root, "main.mag", json!({}))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("core.a -> core.b -> core.a"), "{error}");
+    assert!(
+        error.contains("circular import: core.a -> core.b -> core.a"),
+        "{error}"
+    );
 }
 
 #[test]

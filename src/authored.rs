@@ -89,13 +89,13 @@ pub struct Module {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Form {
-    Require(Require),
+    Import(Import),
     Type(TypeDeclaration),
     Block(BlockItem),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Require {
+pub struct Import {
     pub module: String,
     pub exposure: ImportExposure,
 }

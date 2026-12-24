@@ -1145,7 +1145,7 @@ impl Env {
             let mut cycle = m.loading[at..].to_vec();
             cycle.push(name.into());
             return Err(MagError::Eval(format!(
-                "circular require: {}",
+                "circular import: {}",
                 cycle.join(" -> ")
             )));
         }

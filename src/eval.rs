@@ -190,15 +190,15 @@ pub mod fuel {
 
 pub(crate) fn eval_program(env: &mut Env, module: &Module) -> Result<Value, MagError> {
     let _fuel = fuel::ensure(env.compiler_limits());
-    let requires = module
+    let imports = module
         .forms
         .iter()
         .filter_map(|form| match form {
-            Form::Require(require) => Some(require.clone()),
+            Form::Import(import) => Some(import.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
-    eval_imports(env, &requires, module)?;
+    eval_imports(env, &imports, module)?;
     let mut source = Vec::new();
     for form in &module.forms {
         let _declaration_depth = if matches!(form, Form::Block(_)) {
@@ -212,7 +212,7 @@ pub(crate) fn eval_program(env: &mut Env, module: &Module) -> Result<Value, MagE
             Some(depth)
         };
         match form {
-            Form::Require(_) => {}
+            Form::Import(_) => {}
             Form::Type(declaration) => {
                 eval_type_declaration(env, declaration)
                     .map_err(|error| enrich_unresolved_import(env, error))?;
@@ -2344,23 +2344,23 @@ fn direct_module_exports(env: &Env, name: &str) -> Result<BTreeMap<String, bool>
 
 fn eval_imports(
     env: &mut Env,
-    requires: &[crate::authored::Require],
+    imports: &[crate::authored::Import],
     authored: &Module,
 ) -> Result<(), MagError> {
     use crate::authored::ImportExposure;
 
     let mut direct_exports = BTreeMap::<String, BTreeSet<String>>::new();
     let mut exported_types = BTreeSet::<(String, String)>::new();
-    for require in requires {
-        if !direct_exports.contains_key(&require.module) {
-            let exports = direct_module_exports(env, &require.module)?;
+    for import in imports {
+        if !direct_exports.contains_key(&import.module) {
+            let exports = direct_module_exports(env, &import.module)?;
             exported_types.extend(
                 exports
                     .iter()
                     .filter(|(_, is_type)| **is_type)
-                    .map(|(name, _)| (require.module.clone(), name.clone())),
+                    .map(|(name, _)| (import.module.clone(), name.clone())),
             );
-            direct_exports.insert(require.module.clone(), exports.into_keys().collect());
+            direct_exports.insert(import.module.clone(), exports.into_keys().collect());
         }
     }
 
@@ -2369,42 +2369,42 @@ fn eval_imports(
     let mut positive = BTreeSet::<(String, String, String)>::new();
     let mut canonical_modules = BTreeSet::new();
     let mut aliases = BTreeMap::<String, BTreeSet<String>>::new();
-    for require in requires {
-        let exports = direct_exports.get(&require.module).ok_or_else(|| {
-            MagError::Eval(format!("resolved import {} is unavailable", require.module))
+    for import in imports {
+        let exports = direct_exports.get(&import.module).ok_or_else(|| {
+            MagError::Eval(format!("resolved import {} is unavailable", import.module))
         })?;
-        match &require.exposure {
+        match &import.exposure {
             ImportExposure::Open => {
-                bare.insert(require.module.clone());
-                canonical_modules.insert(require.module.clone());
+                bare.insert(import.module.clone());
+                canonical_modules.insert(import.module.clone());
             }
             ImportExposure::Qualified => {
-                canonical_modules.insert(require.module.clone());
+                canonical_modules.insert(import.module.clone());
             }
             ImportExposure::NamespaceAlias(alias) => {
                 aliases
                     .entry(alias.clone())
                     .or_default()
-                    .insert(require.module.clone());
+                    .insert(import.module.clone());
             }
             ImportExposure::Selective(selectors) => {
-                canonical_modules.insert(require.module.clone());
+                canonical_modules.insert(import.module.clone());
                 for selector in selectors {
                     if !exports.contains(&selector.export) {
                         return Err(MagError::Unresolved(format!(
                             "{}.{} (import selector)",
-                            require.module, selector.export
+                            import.module, selector.export
                         )));
                     }
                     if let Some(local) = &selector.local {
                         positive.insert((
-                            require.module.clone(),
+                            import.module.clone(),
                             selector.export.clone(),
                             local.clone(),
                         ));
                     } else {
                         suppressions
-                            .entry(require.module.clone())
+                            .entry(import.module.clone())
                             .or_default()
                             .insert(selector.export.clone());
                     }
@@ -2541,12 +2541,12 @@ fn eval_imports(
 
     let collision_message = |spelling: &str, conflicting: &BTreeSet<String>, detail: &str| {
         let mut repairs = BTreeSet::new();
-        for require in requires {
-            match &require.exposure {
-                ImportExposure::Open if direct_exports[&require.module].contains(spelling) => {
+        for import in imports {
+            match &import.exposure {
+                ImportExposure::Open if direct_exports[&import.module].contains(spelling) => {
                     repairs.insert(format!(
                         "replace `import {0}` with `import {0}.{{}}`, or add `import {0}.{{{1} as _}}`",
-                        require.module, spelling
+                        import.module, spelling
                     ));
                 }
                 ImportExposure::Selective(selectors) => {
@@ -2556,14 +2556,14 @@ fn eval_imports(
                     {
                         repairs.insert(format!(
                             "remove or rename selector `{}.{{{}}}`",
-                            require.module, selector.export
+                            import.module, selector.export
                         ));
                     }
                 }
-                ImportExposure::Qualified if require.module.split('.').next() == Some(spelling) => {
+                ImportExposure::Qualified if import.module.split('.').next() == Some(spelling) => {
                     repairs.insert(format!(
                         "replace `import {0}.{{}}` with `import {0} as alias` and qualify its uses through `alias`",
-                        require.module
+                        import.module
                     ));
                 }
                 _ => {}
@@ -2602,13 +2602,13 @@ fn eval_imports(
     }
 
     let mut modules = BTreeMap::new();
-    for require in requires {
-        if !modules.contains_key(&require.module) {
-            eval_require(env, &require.module)?;
-            let defs = env.module_defs(&require.module).ok_or_else(|| {
-                MagError::Eval(format!("module {} did not enter the cache", require.module))
+    for import in imports {
+        if !modules.contains_key(&import.module) {
+            eval_module(env, &import.module)?;
+            let defs = env.module_defs(&import.module).ok_or_else(|| {
+                MagError::Eval(format!("module {} did not enter the cache", import.module))
             })?;
-            modules.insert(require.module.clone(), defs);
+            modules.insert(import.module.clone(), defs);
         }
     }
 
@@ -2707,7 +2707,7 @@ fn eval_imports(
     Ok(())
 }
 
-fn eval_require(env: &mut Env, name: &str) -> Result<Value, MagError> {
+fn eval_module(env: &mut Env, name: &str) -> Result<Value, MagError> {
     if let Some(defs) = env.module_cached(name) {
         return Ok(Value::ModuleNamespace(std::sync::Arc::new(
             module_value_map(&defs),

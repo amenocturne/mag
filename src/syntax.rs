@@ -420,7 +420,7 @@ struct Parser<'a> {
     split_tokens: Vec<(usize, Token)>,
     fixities: HashMap<String, Fixity>,
     aliases: HashMap<String, authored::NamePath>,
-    requires: Vec<authored::Require>,
+    imports: Vec<authored::Import>,
     /// Names bound around the cursor, one set per enclosing scope.
     bound_names: Vec<HashSet<String>>,
     /// Type parameters of the bindings around the cursor, outermost first.
@@ -446,7 +446,7 @@ impl<'a> Parser<'a> {
             split_tokens: Vec::new(),
             fixities,
             aliases: HashMap::new(),
-            requires: Vec::new(),
+            imports: Vec::new(),
             bound_names,
             outer_type_params: Vec::new(),
             allow_brace_construct: true,
@@ -478,9 +478,9 @@ impl<'a> Parser<'a> {
             self.require_separator()?;
         }
         let mut result = self
-            .requires
+            .imports
             .into_iter()
-            .map(authored::Form::Require)
+            .map(authored::Form::Import)
             .collect::<Vec<_>>();
         result.extend(forms);
         Ok(authored::Module { forms: result })
@@ -536,7 +536,7 @@ impl<'a> Parser<'a> {
         } else {
             authored::ImportExposure::Open
         };
-        self.requires.push(authored::Require {
+        self.imports.push(authored::Import {
             module: path.to_string(),
             exposure,
         });
@@ -2114,13 +2114,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&module.forms[0], authored::Form::Require(value) if value.module == "example.graph")
+            matches!(&module.forms[0], authored::Form::Import(value) if value.module == "example.graph")
         );
         assert!(
-            matches!(&module.forms[1], authored::Form::Require(value) if value.module == "support")
+            matches!(&module.forms[1], authored::Form::Import(value) if value.module == "support")
         );
         assert!(module.forms.iter().any(
-            |form| matches!(form, authored::Form::Require(value) if value.module == "example.node")
+            |form| matches!(form, authored::Form::Import(value) if value.module == "example.node")
         ));
         assert!(module.forms.iter().any(
             |form| matches!(form, authored::Form::Type(value) if value.name == "Decision.Rejected")

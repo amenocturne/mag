@@ -80,7 +80,7 @@ pub struct OperationCounters {
     pub environment_snapshot_bindings: u64,
     pub module_requests: u64,
     /// Requests served by the current program's module table after an earlier
-    /// `require` in the same compilation. This is not a cross-compilation hit.
+    /// import in the same compilation. This is not a cross-compilation hit.
     pub module_cache_hits: u64,
     pub modules_loaded: u64,
     pub file_read_requests: u64,

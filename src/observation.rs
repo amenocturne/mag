@@ -19,7 +19,7 @@ pub(crate) struct Query {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Operation {
     Entry,
-    Require,
+    Module,
     Read,
     ReadJson,
 }
@@ -39,7 +39,7 @@ impl Query {
         Self::new(Operation::Read, vec![root.into()], path)
     }
     pub(crate) fn module(roots: &[PathBuf], name: &str) -> Self {
-        Self::new(Operation::Require, roots.to_vec(), name)
+        Self::new(Operation::Module, roots.to_vec(), name)
     }
     pub(crate) fn json(roots: Vec<PathBuf>, path: &str) -> Self {
         Self::new(Operation::ReadJson, roots, path)
@@ -50,7 +50,7 @@ impl Query {
                 [root] => resolver::resolve_workspace_path(root, &self.requested).ok(),
                 _ => None,
             },
-            Operation::Require => resolver::resolve_module(&self.roots, &self.requested).ok(),
+            Operation::Module => resolver::resolve_module(&self.roots, &self.requested).ok(),
             Operation::ReadJson => resolver::resolve_json(&self.roots, &self.requested).ok(),
         }
     }
