@@ -141,23 +141,16 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
     let inputs = load_inputs(&args.inputs, None)?;
     let options = args.options();
     let profiler = args.profile.then(mag::profile::CompileProfiler::new);
-    let artifact = match &profiler {
-        Some(profiler) => mag::compile_file_with_profiler_and_options(
-            &source_dir,
-            &entry,
+    let artifact = mag::compile_file(
+        mag::FileCompileRequest {
+            source_dir: &source_dir,
+            entry: &entry,
             inputs,
-            &module_roots,
-            profiler,
+            module_roots: &module_roots,
             options,
-        ),
-        None => mag::compile_file_with_inputs_and_module_roots_and_options(
-            &source_dir,
-            &entry,
-            inputs,
-            &module_roots,
-            options,
-        ),
-    };
+        },
+        profiler.as_ref(),
+    );
     match artifact {
         Ok(artifact) => Ok((
             mag::project_cache::serialize_artifact(&artifact).map_err(mag_diagnostic)?,

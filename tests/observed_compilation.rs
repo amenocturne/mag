@@ -1,5 +1,5 @@
 use mag::observation::{compile_file_observed, ObservationSet};
-use mag::{CompilerOptions, CompilerSession, FileCompileRequest};
+use mag::{CompilerOptions, FileCompileRequest};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,9 +59,7 @@ fn transitive_inputs_preserve_source_root_and_validate_only_consumed_files() {
     );
     assert_eq!(
         observed.artifact,
-        CompilerSession::new()
-            .compile_file(request(&w.0, &roots))
-            .unwrap()
+        mag::compile_file(request(&w.0, &roots), None).unwrap()
     );
     let observations: ObservationSet =
         serde_json::from_slice(&serde_json::to_vec(&observed.observations).unwrap()).unwrap();
@@ -122,9 +120,7 @@ fn observed_and_cold_failures_have_identical_diagnostics() {
         "artifact(read(\"missing\"))",
     ] {
         w.write("main.mag", source);
-        let cold = CompilerSession::new()
-            .compile_file(request(&w.0, &roots))
-            .unwrap_err();
+        let cold = mag::compile_file(request(&w.0, &roots), None).unwrap_err();
         let observed = compile_file_observed(request(&w.0, &roots), None)
             .err()
             .unwrap();
@@ -143,9 +139,7 @@ fn distinct_read_queries_keep_existing_memoization_keys() {
     let roots = [w.0.clone()];
     let cold_profile = mag::profile::CompileProfiler::new();
     let observed_profile = mag::profile::CompileProfiler::new();
-    let cold = CompilerSession::new()
-        .compile_file_with_profiler(request(&w.0, &roots), &cold_profile)
-        .unwrap();
+    let cold = mag::compile_file(request(&w.0, &roots), Some(&cold_profile)).unwrap();
     let observed = compile_file_observed(request(&w.0, &roots), Some(&observed_profile)).unwrap();
     assert_eq!(cold, observed.artifact);
     let cold = serde_json::to_value(cold_profile.snapshot()).unwrap();
@@ -175,16 +169,12 @@ fn canonical_module_dedup_and_leaf_symlinks_preserve_cold_semantics() {
     assert!(observed.observations.validate());
     assert_eq!(
         observed.artifact,
-        CompilerSession::new()
-            .compile_file(request(&w.0, &roots))
-            .unwrap()
+        mag::compile_file(request(&w.0, &roots), None).unwrap()
     );
     std::fs::remove_file(w.0.join("two/a.mag")).unwrap();
     w.write("two/a.mag", "let value = 42");
     assert!(!observed.observations.validate());
-    let cold = CompilerSession::new()
-        .compile_file(request(&w.0, &roots))
-        .unwrap_err();
+    let cold = mag::compile_file(request(&w.0, &roots), None).unwrap_err();
     assert!(cold.to_string().contains("ambiguous"));
     std::fs::remove_file(w.0.join("two/a.mag")).unwrap();
     assert!(observed.observations.validate());

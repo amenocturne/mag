@@ -164,7 +164,7 @@ pub fn compile_file_observed(
     profiler: Option<&CompileProfiler>,
 ) -> Result<ObservedCompilation, MagError> {
     let observer = Observer::new();
-    let artifact = crate::compile_file_cold_observing(request, profiler, Some(observer.clone()))?;
+    let artifact = crate::compile_file_observing(request, profiler, Some(observer.clone()))?;
     let observations = observer.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(ObservedCompilation {
         artifact,

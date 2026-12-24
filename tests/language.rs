@@ -1,16 +1,50 @@
-use mag::{
-    compile as compile_artifact, compile_file_with_inputs,
-    compile_file_with_inputs_and_module_roots, compile_with_options, CompilerLimits,
-    CompilerOptions,
-};
-use serde_json::json;
+use mag::error::MagError;
+use mag::{CompileRequest, CompilerLimits, CompilerOptions, FileCompileRequest};
+use serde_json::{json, Value};
 use std::fs;
+use std::path::{Path, PathBuf};
 
-fn compile(
+fn compile(source: &str, source_dir: &Path) -> Result<Value, MagError> {
+    compile_with_limits(source, source_dir, CompilerLimits::default())
+}
+
+fn compile_with_limits(
     source: &str,
-    source_dir: &std::path::Path,
-) -> Result<serde_json::Value, mag::error::MagError> {
-    compile_artifact(source, source_dir)
+    source_dir: &Path,
+    limits: CompilerLimits,
+) -> Result<Value, MagError> {
+    mag::compile(
+        CompileRequest {
+            source,
+            source_dir,
+            inputs: json!({}),
+            module_roots: &[source_dir.to_path_buf()],
+            options: CompilerOptions { limits },
+        },
+        None,
+    )
+}
+
+/// Compiles `main.mag` of a directory that is also the only module root.
+fn compile_main(root: &Path, inputs: Value) -> Result<Value, MagError> {
+    compile_main_in(root, inputs, &[root.to_path_buf()])
+}
+
+fn compile_main_in(
+    source_dir: &Path,
+    inputs: Value,
+    module_roots: &[PathBuf],
+) -> Result<Value, MagError> {
+    mag::compile_file(
+        FileCompileRequest {
+            source_dir,
+            entry: "main.mag",
+            inputs,
+            module_roots,
+            options: CompilerOptions::default(),
+        },
+        None,
+    )
 }
 
 fn workspace(name: &str) -> std::path::PathBuf {
@@ -438,17 +472,15 @@ fn rust_compilation_returns_the_artifact_directly() {
             memoized_calls: 16_384,
         }
     );
-    let artifact = compile_artifact("artifact {answer: 42}", &root).unwrap();
+    let artifact = compile("artifact {answer: 42}", &root).unwrap();
     assert_eq!(artifact, json!({"answer": 42}));
 
-    let constrained = compile_with_options(
+    let constrained = compile_with_limits(
         "artifact {answer: 42}",
         &root,
-        CompilerOptions {
-            limits: CompilerLimits {
-                evaluation_steps: 0,
-                ..CompilerLimits::default()
-            },
+        CompilerLimits {
+            evaluation_steps: 0,
+            ..CompilerLimits::default()
         },
     );
     assert!(constrained.is_err());
@@ -767,13 +799,7 @@ artifact {exact: exact, field: exact.value, hole: hole, inferred: inferred, qual
     )
     .unwrap();
 
-    let artifact = compile_file_with_inputs_and_module_roots(
-        &root,
-        "main.mag",
-        json!({}),
-        std::slice::from_ref(&root),
-    )
-    .unwrap();
+    let artifact = compile_main_in(&root, json!({}), std::slice::from_ref(&root)).unwrap();
     assert_eq!(
         artifact,
         json!({
@@ -809,13 +835,7 @@ artifact(match value { case outcome.Outcome.Ok(answer) => answer, case outcome.O
 "#,
     )
     .unwrap();
-    let artifact = compile_file_with_inputs_and_module_roots(
-        &root,
-        "main.mag",
-        json!({}),
-        std::slice::from_ref(&root),
-    )
-    .unwrap();
+    let artifact = compile_main_in(&root, json!({}), std::slice::from_ref(&root)).unwrap();
     assert_eq!(artifact, json!(42));
 
     fs::write(
@@ -827,13 +847,7 @@ artifact(match value { case Choice.Ok(answer) => answer, case Error(message) => 
 "#,
     )
     .unwrap();
-    let artifact = compile_file_with_inputs_and_module_roots(
-        &root,
-        "main.mag",
-        json!({}),
-        std::slice::from_ref(&root),
-    )
-    .unwrap();
+    let artifact = compile_main_in(&root, json!({}), std::slice::from_ref(&root)).unwrap();
     assert_eq!(artifact, json!(0));
 
     let error = compile(
@@ -1148,9 +1162,7 @@ artifact(accept_left(right.types.Payload {value: 1}))
     )
     .unwrap();
 
-    let error = compile_file_with_inputs(&root, "main.mag", json!({}))
-        .unwrap_err()
-        .to_string();
+    let error = compile_main(&root, json!({})).unwrap_err().to_string();
     assert!(
         error.contains("left.types.Payload") && error.contains("right.types.Payload"),
         "same-shaped constructors from different modules must remain distinct: {error}"
@@ -1208,9 +1220,8 @@ fn immutable_host_inputs_expose_only_typed_projections() {
         "let inputs = 1\nimport core.input.{}\nartifact {local: (inputs: Int), contracts: core.input.contracts}",
     )
     .unwrap();
-    let loaded = compile_file_with_inputs(
+    let loaded = compile_main(
         &root,
-        "main.mag",
         json!({"factory_contracts":[{
             "identity":"x",
             "implementation":"private",
@@ -1245,7 +1256,7 @@ artifact {local: (inputs: Int), host: host_input("message", type_tag<String>())}
     )
     .unwrap();
 
-    let loaded = compile_file_with_inputs(&root, "main.mag", json!({"message":"hello"})).unwrap();
+    let loaded = compile_main(&root, json!({"message":"hello"})).unwrap();
     assert_eq!(loaded, json!({"local":1,"host":"hello"}));
 }
 
@@ -1258,15 +1269,13 @@ fn host_input_projection_reports_missing_and_mistyped_values() {
     )
     .unwrap();
 
-    let missing = compile_file_with_inputs(&root, "main.mag", json!({}))
-        .unwrap_err()
-        .to_string();
+    let missing = compile_main(&root, json!({})).unwrap_err().to_string();
     assert!(
         missing.contains("host input \"count\" is not present"),
         "{missing}"
     );
 
-    let mistyped = compile_file_with_inputs(&root, "main.mag", json!({"count":"many"}))
+    let mistyped = compile_main(&root, json!({"count":"many"}))
         .unwrap_err()
         .to_string();
     assert!(
@@ -1284,7 +1293,7 @@ fn host_input_projection_reports_missing_and_mistyped_values() {
             format!("artifact(host_input(\"value\", type_tag<{ty}>()))"),
         )
         .unwrap();
-        let error = compile_file_with_inputs(&root, "main.mag", json!({"value":value}))
+        let error = compile_main(&root, json!({"value":value}))
             .unwrap_err()
             .to_string();
         assert!(error.contains(&format!("expected {ty}")), "{error}");
@@ -1295,9 +1304,8 @@ fn host_input_projection_reports_missing_and_mistyped_values() {
         "type Step {enabled: Bool, label: String}\ntype Config {steps: List<Step>}\nartifact(host_input(\"config\", type_tag<Config>()))",
     )
     .unwrap();
-    let nested = compile_file_with_inputs(
+    let nested = compile_main(
         &root,
-        "main.mag",
         json!({"config":{"steps":[{"enabled":"yes","label":"build"}]}}),
     )
     .unwrap_err()
@@ -1319,13 +1327,11 @@ artifact(get(manifest, "read_only"))
     )
     .unwrap();
 
-    let loaded = compile_file_with_inputs(&root, "main.mag", json!({})).unwrap();
+    let loaded = compile_main(&root, json!({})).unwrap();
     assert_eq!(loaded, json!(["read_file", "read_image"]));
 
     fs::write(&file, "not json").unwrap();
-    let error = compile_file_with_inputs(&root, "main.mag", json!({}))
-        .unwrap_err()
-        .to_string();
+    let error = compile_main(&root, json!({})).unwrap_err().to_string();
     assert!(error.contains("cannot parse JSON toolsets.json"), "{error}");
 }
 
@@ -1398,13 +1404,9 @@ fn host_inputs_are_opaque_outside_typed_projections() {
         "artifact(get(inputs, \":contracts\"))",
     )
     .unwrap();
-    let error = compile_file_with_inputs(
-        &root,
-        "main.mag",
-        json!({"contracts":[{"identity":"worker"}]}),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = compile_main(&root, json!({"contracts":[{"identity":"worker"}]}))
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("get expects a record"), "{error}");
 }
 
@@ -1499,9 +1501,7 @@ fn circular_modules_report_the_cycle() {
     fs::write(root.join("core/a.mag"), "import core.b.{}").unwrap();
     fs::write(root.join("core/b.mag"), "import core.a.{}").unwrap();
     fs::write(root.join("main.mag"), "import core.a.{}\nartifact {}").unwrap();
-    let error = compile_file_with_inputs(&root, "main.mag", json!({}))
-        .unwrap_err()
-        .to_string();
+    let error = compile_main(&root, json!({})).unwrap_err().to_string();
     assert!(
         error.contains("circular import: core.a -> core.b -> core.a"),
         "{error}"
@@ -1521,13 +1521,7 @@ fn entry_and_module_search_roots_are_independent() {
         "import core.types.{}\nartifact {marker: core.types.marker}",
     )
     .unwrap();
-    let loaded = compile_file_with_inputs_and_module_roots(
-        &entry_root,
-        "main.mag",
-        json!({}),
-        &[library_root],
-    )
-    .unwrap();
+    let loaded = compile_main_in(&entry_root, json!({}), &[library_root]).unwrap();
     assert_eq!(loaded["marker"], 42);
 }
 
@@ -1543,10 +1537,9 @@ fn duplicate_canonical_modules_across_roots_are_rejected() {
     fs::write(left.join("core/types.mag"), "let side = \"left\"").unwrap();
     fs::write(right.join("core/types.mag"), "let side = \"right\"").unwrap();
     fs::write(entry.join("main.mag"), "import core.types.{}\nartifact {}").unwrap();
-    let error =
-        compile_file_with_inputs_and_module_roots(&entry, "main.mag", json!({}), &[left, right])
-            .unwrap_err()
-            .to_string();
+    let error = compile_main_in(&entry, json!({}), &[left, right])
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("ambiguous across search roots"), "{error}");
 }
 
@@ -1960,7 +1953,7 @@ fn type_schema_preserves_qualified_nominals_and_substitutes_generics() {
         "import core.types.{}\nartifact(core.types.schema)",
     )
     .unwrap();
-    let artifact = compile_file_with_inputs(&root, "main.mag", json!({})).unwrap();
+    let artifact = compile_main(&root, json!({})).unwrap();
     assert_eq!(artifact["version"], 2);
     assert_eq!(artifact["root"]["kind"], "named");
     assert_eq!(artifact["root"]["name"], "core.types.Box");
@@ -2282,13 +2275,7 @@ artifact {map_value: core.map.get(map, 1), map_count: core.map.count(map), set_m
     .unwrap();
     let module_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib");
     assert_eq!(
-        compile_file_with_inputs_and_module_roots(
-            &root,
-            "main.mag",
-            json!({}),
-            std::slice::from_ref(&module_root)
-        )
-        .unwrap(),
+        compile_main_in(&root, json!({}), std::slice::from_ref(&module_root)).unwrap(),
         json!({"map_value":"one", "map_count":1, "set_member":true, "set_count":1})
     );
 
@@ -2301,13 +2288,7 @@ let set = core.set.insert(core.set.empty<String>(), "ready")
 artifact(core.set.insert(set, "ready"))"#,
     ] {
         fs::write(root.join("main.mag"), source).unwrap();
-        assert!(compile_file_with_inputs_and_module_roots(
-            &root,
-            "main.mag",
-            json!({}),
-            std::slice::from_ref(&module_root)
-        )
-        .is_err());
+        assert!(compile_main_in(&root, json!({}), std::slice::from_ref(&module_root)).is_err());
     }
 }
 

@@ -100,9 +100,7 @@ fn seeded_hit_is_exact_bytes_and_zero_compiler_work_after_unrelated_edits() {
     assert_eq!(profiler.snapshot(), CompileProfile::default());
     assert!(hit.cache.lookup_duration_ns > 0);
     assert_eq!(hit.cache.publication_duration_ns, 0);
-    let cold = crate::CompilerSession::new()
-        .compile_file(f.request())
-        .unwrap();
+    let cold = crate::compile_file(f.request(), None).unwrap();
     assert_eq!(hit.bytes, serialize_artifact(&cold).unwrap());
 }
 
@@ -170,9 +168,7 @@ fn stable_roots_recheck_new_module_and_json_ambiguity_and_cold_precedence() {
             Ok(CompilerBuildId::from_executable_bytes(b"A"))
         })
         .unwrap_err();
-        let cold = crate::CompilerSession::new()
-            .compile_file(f.request())
-            .unwrap_err();
+        let cold = crate::compile_file(f.request(), None).unwrap_err();
         assert_eq!(cached.to_string(), cold.to_string());
         assert!(cached.to_string().contains("ambiguous"));
         f.write("main.mag", "artifact(");
@@ -385,9 +381,7 @@ fn deleted_entry_and_failures_are_recompiled_without_publishing() {
                     Ok(CompilerBuildId::from_executable_bytes(b"A"))
                 })
                 .unwrap_err();
-            let cold = crate::CompilerSession::new()
-                .compile_file(f.request())
-                .unwrap_err();
+            let cold = crate::compile_file(f.request(), None).unwrap_err();
             assert_eq!(cached.to_string(), cold.to_string());
             assert!(profiler.snapshot().total_duration_ns > 0);
             assert_eq!(f.records().len(), 1);

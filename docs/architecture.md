@@ -18,7 +18,7 @@ parser -> authored module IR -> checked IR -> evaluation -> artifact serializati
 
 ## Cold sessions and local cost invariants
 
-- **Cold-only compilation (`src/session.rs`, `src/lib.rs`):** `CompilerSession` accepts explicit `CompileRequest` (in-memory entry) and `FileCompileRequest` (file-backed entry) values carrying the source directory, host inputs, module roots, and `CompilerOptions`. Every call creates independent compiler state; `CompilerSessionStats` accounts for requests without implying a cache. Free `compile_*` and `compile_file_*` functions use the same cold implementation.
+- **Cold-only compilation (`src/lib.rs`):** `mag::compile` takes a `CompileRequest` (in-memory entry) and `mag::compile_file` a `FileCompileRequest` (entry file). A request carries the source directory, host inputs, module roots, and `CompilerOptions`, all of them explicit. Every call creates independent compiler state.
 - **One declaration table (`src/env.rs`):** A canonical name has one nominal declaration per compilation. Declarations are looked up in that table by name, never in frames, so a call environment is the function's captured scopes plus one fresh frame.
 - **Frame collection by reference (`src/env.rs`):** Collecting unreachable frames walks live values without copying them.
 - **Held results survive a frame collection (`src/env.rs`, `src/eval.rs`):** A collection can start in any call, while the evaluator holds results that no frame reaches yet, such as arguments waiting for the next one. Every evaluated expression and callback therefore holds its result until the expression around it is done; a fold holds only its last accumulator.
@@ -33,7 +33,7 @@ parser -> authored module IR -> checked IR -> evaluation -> artifact serializati
 
 - **Inclusive, non-additive phases:** Evaluation durations include nested checking and module work, so phases overlap and must not be summed.
 - **Complete attempt timing:** `total_duration_ns` covers the complete compile/load attempt on both success and failure. A phase is recorded whenever it starts, even if it returns an error.
-- **Side-effect-free on errors and outputs:** A profiler passed to `CompilerSession::compile_with_profiler` or `compile_file_with_profiler` can be snapshotted after an error without changing the returned `MagError`. Profiling never alters successful artifacts or the CLI's artifact stdout.
+- **Side-effect-free on errors and outputs:** A profiler passed to `mag::compile` or `mag::compile_file` can be snapshotted after an error without changing the returned `MagError`. Profiling never alters successful artifacts or the CLI's artifact stdout.
 - **Parser accounting:** Entries and modules record lexing and parsing separately; parsing includes building the authored IR.
 - **`module_cache_hits`:** Counts repeated module requests served by the module table of the single program currently being compiled. It is deterministic per-program accounting, not a cache shared across compilations.
 

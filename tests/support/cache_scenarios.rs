@@ -1,6 +1,6 @@
 use mag::error::MagError;
 use mag::profile::{CompileProfile, CompileProfiler};
-use mag::{CompilerOptions, CompilerSession, CompilerSessionStats, FileCompileRequest};
+use mag::{CompilerOptions, FileCompileRequest};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,6 @@ enum SemanticOutcome {
 pub struct CacheScenarioSample {
     semantic_observation: SemanticOutcome,
     pub compile_profile: CompileProfile,
-    pub session_stats: CompilerSessionStats,
     pub target_duration_ns: u64,
 }
 
@@ -67,7 +66,7 @@ pub fn run_project_sample(name: &str) {
         Some(&profiler),
         || Ok(CompilerBuildId::from_executable_bytes(b"scenario-endpoint")),
     );
-    let cold = prepared.session.compile_file(prepared.request());
+    let cold = mag::compile_file(prepared.request(), None);
     let cached = cached.map(|out| {
         let hit = matches!(out.cache.status, CacheStatus::Hit);
         assert_eq!(
@@ -114,15 +113,12 @@ pub fn run_batch(name: &str, batch_count: u64) -> (Vec<CacheScenarioSample>, u64
 fn execute_prepared(prepared: &PreparedScenario, name: &str) -> CacheScenarioSample {
     let profiler = CompileProfiler::new();
     let started = Instant::now();
-    let result = prepared
-        .session
-        .compile_file_with_profiler(prepared.request(), &profiler);
+    let result = mag::compile_file(prepared.request(), Some(&profiler));
     let target_duration_ns = nanos(started.elapsed());
     let semantic_observation = observe(result, &prepared.root);
     let sample = CacheScenarioSample {
         semantic_observation,
         compile_profile: profiler.snapshot(),
-        session_stats: prepared.session.stats(),
         target_duration_ns,
     };
     assert_expected(name, &sample);
@@ -136,7 +132,6 @@ struct PreparedScenario {
     module_roots: Vec<PathBuf>,
     inputs: Value,
     options: CompilerOptions,
-    session: CompilerSession,
     project_cache: bool,
 }
 
@@ -156,7 +151,6 @@ impl PreparedScenario {
             module_roots: vec![source_dir],
             inputs: json!({}),
             options: CompilerOptions::default(),
-            session: CompilerSession::new(),
             project_cache: false,
         };
         this.seed(name);
@@ -302,7 +296,7 @@ impl PreparedScenario {
             })
             .map(|out| serde_json::from_slice(&out.bytes).expect("artifact"))
         } else {
-            self.session.compile_file(self.request())
+            mag::compile_file(self.request(), None)
         }
     }
 
@@ -383,10 +377,6 @@ fn assert_expected(name: &str, sample: &CacheScenarioSample) {
         "identical-repeat-broken-module" => {
             assert_error_class(sample, "unresolved");
             assert_error_message(sample, "unresolved symbol: missing");
-            assert_eq!(
-                sample.session_stats.cold_compilations, sample.session_stats.file_compile_requests,
-                "identical failures must perform cold work rather than be cached"
-            );
             assert!(sample.compile_profile.phases.module_read_ns > 0);
         }
         "entry-bytes-changed" | "transitive-module-changed" | "broken-module-repaired" => {
@@ -410,17 +400,6 @@ fn assert_expected(name: &str, sample: &CacheScenarioSample) {
         other => panic!("unknown cache scenario {other}"),
     }
     assert!(sample.compile_profile.total_duration_ns > 0);
-    assert_session_accounting(sample);
-}
-
-fn assert_session_accounting(sample: &CacheScenarioSample) {
-    let stats = sample.session_stats;
-    let requests = stats.memory_compile_requests + stats.file_compile_requests;
-    assert_eq!(
-        stats.successful_compilations + stats.failed_compilations,
-        requests
-    );
-    assert!(stats.cold_compilations <= requests);
 }
 
 fn assert_error_class(sample: &CacheScenarioSample, expected: &str) {

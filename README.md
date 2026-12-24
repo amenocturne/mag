@@ -108,10 +108,20 @@ Add `mag` to your `Cargo.toml` and compile a file directly to a `serde_json::Val
 ```rust
 use std::path::Path;
 
-let artifact = mag::compile_file(Path::new("./mag"), "main.mag")?;
+let source_dir = Path::new("./mag");
+let artifact = mag::compile_file(
+    mag::FileCompileRequest {
+        source_dir,
+        entry: "main.mag",
+        inputs: serde_json::json!({}),
+        module_roots: &[source_dir.to_path_buf()],
+        options: mag::CompilerOptions::default(),
+    },
+    None,
+)?;
 ```
 
-For host inputs, explicit module roots, resource limits, profiling, and project caching, see `CompilerSession`, `project_config`, and `project_cache` via `cargo doc --open` or [docs/architecture.md](docs/architecture.md).
+`mag::compile` takes the entry program as text instead. The second argument is an optional `profile::CompileProfiler`. For projects with a `mag.toml` and for caching, see `project_config` and `project_cache` via `cargo doc --open` or [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
 

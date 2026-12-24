@@ -266,7 +266,7 @@ pub fn build_in_with_identity(
         cache.publication_duration_ns = nanos(started);
         bytes
     } else {
-        let artifact = crate::compile_file_cold(request, profiler)?;
+        let artifact = crate::compile_file(request, profiler)?;
         serialize_artifact(&artifact)?
     };
     Ok(BuildOutput { bytes, cache })

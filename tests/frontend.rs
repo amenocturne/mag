@@ -1,6 +1,34 @@
-use mag::{compile, compile_file};
+use mag::error::MagError;
+use mag::{CompileRequest, CompilerOptions, FileCompileRequest};
+use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
+
+fn compile(source: &str, source_dir: &Path) -> Result<Value, MagError> {
+    mag::compile(
+        CompileRequest {
+            source,
+            source_dir,
+            inputs: json!({}),
+            module_roots: &[source_dir.to_path_buf()],
+            options: CompilerOptions::default(),
+        },
+        None,
+    )
+}
+
+fn compile_file(source_dir: &Path, entry: &str) -> Result<Value, MagError> {
+    mag::compile_file(
+        FileCompileRequest {
+            source_dir,
+            entry,
+            inputs: json!({}),
+            module_roots: &[source_dir.to_path_buf()],
+            options: CompilerOptions::default(),
+        },
+        None,
+    )
+}
 
 fn workspace(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("mag-frontend-{}-{name}", std::process::id()));

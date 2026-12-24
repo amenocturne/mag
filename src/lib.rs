@@ -12,17 +12,15 @@ pub mod project_cache;
 pub mod project_config;
 mod resolver;
 pub mod schema;
-pub mod session;
 mod syntax;
 pub mod types;
 
 use ast::Value;
 use env::Env;
 use error::MagError;
-use profile::{CompileProfile, CompileProfiler, Phase};
+use profile::{CompileProfiler, Phase};
 use serde::{Deserialize, Serialize};
-pub use session::{CompileRequest, CompilerSession, CompilerSessionStats, FileCompileRequest};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Resource bounds applied during one compilation.
 /// These limits bound cost and failure; they do not alter successful values.
@@ -68,109 +66,33 @@ pub struct CompilerOptions {
     pub limits: CompilerLimits,
 }
 
-pub fn compile(source: &str, source_dir: &Path) -> Result<serde_json::Value, MagError> {
-    compile_with_options(source, source_dir, CompilerOptions::default())
+/// Everything that decides what compiling an in-memory entry program gives.
+#[derive(Debug, Clone)]
+pub struct CompileRequest<'a> {
+    pub source: &'a str,
+    /// The directory the program's file inputs are relative to.
+    pub source_dir: &'a Path,
+    pub inputs: serde_json::Value,
+    /// Where imports are searched. The source directory is one only if listed.
+    pub module_roots: &'a [PathBuf],
+    pub options: CompilerOptions,
 }
 
-pub fn compile_with_options(
-    source: &str,
-    source_dir: &Path,
-    options: CompilerOptions,
-) -> Result<serde_json::Value, MagError> {
-    compile_with_inputs_and_options(
-        source,
-        source_dir,
-        serde_json::Value::Object(Default::default()),
-        options,
-    )
+/// Everything that decides what compiling an entry file gives.
+#[derive(Debug, Clone)]
+pub struct FileCompileRequest<'a> {
+    pub source_dir: &'a Path,
+    /// The entry file, relative to `source_dir`.
+    pub entry: &'a str,
+    pub inputs: serde_json::Value,
+    /// Where imports are searched. The source directory is one only if listed.
+    pub module_roots: &'a [PathBuf],
+    pub options: CompilerOptions,
 }
 
-pub fn compile_with_inputs(
-    source: &str,
-    source_dir: &Path,
-    inputs: serde_json::Value,
-) -> Result<serde_json::Value, MagError> {
-    compile_with_inputs_and_options(source, source_dir, inputs, CompilerOptions::default())
-}
-
-pub fn compile_with_inputs_and_options(
-    source: &str,
-    source_dir: &Path,
-    inputs: serde_json::Value,
-    options: CompilerOptions,
-) -> Result<serde_json::Value, MagError> {
-    compile_with_inputs_and_module_roots_and_options(
-        source,
-        source_dir,
-        inputs,
-        &[source_dir.to_path_buf()],
-        options,
-    )
-}
-
-pub fn compile_with_inputs_and_module_roots(
-    source: &str,
-    source_dir: &Path,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-) -> Result<serde_json::Value, MagError> {
-    compile_with_inputs_and_module_roots_and_options(
-        source,
-        source_dir,
-        inputs,
-        module_roots,
-        CompilerOptions::default(),
-    )
-}
-
-pub fn compile_with_inputs_and_module_roots_and_options(
-    source: &str,
-    source_dir: &Path,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    options: CompilerOptions,
-) -> Result<serde_json::Value, MagError> {
-    CompilerSession::new().compile(CompileRequest {
-        source,
-        source_dir,
-        inputs,
-        module_roots,
-        options,
-    })
-}
-
-pub fn compile_profiled(
-    source: &str,
-    source_dir: &Path,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-) -> Result<(serde_json::Value, CompileProfile), MagError> {
-    compile_profiled_with_options(
-        source,
-        source_dir,
-        inputs,
-        module_roots,
-        CompilerOptions::default(),
-    )
-}
-
-pub fn compile_profiled_with_options(
-    source: &str,
-    source_dir: &Path,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    options: CompilerOptions,
-) -> Result<(serde_json::Value, CompileProfile), MagError> {
-    CompilerSession::new().compile_profiled(CompileRequest {
-        source,
-        source_dir,
-        inputs,
-        module_roots,
-        options,
-    })
-}
-
-pub(crate) fn compile_cold(
+/// Compiles an in-memory entry program. Nothing is kept between calls. The
+/// profiler, if any, can be read after a failure too.
+pub fn compile(
     request: CompileRequest<'_>,
     profiler: Option<&CompileProfiler>,
 ) -> Result<serde_json::Value, MagError> {
@@ -183,174 +105,25 @@ pub(crate) fn compile_cold(
         options,
     } = request;
     let _fuel = eval::fuel::install(options.limits);
-    let mut env = Env::new_with_stdlib_source_dir_module_roots_profiler_and_limits(
+    let env = Env::new_with_stdlib_source_dir_module_roots_profiler_and_limits(
         source_dir,
         module_roots.to_vec(),
         profiler.cloned(),
         options.limits,
     );
-    env.define("inputs", Value::HostInputs(inputs.into()));
-    let source_snapshot = diagnostic::SourceSnapshot::named("<memory>", source);
-    let module = syntax::parse_source(&source_snapshot, profiler, syntax::SourceRole::Entry)?;
-
-    let phase = profiler.map(|profiler| profiler.start_phase(Phase::EntryEvaluate));
-    let value = eval::eval_program(&mut env, &module)?;
-    drop(phase);
-
-    let phase = profiler.map(|profiler| profiler.start_phase(Phase::ArtifactConversion));
-    let artifact = extract_artifact(value, "top-level program")?;
-    drop(phase);
-
-    Ok(artifact)
+    let source = diagnostic::SourceSnapshot::named("<memory>", source);
+    compile_entry(env, &source, inputs, profiler)
 }
 
-pub fn compile_file(source_dir: &Path, entry: &str) -> Result<serde_json::Value, MagError> {
-    compile_file_with_options(source_dir, entry, CompilerOptions::default())
-}
-
-pub fn compile_file_with_options(
-    source_dir: &Path,
-    entry: &str,
-    options: CompilerOptions,
-) -> Result<serde_json::Value, MagError> {
-    compile_file_with_inputs_and_options(
-        source_dir,
-        entry,
-        serde_json::Value::Object(Default::default()),
-        options,
-    )
-}
-
-pub fn compile_file_with_inputs(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-) -> Result<serde_json::Value, MagError> {
-    compile_file_with_inputs_and_options(source_dir, entry, inputs, CompilerOptions::default())
-}
-
-pub fn compile_file_with_inputs_and_options(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    options: CompilerOptions,
-) -> Result<serde_json::Value, MagError> {
-    compile_file_with_inputs_and_module_roots_and_options(
-        source_dir,
-        entry,
-        inputs,
-        &[source_dir.to_path_buf()],
-        options,
-    )
-}
-
-pub fn compile_file_with_inputs_and_module_roots(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-) -> Result<serde_json::Value, MagError> {
-    compile_file_with_inputs_and_module_roots_and_options(
-        source_dir,
-        entry,
-        inputs,
-        module_roots,
-        CompilerOptions::default(),
-    )
-}
-
-pub fn compile_file_with_inputs_and_module_roots_and_options(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    options: CompilerOptions,
-) -> Result<serde_json::Value, MagError> {
-    CompilerSession::new().compile_file(FileCompileRequest {
-        source_dir,
-        entry,
-        inputs,
-        module_roots,
-        options,
-    })
-}
-
-pub fn compile_file_profiled(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-) -> Result<(serde_json::Value, CompileProfile), MagError> {
-    compile_file_profiled_with_options(
-        source_dir,
-        entry,
-        inputs,
-        module_roots,
-        CompilerOptions::default(),
-    )
-}
-
-pub fn compile_file_profiled_with_options(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    options: CompilerOptions,
-) -> Result<(serde_json::Value, CompileProfile), MagError> {
-    CompilerSession::new().compile_file_profiled(FileCompileRequest {
-        source_dir,
-        entry,
-        inputs,
-        module_roots,
-        options,
-    })
-}
-
-pub fn compile_file_with_profiler(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    profiler: &CompileProfiler,
-) -> Result<serde_json::Value, MagError> {
-    compile_file_with_profiler_and_options(
-        source_dir,
-        entry,
-        inputs,
-        module_roots,
-        profiler,
-        CompilerOptions::default(),
-    )
-}
-
-pub fn compile_file_with_profiler_and_options(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    profiler: &CompileProfiler,
-    options: CompilerOptions,
-) -> Result<serde_json::Value, MagError> {
-    CompilerSession::new().compile_file_with_profiler(
-        FileCompileRequest {
-            source_dir,
-            entry,
-            inputs,
-            module_roots,
-            options,
-        },
-        profiler,
-    )
-}
-
-pub(crate) fn compile_file_cold(
+/// Compiles an entry file, like [`compile`].
+pub fn compile_file(
     request: FileCompileRequest<'_>,
     profiler: Option<&CompileProfiler>,
 ) -> Result<serde_json::Value, MagError> {
-    compile_file_cold_observing(request, profiler, None)
+    compile_file_observing(request, profiler, None)
 }
 
-pub(crate) fn compile_file_cold_observing(
+pub(crate) fn compile_file_observing(
     request: FileCompileRequest<'_>,
     profiler: Option<&CompileProfiler>,
     observer: Option<observation::Observer>,
@@ -383,19 +156,25 @@ pub(crate) fn compile_file_cold_observing(
         &path,
         &source,
     );
+    let source = diagnostic::SourceSnapshot::file(&path, &source);
+    compile_entry(env, &source, inputs, profiler)
+}
+
+fn compile_entry(
+    mut env: Env,
+    source: &diagnostic::SourceSnapshot,
+    inputs: serde_json::Value,
+    profiler: Option<&CompileProfiler>,
+) -> Result<serde_json::Value, MagError> {
     env.define("inputs", Value::HostInputs(inputs.into()));
-    let source_snapshot = diagnostic::SourceSnapshot::file(&path, &source);
-    let module = syntax::parse_source(&source_snapshot, profiler, syntax::SourceRole::Entry)?;
+    let module = syntax::parse_source(source, profiler, syntax::SourceRole::Entry)?;
 
     let phase = profiler.map(|profiler| profiler.start_phase(Phase::EntryEvaluate));
     let value = eval::eval_program(&mut env, &module)?;
     drop(phase);
 
-    let phase = profiler.map(|profiler| profiler.start_phase(Phase::ArtifactConversion));
-    let artifact = extract_artifact(value, "top-level program")?;
-    drop(phase);
-
-    Ok(artifact)
+    let _phase = profiler.map(|profiler| profiler.start_phase(Phase::ArtifactConversion));
+    extract_artifact(value, "top-level program")
 }
 
 fn extract_artifact(value: Value, source: &str) -> Result<serde_json::Value, MagError> {

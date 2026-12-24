@@ -1,4 +1,6 @@
+use mag::error::MagError;
 use mag::profile::{CompileProfile, CompileProfiler};
+use mag::{CompileRequest, CompilerOptions, FileCompileRequest};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,17 +16,27 @@ fn temp_dir(label: &str) -> PathBuf {
     path
 }
 
+fn compile_file(
+    source_dir: &Path,
+    entry: &str,
+    profiler: &CompileProfiler,
+) -> Result<serde_json::Value, MagError> {
+    mag::compile_file(
+        FileCompileRequest {
+            source_dir,
+            entry,
+            inputs: json!({}),
+            module_roots: &[source_dir.to_path_buf()],
+            options: CompilerOptions::default(),
+        },
+        Some(profiler),
+    )
+}
+
 fn profile(root: &Path, source: &str) -> CompileProfile {
     fs::write(root.join("main.mag"), source).expect("entry");
     let profiler = CompileProfiler::new();
-    mag::compile_file_with_profiler(
-        root,
-        "main.mag",
-        json!({}),
-        &[root.to_path_buf()],
-        &profiler,
-    )
-    .expect("profiled load");
+    compile_file(root, "main.mag", &profiler).expect("profiled load");
     profiler.snapshot()
 }
 
@@ -69,23 +81,17 @@ fn profiled_file_compile_reports_phases_and_deterministic_work() {
 fn failed_in_memory_compile_preserves_error_and_profile() {
     let root = temp_dir("compile-failure");
     let roots = [root.clone()];
-    let source = "artifact(1 + \"x\")";
+    let request = CompileRequest {
+        source: "artifact(1 + \"x\")",
+        source_dir: &root,
+        inputs: json!({}),
+        module_roots: &roots,
+        options: CompilerOptions::default(),
+    };
     let ordinary_error =
-        mag::compile_with_inputs_and_module_roots(source, &root, json!({}), &roots)
-            .expect_err("fixture must fail without profiling");
+        mag::compile(request.clone(), None).expect_err("fixture must fail without profiling");
     let profiler = CompileProfiler::new();
-    let error = mag::CompilerSession::new()
-        .compile_with_profiler(
-            mag::CompileRequest {
-                source,
-                source_dir: &root,
-                inputs: json!({}),
-                module_roots: &roots,
-                options: mag::CompilerOptions::default(),
-            },
-            &profiler,
-        )
-        .expect_err("fixture must fail");
+    let error = mag::compile(request, Some(&profiler)).expect_err("fixture must fail");
     let profile = profiler.snapshot();
 
     assert_eq!(
@@ -148,14 +154,7 @@ fn failed_file_compile_records_total_and_every_started_entry_phase() {
             fs::write(root.join(entry), source).expect("entry");
         }
         let profiler = CompileProfiler::new();
-        let error = mag::compile_file_with_profiler(
-            &root,
-            entry,
-            json!({}),
-            std::slice::from_ref(&root),
-            &profiler,
-        )
-        .expect_err("fixture must fail");
+        let error = compile_file(&root, entry, &profiler).expect_err("fixture must fail");
         let profile = profiler.snapshot();
         let phases = serde_json::to_value(&profile.phases).expect("phase json");
 
@@ -191,14 +190,7 @@ fn failed_module_work_records_started_nested_phases() {
             fs::write(root.join(module_entry), source).expect("module");
         }
         let profiler = CompileProfiler::new();
-        let error = mag::compile_file_with_profiler(
-            &root,
-            "main.mag",
-            json!({}),
-            std::slice::from_ref(&root),
-            &profiler,
-        )
-        .expect_err("fixture must fail");
+        let error = compile_file(&root, "main.mag", &profiler).expect_err("fixture must fail");
         let profile = profiler.snapshot();
         let phases = serde_json::to_value(&profile.phases).expect("phase json");
 
