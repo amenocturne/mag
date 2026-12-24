@@ -1,5 +1,6 @@
 use crate::authored::{
-    BlockItem, ConstructorArguments, Expr, Function, Lambda, NamePath, Place, Type, TypeArgument,
+    BlockItem, ConstructorArguments, Expr, Function, Lambda, MatchArm, NamePath, Place, Type,
+    TypeArgument,
 };
 use crate::checked::{
     BindingId, CheckedBinding, CheckedBlock, CheckedExpr, CheckedExprKind, CheckedFn,
@@ -51,29 +52,20 @@ fn block_expr(item: &BlockItem) -> Option<&Expr> {
 }
 
 fn function_parameter_names(expression: &Expr) -> Option<Vec<String>> {
-    let function = match expression {
-        Expr::Function(function) => function,
+    match expression {
+        Expr::Function(function) => {
+            let names = function.params.iter().map(|parameter| &parameter.name);
+            Some(names.cloned().collect())
+        }
         Expr::Lambda(lambda) => {
-            return Some(
-                lambda
-                    .params
-                    .iter()
-                    .map(|parameter| parameter.name.clone())
-                    .collect(),
-            )
+            let names = lambda.params.iter().map(|parameter| &parameter.name);
+            Some(names.cloned().collect())
         }
         Expr::Ascribe { value, .. } | Expr::Annotate { value, .. } => {
-            return function_parameter_names(value)
+            function_parameter_names(value)
         }
-        _ => return None,
-    };
-    Some(
-        function
-            .params
-            .iter()
-            .map(|parameter| parameter.name.clone())
-            .collect(),
-    )
+        _ => None,
+    }
 }
 
 /// The type that a function literal states, where `vars` are in scope around it.
@@ -115,9 +107,7 @@ pub fn check_call(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut subst = HashMap::new();
-    let mut order = (0..function.param_types.len()).collect::<Vec<_>>();
-    order.sort_by_key(|index| has_type_variables(&function.param_types[*index]));
-    for index in order {
+    for index in concrete_first(&function.param_types) {
         let actual = &actual_types[index];
         let expected = function.param_types[index].substitute(&subst);
         compatible(env, actual, &expected, &mut subst).map_err(MagError::Type)?;
@@ -148,9 +138,7 @@ pub fn check_resolved_call(
         .iter()
         .map(|(name, ty)| (name.clone(), ty.clone()))
         .collect::<HashMap<_, _>>();
-    let mut order = (0..function.param_types.len()).collect::<Vec<_>>();
-    order.sort_by_key(|index| has_type_variables(&function.param_types[*index]));
-    for index in order {
+    for index in concrete_first(&function.param_types) {
         let expected = function.param_types[index].substitute(&substitution);
         compatible(env, &resolved_params[index], &expected, &mut substitution)
             .map_err(MagError::Type)?;
@@ -159,6 +147,72 @@ pub fn check_resolved_call(
     compatible(env, result, &expected_result, &mut substitution).map_err(MagError::Type)?;
     validate_equality_requirements(env, &function.equality_requirements(), &substitution)?;
     Ok((result.as_ref().clone(), substitution))
+}
+
+/// The order in which arguments are compared with their parameters: a parameter
+/// without type variables has nothing to learn from the others, and what an
+/// argument says about a variable must not hide that another one does not fit.
+fn concrete_first(params: &[MagType]) -> Vec<usize> {
+    let mut order = (0..params.len()).collect::<Vec<_>>();
+    order.sort_by_key(|index| has_type_variables(&params[*index]));
+    order
+}
+
+/// Of several matches, keeps the only one that is `preferred`, if it is the only one.
+fn prefer_only<T>(matches: &mut Vec<T>, preferred: impl Fn(&T) -> bool) {
+    if matches.iter().filter(|found| preferred(found)).count() == 1 {
+        matches.retain(preferred);
+    }
+}
+
+fn is_function(ty: &MagType) -> bool {
+    matches!(ty, MagType::Function(_, _))
+}
+
+fn ambiguous_overload<'a>(name: &str, types: impl Iterator<Item = &'a MagType>) -> MagError {
+    MagError::Type(format!(
+        "ambiguous overload {name}; candidates: {}",
+        types
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+fn ambiguous_call(name: &str) -> MagError {
+    MagError::Type(format!("ambiguous overload {name} for call"))
+}
+
+fn duplicate_overload(name: &str, ty: &MagType) -> MagError {
+    MagError::Type(format!("duplicate visible overload {name}: {ty}"))
+}
+
+fn not_generic(name: &str) -> MagError {
+    MagError::Type(format!(
+        "{name} is not a generic function and does not accept explicit type arguments"
+    ))
+}
+
+fn type_arguments_without_a_name() -> MagError {
+    MagError::Type(
+        "explicit type arguments require an immediate call to a named generic function".into(),
+    )
+}
+
+fn record_without_a_type() -> MagError {
+    MagError::Type("standalone record values are unsupported; use a named type or Map".into())
+}
+
+fn branches_differ(then_branch: &MagType, else_branch: &MagType) -> MagError {
+    MagError::Type(format!(
+        "if branches must return one compatible type, got {then_branch} and {else_branch}"
+    ))
+}
+
+fn arms_differ(before: &MagType, arm: &MagType) -> MagError {
+    MagError::Type(format!(
+        "match arms must return one compatible type, got {before} and {arm}"
+    ))
 }
 
 /// Why inference has no type for an expression. It reads the types an expression
@@ -184,57 +238,7 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
         Expr::Int(_) => Ok(MagType::Int),
         Expr::Float(_) => Ok(MagType::Float),
         Expr::Str(_) => Ok(MagType::String),
-        Expr::Name(name) => match local_candidates(locals, name).as_slice() {
-            [candidate] if !candidate.generic_binders.is_empty() => Err(InferError::NeedsChecking),
-            [candidate] => Ok(candidate.ty.clone()),
-            candidates if !candidates.is_empty() => {
-                let data = candidates
-                    .iter()
-                    .filter(|candidate| !matches!(candidate.ty, MagType::Function(_, _)))
-                    .collect::<Vec<_>>();
-                match data.as_slice() {
-                    [candidate] => Ok(candidate.ty.clone()),
-                    _ => Err(MagError::Type(format!(
-                        "ambiguous overload {name}; candidates: {}",
-                        candidates
-                            .iter()
-                            .map(|candidate| candidate.ty.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                    .into()),
-                }
-            }
-            _ => {
-                let value = env.lookup(name).ok();
-                if matches!(&value, Some(Value::Fn(function)) if !function.checked.type_params.is_empty())
-                {
-                    return Err(InferError::NeedsChecking);
-                }
-                if let Some(ty) = value.and_then(|value| value_type(&value)) {
-                    return Ok(ty);
-                }
-                let names_value = |path: &str| {
-                    !local_candidates(locals, path).is_empty()
-                        || env
-                            .lookup_candidates(path)
-                            .iter()
-                            .any(|value| !matches!(value, Value::Type(_) | Value::TypeDecl(_)))
-                };
-                match dotted_reference(env, &mentioned_type_variables(locals), name, names_value) {
-                    Some(DottedReference::Constructor(owner)) => {
-                        infer_construct(env, locals, owner, name.last(), ConstructorPayload::Bare)
-                    }
-                    Some(DottedReference::Field { value, fields }) => {
-                        let ty = infer(env, locals, &Expr::Name(value))?;
-                        Ok(fields
-                            .iter()
-                            .try_fold(ty, |ty, field| record_field(env, &ty, field, None))?)
-                    }
-                    None => Err(MagError::Unresolved(name.to_string()).into()),
-                }
-            }
-        },
+        Expr::Name(name) => infer_name(env, locals, name),
         Expr::Vector(items) => infer_list(env, locals, items),
         Expr::Tuple(items) => Ok(MagType::Product(
             items
@@ -242,10 +246,7 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
                 .map(|item| infer(env, locals, item))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
-        Expr::Fields(_) => Err(MagError::Type(
-            "standalone record values are unsupported; use a named type or Map".into(),
-        )
-        .into()),
+        Expr::Fields(_) => Err(record_without_a_type().into()),
         Expr::If {
             condition,
             then_branch,
@@ -266,11 +267,7 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
             if right == MagType::Never {
                 return Ok(left);
             }
-            Ok(common_shape(env, &left, &right).map_err(|_| {
-                MagError::Type(format!(
-                    "if branches must return one compatible type, got {left} and {right}"
-                ))
-            })?)
+            Ok(common_shape(env, &left, &right).map_err(|_| branches_differ(&left, &right))?)
         }
         Expr::Construct {
             owner,
@@ -290,34 +287,8 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
                 return infer_construct(env, locals, owner, constructor, fields);
             }
             let target = resolve_type(env, target, &vars)?;
-            match value.as_ref() {
-                Expr::Name(name) if local_candidates(locals, name).len() > 1 => {
-                    let matches = local_candidates(locals, name)
-                        .into_iter()
-                        .filter(|candidate| {
-                            compatible(env, &candidate.ty, &target, &mut HashMap::new()).is_ok()
-                        })
-                        .collect::<Vec<_>>();
-                    match matches.as_slice() {
-                        [_] => {}
-                        [] => {
-                            return Err(MagError::Type(format!(
-                                "no overload {name} matches {target}"
-                            ))
-                            .into())
-                        }
-                        _ => {
-                            return Err(MagError::Type(format!(
-                                "ambiguous overload {name} for {target}"
-                            ))
-                            .into())
-                        }
-                    }
-                }
-                Expr::Name(name) if env.lookup_candidates(name).len() > 1 => {
-                    let _ = env.lookup_by_type(name, &target)?;
-                }
-                _ => {}
+            if let Expr::Name(name) = value.as_ref() {
+                check_ascribed_overload(env, locals, name, &target)?;
             }
             Ok(target)
         }
@@ -355,6 +326,80 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Inf
             args,
         } => infer_call(env, locals, callee, type_args.as_deref(), args),
     }
+}
+
+fn infer_name(env: &Env, locals: &[CheckedScope], name: &NamePath) -> Result<MagType, InferError> {
+    let mut candidates = local_candidates(locals, name);
+    if !candidates.is_empty() {
+        if matches!(candidates.as_slice(), [candidate] if !candidate.generic_binders.is_empty()) {
+            return Err(InferError::NeedsChecking);
+        }
+        prefer_only(&mut candidates, |candidate| !is_function(&candidate.ty));
+        return match candidates.as_slice() {
+            [candidate] => Ok(candidate.ty.clone()),
+            _ => {
+                let types = candidates.iter().map(|candidate| &candidate.ty);
+                Err(ambiguous_overload(name, types).into())
+            }
+        };
+    }
+    let value = env.lookup(name).ok();
+    if matches!(&value, Some(Value::Fn(function)) if !function.checked.type_params.is_empty()) {
+        return Err(InferError::NeedsChecking);
+    }
+    if let Some(ty) = value.and_then(|value| value_type(&value)) {
+        return Ok(ty);
+    }
+    let names_value = |path: &str| {
+        !local_candidates(locals, path).is_empty()
+            || env.lookup_candidates(path).iter().any(is_no_type)
+    };
+    match dotted_reference(env, &mentioned_type_variables(locals), name, names_value) {
+        Some(DottedReference::Constructor(owner)) => {
+            infer_construct(env, locals, owner, name.last(), WrittenArguments::Bare)
+        }
+        Some(DottedReference::Field { value, fields }) => {
+            let ty = infer_name(env, locals, &value)?;
+            Ok(fields
+                .iter()
+                .try_fold(ty, |ty, field| record_field(env, &ty, field, None))?)
+        }
+        None => Err(MagError::Unresolved(name.to_string()).into()),
+    }
+}
+
+/// Whether a value is not the declaration of a type.
+fn is_no_type(value: &Value) -> bool {
+    !matches!(value, Value::Type(_) | Value::TypeDecl(_))
+}
+
+/// Of the values of one name, an ascription takes the one that fits its type.
+fn check_ascribed_overload(
+    env: &Env,
+    locals: &[CheckedScope],
+    name: &NamePath,
+    target: &MagType,
+) -> Result<(), MagError> {
+    let candidates = local_candidates(locals, name);
+    if candidates.len() > 1 {
+        let matches = candidates
+            .iter()
+            .filter(|candidate| compatible(env, &candidate.ty, target, &mut HashMap::new()).is_ok())
+            .count();
+        return match matches {
+            1 => Ok(()),
+            0 => Err(MagError::Type(format!(
+                "no overload {name} matches {target}"
+            ))),
+            _ => Err(MagError::Type(format!(
+                "ambiguous overload {name} for {target}"
+            ))),
+        };
+    }
+    if env.lookup_candidates(name).len() > 1 {
+        env.lookup_by_type(name, target)?;
+    }
+    Ok(())
 }
 
 fn infer_list(env: &Env, locals: &[CheckedScope], items: &[Expr]) -> Result<MagType, InferError> {
@@ -437,148 +482,56 @@ fn infer_call(
     explicit_type_args: Option<&[TypeArgument]>,
     args: &[Expr],
 ) -> Result<MagType, InferError> {
+    let argument_types = || {
+        args.iter()
+            .map(|argument| infer(env, locals, argument))
+            .collect::<Result<Vec<_>, _>>()
+    };
     if let Expr::Name(name) = callee {
         let env_candidates = env.lookup_candidates(name);
-        let builtin = env_candidates
-            .iter()
-            .any(|candidate| matches!(candidate, Value::BuiltinFn(_)));
-        let mut signatures = local_candidates(locals, name)
-            .into_iter()
-            .filter_map(|candidate| match &candidate.ty {
-                MagType::Function(params, result) => Some((
-                    candidate.generic_binders.is_empty(),
-                    candidate.generic_binders.clone(),
-                    params.clone(),
-                    (**result).clone(),
-                )),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for signature in env_candidates.iter().filter_map(|candidate| {
-            // An annotated function binding is stored with its annotation.
-            let candidate = match candidate {
-                Value::Typed(function, _) => function.as_ref(),
-                other => other,
-            };
-            let Value::Fn(function) = candidate else {
-                return None;
-            };
-            Some((
-                function.checked.type_params.is_empty(),
-                function.checked.type_params.clone(),
-                function.param_types.clone(),
-                function.return_type.clone(),
-            ))
-        }) {
-            if !signatures.contains(&signature) {
-                signatures.push(signature);
-            }
-        }
-        if !signatures.is_empty() {
-            if explicit_type_args.is_some()
-                && signatures
-                    .iter()
-                    .all(|(_, binders, _, _)| binders.is_empty())
-            {
-                return Err(MagError::Type(format!(
-                    "{name} is not a generic function and does not accept explicit type arguments"
-                ))
-                .into());
-            }
-            let argument_types = args
+        let is_builtin = explicit_type_args.is_none()
+            && env_candidates
                 .iter()
-                .map(|argument| infer(env, locals, argument))
-                .collect::<Result<Vec<_>, _>>()?;
-            let visible_vars = mentioned_type_variables(locals);
+                .any(|candidate| matches!(candidate, Value::BuiltinFn(_)));
+        let builtin = || infer_builtin(env, name, args, |index| infer(env, locals, &args[index]));
+        let signatures = named_signatures(locals, name, &env_candidates);
+        if !signatures.is_empty() {
+            let is_concrete = |signature: &Signature| signature.binders.is_empty();
+            if explicit_type_args.is_some() && signatures.iter().all(is_concrete) {
+                return Err(not_generic(name).into());
+            }
+            let vars = mentioned_type_variables(locals);
+            let argument_types = argument_types()?;
             let mut matching = signatures
                 .iter()
-                .filter_map(|(concrete, binders, params, result)| {
-                    if params.len() != argument_types.len() {
-                        return None;
-                    }
-                    let mut substitution = HashMap::new();
-                    if let Some(type_args) = explicit_type_args {
-                        if binders.len() != type_args.len() {
-                            return None;
-                        }
-                        for (binder, argument) in binders.iter().zip(type_args) {
-                            if let TypeArgument::Explicit(argument) = argument {
-                                let ty = resolve_type(env, argument, &visible_vars).ok()?;
-                                substitution.insert(binder.clone(), ty);
-                            }
-                        }
-                    }
-                    let mut order = (0..params.len()).collect::<Vec<_>>();
-                    order.sort_by_key(|index| has_type_variables(&params[*index]));
-                    let bindable = binders.iter().cloned().collect::<HashSet<_>>();
-                    for index in order {
-                        compatible_with_bindable(
-                            env,
-                            &argument_types[index],
-                            &params[index].substitute(&substitution),
-                            &mut substitution,
-                            &bindable,
-                        )
-                        .ok()?;
-                    }
-                    // Binders are bound under their declared names, which a
-                    // caller's own type variables may share, so they are
-                    // substituted once; only inference variables chain.
-                    let inferred = substitution
-                        .iter()
-                        .filter(|(name, _)| name.starts_with('\0'))
-                        .map(|(name, ty)| (name.clone(), ty.clone()))
-                        .collect();
-                    let variables = type_variables(result);
-                    let open = binders
-                        .iter()
-                        .any(|name| variables.contains(name) && !substitution.contains_key(name));
-                    let result = substitute_fully(&result.substitute(&substitution), &inferred);
-                    Some((*concrete, (!open).then_some(result)))
+                .filter_map(|signature| {
+                    let result =
+                        signature.applied(env, &vars, explicit_type_args, &argument_types)?;
+                    Some((signature, result))
                 })
                 .collect::<Vec<_>>();
-            if matching.len() > 1 {
-                let concrete = matching
-                    .iter()
-                    .filter(|(concrete, _)| *concrete)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if concrete.len() == 1 {
-                    matching = concrete;
-                }
-            }
-            return match matching.as_slice() {
-                [(_, result)] => result.clone().ok_or(InferError::NeedsChecking),
-                [] if builtin && explicit_type_args.is_none() => {
-                    infer_builtin(env, name, args, |index| infer(env, locals, &args[index]))
-                }
-                [] => Err(MagError::Type(format!("no overload {name} matches call")).into()),
-                _ => Err(MagError::Type(format!("ambiguous overload {name} for call")).into()),
+            prefer_only(&mut matching, |(signature, _)| is_concrete(signature));
+            return match matching.len() {
+                1 => matching.remove(0).1.ok_or(InferError::NeedsChecking),
+                0 if is_builtin => builtin(),
+                0 => Err(MagError::Type(format!("no overload {name} matches call")).into()),
+                _ => Err(ambiguous_call(name).into()),
             };
-        } else if builtin && explicit_type_args.is_none() {
-            return infer_builtin(env, name, args, |index| infer(env, locals, &args[index]));
         }
-        let names_value = !local_candidates(locals, name).is_empty()
-            || env_candidates
-                .iter()
-                .any(|candidate| !matches!(candidate, Value::Type(_) | Value::TypeDecl(_)));
+        if is_builtin {
+            return builtin();
+        }
+        let names_value =
+            !local_candidates(locals, name).is_empty() || env_candidates.iter().any(is_no_type);
         if explicit_type_args.is_none() && !names_value {
             if let Some(owner) = constructor_owner(env, &mentioned_type_variables(locals), name) {
-                return infer_construct(
-                    env,
-                    locals,
-                    owner,
-                    name.last(),
-                    ConstructorPayload::Positional(args),
-                );
+                let arguments = WrittenArguments::Positional(args);
+                return infer_construct(env, locals, owner, name.last(), arguments);
             }
         }
     }
     if explicit_type_args.is_some() {
-        return Err(MagError::Type(
-            "explicit type arguments require an immediate call to a named generic function".into(),
-        )
-        .into());
+        return Err(type_arguments_without_a_name().into());
     }
     let callable = infer(env, locals, callee)?;
     let MagType::Function(params, result) = callable else {
@@ -592,29 +545,114 @@ fn infer_call(
         ))
         .into());
     }
-    let argument_types = args
-        .iter()
-        .map(|argument| infer(env, locals, argument))
-        .collect::<Result<Vec<_>, _>>()?;
+    let argument_types = argument_types()?;
     let mut substitution = HashMap::new();
-    let mut order = (0..params.len()).collect::<Vec<_>>();
-    order.sort_by_key(|index| has_type_variables(&params[*index]));
-    for index in order {
-        compatible(
-            env,
-            &argument_types[index],
-            &params[index].substitute(&substitution),
-            &mut substitution,
-        )
-        .map_err(MagError::Type)?;
+    for index in concrete_first(&params) {
+        let parameter = params[index].substitute(&substitution);
+        compatible(env, &argument_types[index], &parameter, &mut substitution)
+            .map_err(MagError::Type)?;
     }
     Ok(result.substitute(&substitution))
 }
 
-/// Constructor arguments from either authored spelling: an explicit
-/// construction node or a dotted call the checker resolved to a constructor.
+/// A function that a name can mean in a call.
+#[derive(PartialEq)]
+struct Signature {
+    binders: Vec<String>,
+    params: Vec<MagType>,
+    result: MagType,
+}
+
+fn named_signatures(
+    locals: &[CheckedScope],
+    name: &str,
+    env_candidates: &[Value],
+) -> Vec<Signature> {
+    let mut signatures = local_candidates(locals, name)
+        .into_iter()
+        .filter_map(|candidate| match &candidate.ty {
+            MagType::Function(params, result) => Some(Signature {
+                binders: candidate.generic_binders.clone(),
+                params: params.clone(),
+                result: (**result).clone(),
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for candidate in env_candidates {
+        // An annotated function binding is stored with its annotation.
+        let candidate = match candidate {
+            Value::Typed(function, _) => function.as_ref(),
+            other => other,
+        };
+        if let Value::Fn(function) = candidate {
+            let signature = Signature {
+                binders: function.checked.type_params.clone(),
+                params: function.param_types.clone(),
+                result: function.return_type.clone(),
+            };
+            if !signatures.contains(&signature) {
+                signatures.push(signature);
+            }
+        }
+    }
+    signatures
+}
+
+impl Signature {
+    /// What a call with these arguments returns, or `None` when they do not fit. The
+    /// type itself is `None` when the arguments leave a type parameter open in it.
+    fn applied(
+        &self,
+        env: &Env,
+        vars: &HashSet<String>,
+        explicit_type_args: Option<&[TypeArgument]>,
+        argument_types: &[MagType],
+    ) -> Option<Option<MagType>> {
+        if self.params.len() != argument_types.len() {
+            return None;
+        }
+        let mut substitution = HashMap::new();
+        if let Some(type_args) = explicit_type_args {
+            if self.binders.len() != type_args.len() {
+                return None;
+            }
+            for (binder, argument) in self.binders.iter().zip(type_args) {
+                if let TypeArgument::Explicit(argument) = argument {
+                    let ty = resolve_type(env, argument, vars).ok()?;
+                    substitution.insert(binder.clone(), ty);
+                }
+            }
+        }
+        let bindable = self.binders.iter().cloned().collect::<HashSet<_>>();
+        for index in concrete_first(&self.params) {
+            compatible_with_bindable(
+                env,
+                &argument_types[index],
+                &self.params[index].substitute(&substitution),
+                &mut substitution,
+                &bindable,
+            )
+            .ok()?;
+        }
+        let variables = type_variables(&self.result);
+        let is_open = |name| variables.contains(name) && !substitution.contains_key(name);
+        if self.binders.iter().any(is_open) {
+            return Some(None);
+        }
+        // Binders are bound under their declared names, which a caller's own type
+        // variables may share, so they are substituted once; only inference
+        // variables chain.
+        let result = self.result.substitute(&substitution);
+        substitution.retain(|name, _| name.starts_with('\0'));
+        Some(Some(substitute_fully(&result, &substitution)))
+    }
+}
+
+/// The arguments of a construction as the program writes them, in either spelling:
+/// an explicit construction, or a dotted call that means a constructor.
 #[derive(Clone, Copy)]
-enum ConstructorPayload<'a> {
+enum WrittenArguments<'a> {
     Positional(&'a [Expr]),
     Named(&'a [(String, Expr)]),
     /// No argument list: `Owner.Constructor`, the spelling of a constructor
@@ -622,7 +660,7 @@ enum ConstructorPayload<'a> {
     Bare,
 }
 
-impl<'a> From<&'a ConstructorArguments> for ConstructorPayload<'a> {
+impl<'a> From<&'a ConstructorArguments> for WrittenArguments<'a> {
     fn from(arguments: &'a ConstructorArguments) -> Self {
         match arguments {
             ConstructorArguments::Positional(values) => Self::Positional(values),
@@ -682,7 +720,7 @@ impl ConstructionOwner {
         if undetermined.is_empty() {
             return None;
         }
-        let short = self.declared.rsplit('.').next().unwrap_or(&self.declared);
+        let short = short_name(&self.declared);
         Some(MagError::Type(format!(
             "cannot infer type argument {} of {} from the payload or the expected type; write {short}<...>.{constructor}{} with explicit type arguments",
             undetermined.join(", "),
@@ -820,10 +858,8 @@ fn dotted_reference<'a>(
 /// Whether a visible candidate is a value rather than a type declaration. An
 /// inline record payload is declared as a type named like its constructor.
 fn is_value_candidate(env: &Env, candidate: &CheckedCandidate) -> bool {
-    !matches!(
-        env.ready_binding(candidate.id),
-        Ok(Value::Type(_) | Value::TypeDecl(_))
-    )
+    env.ready_binding(candidate.id)
+        .map_or(true, |value| is_no_type(&value))
 }
 
 /// The type that owns `Owner.Constructor`, when the path's owner names a type.
@@ -844,14 +880,14 @@ fn braced_construction<'a>(
     vars: &HashSet<String>,
     target: &'a Type,
     value: &'a Expr,
-) -> Option<(ConstructionOwner, &'a str, ConstructorPayload<'a>)> {
+) -> Option<(ConstructionOwner, &'a str, WrittenArguments<'a>)> {
     let (Type::Name(path), Expr::Fields(fields)) = (target, value) else {
         return None;
     };
     Some((
         constructor_owner(env, vars, path)?,
         path.last(),
-        ConstructorPayload::Named(fields),
+        WrittenArguments::Named(fields),
     ))
 }
 
@@ -879,19 +915,146 @@ fn field_error(constructor: &ConstructorDeclarationId, field: &str, error: MagEr
     ))
 }
 
-fn payload_arity_error(
-    constructor: &ConstructorDeclarationId,
-    payload_type: &MagType,
-    got: usize,
-) -> MagError {
-    MagError::Type(format!(
-        "constructor {}.{} takes a payload of type {payload_type}, got {got} arguments",
-        constructor.owner, constructor.name
-    ))
+/// What the arguments of a construction mean for the payload of its constructor.
+enum Payload<'a> {
+    Unit,
+    /// The payload itself.
+    Value(&'a Expr),
+    /// The components of a tuple.
+    Items(&'a [Expr]),
+    /// The fields of a record, each with its declared type.
+    Fields(Vec<(String, &'a Expr, MagType)>),
 }
 
-/// The fields a construction fills, each paired with its declared type.
-type ConstructorFields<'a> = Vec<(String, &'a Expr, MagType)>;
+/// Looks `name` up in the scope of the type being constructed.
+fn constructor_to_build(
+    env: &Env,
+    owner: &MagType,
+    name: &str,
+) -> Result<ConstructorDecl, MagError> {
+    let not_an_adt = || {
+        MagError::Type(format!(
+            "{owner} is not an ADT and has no constructor {name}; only ADT alternatives are constructed as Type.Constructor(...)"
+        ))
+    };
+    let MagType::Named(type_name, arguments) = owner else {
+        return Err(not_an_adt());
+    };
+    let declaration = env.type_decl(type_name).ok_or_else(not_an_adt)?;
+    let TypeDeclBody::Adt(constructors) = &declaration.body else {
+        return Err(not_an_adt());
+    };
+    let constructor = member(constructors, owner, name)?;
+    if declaration.params.len() != arguments.len() {
+        return Err(MagError::Type(format!(
+            "{type_name} expects {} type arguments, got {}; construct it with explicit arguments as {}<...>.{name}(...)",
+            declaration.params.len(),
+            arguments.len(),
+            short_name(type_name),
+        )));
+    }
+    Ok(constructor.substitute(&declaration.substitution(arguments)))
+}
+
+/// The name of a type without the module it is declared in.
+fn short_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// A constructor declared without a payload is written `Type.C`, with no argument
+/// list; every other constructor is applied to its payload.
+fn check_construction_spelling(
+    constructor: &ConstructorDecl,
+    arguments: WrittenArguments<'_>,
+) -> Result<(), MagError> {
+    let ConstructorDeclarationId { owner, name } = &constructor.id;
+    let short = short_name(owner);
+    match (constructor.payloadless, arguments) {
+        (true, WrittenArguments::Bare)
+        | (false, WrittenArguments::Positional(_) | WrittenArguments::Named(_)) => Ok(()),
+        (true, _) => Err(MagError::Type(format!(
+            "constructor {owner}.{name} has no payload and takes no argument list; write {short}.{name}"
+        ))),
+        (false, WrittenArguments::Bare) => Err(MagError::Type(format!(
+            "constructor {owner}.{name} takes a payload of type {}; write {short}.{name}(...)",
+            constructor.payload
+        ))),
+    }
+}
+
+fn payload<'a>(
+    env: &Env,
+    constructor: &ConstructorDecl,
+    arguments: WrittenArguments<'a>,
+) -> Result<Payload<'a>, MagError> {
+    check_construction_spelling(constructor, arguments)?;
+    let ConstructorDecl {
+        id, payload: ty, ..
+    } = constructor;
+    match arguments {
+        WrittenArguments::Bare => Ok(Payload::Unit),
+        WrittenArguments::Positional(values) => match inline_field_order(env, id, ty) {
+            Some(order) => positional_fields(env, constructor, order, values),
+            None => match values {
+                [value] => Ok(Payload::Value(value)),
+                [_, _, ..] if matches!(ty, MagType::Product(_)) => Ok(Payload::Items(values)),
+                _ => Err(MagError::Type(format!(
+                    "constructor {}.{} takes a payload of type {ty}, got {} arguments",
+                    id.owner,
+                    id.name,
+                    values.len()
+                ))),
+            },
+        },
+        WrittenArguments::Named(fields) => {
+            let expected_fields = named_field_types(env, ty).ok_or_else(|| {
+                MagError::Type(format!(
+                    "constructor {}.{} takes a payload of type {ty}, not named fields",
+                    id.owner, id.name
+                ))
+            })?;
+            let authored_names = fields.iter().map(|(name, _)| name).collect::<HashSet<_>>();
+            let expected_names = expected_fields.keys().collect::<HashSet<_>>();
+            if authored_names != expected_names || authored_names.len() != fields.len() {
+                return Err(MagError::Type(format!(
+                    "constructor fields must exactly match {ty}"
+                )));
+            }
+            let typed = |(name, value): &'a (String, Expr)| {
+                (name.clone(), value, expected_fields[name].clone())
+            };
+            Ok(Payload::Fields(fields.iter().map(typed).collect()))
+        }
+    }
+}
+
+/// Positional arguments of a record payload fill its fields in declared order.
+fn positional_fields<'a>(
+    env: &Env,
+    constructor: &ConstructorDecl,
+    order: Vec<String>,
+    values: &'a [Expr],
+) -> Result<Payload<'a>, MagError> {
+    let ConstructorDeclarationId { owner, name } = &constructor.id;
+    if order.len() != values.len() {
+        return Err(MagError::Type(format!(
+            "constructor {owner}.{name} takes {} fields ({}), got {} arguments",
+            order.len(),
+            order.join(", "),
+            values.len()
+        )));
+    }
+    let mut types = named_field_types(env, &constructor.payload).unwrap_or_default();
+    let fields = order.into_iter().zip(values).map(|(field, value)| {
+        let ty = types.remove(&field).ok_or_else(|| {
+            MagError::Type(format!(
+                "constructor {owner}.{name} has no declared type for field {field}"
+            ))
+        })?;
+        Ok((field, value, ty))
+    });
+    Ok(Payload::Fields(fields.collect::<Result<_, MagError>>()?))
+}
 
 /// Field names of a constructor declared with an inline record payload
 /// (`C {a: A, b: B}`), in declared order. Such a payload type is private to
@@ -914,115 +1077,33 @@ fn inline_field_order(
     }
 }
 
-/// Shapes constructor arguments into the fields of a record payload, or
-/// `None` when the arguments are the payload itself.
-fn constructor_fields<'a>(
-    env: &Env,
-    constructor: &ConstructorDeclarationId,
-    payload_type: &MagType,
-    arguments: ConstructorPayload<'a>,
-) -> Result<Option<ConstructorFields<'a>>, MagError> {
-    let fields = match arguments {
-        ConstructorPayload::Named(fields) => fields,
-        ConstructorPayload::Bare => return Ok(None),
-        ConstructorPayload::Positional(values) => {
-            let Some(order) = inline_field_order(env, constructor, payload_type) else {
-                return Ok(None);
-            };
-            if order.len() != values.len() {
-                return Err(MagError::Type(format!(
-                    "constructor {}.{} takes {} fields ({}), got {} arguments",
-                    constructor.owner,
-                    constructor.name,
-                    order.len(),
-                    order.join(", "),
-                    values.len()
-                )));
-            }
-            let types = named_field_types(env, payload_type).unwrap_or_default();
-            // Positional arguments fill the fields in declared order.
-            return order
-                .into_iter()
-                .zip(values)
-                .map(|(name, value)| {
-                    let ty = types.get(&name).cloned().ok_or_else(|| {
-                        MagError::Type(format!(
-                            "constructor {}.{} has no declared type for field {name}",
-                            constructor.owner, constructor.name
-                        ))
-                    })?;
-                    Ok((name, value, ty))
-                })
-                .collect::<Result<Vec<_>, MagError>>()
-                .map(Some);
-        }
-    };
-    let expected_fields = named_field_types(env, payload_type).ok_or_else(|| {
-        MagError::Type(format!(
-            "constructor {}.{} takes a payload of type {payload_type}, not named fields",
-            constructor.owner, constructor.name
-        ))
-    })?;
-    let authored_names = fields.iter().map(|(name, _)| name).collect::<HashSet<_>>();
-    let expected_names = expected_fields.keys().collect::<HashSet<_>>();
-    if authored_names != expected_names || authored_names.len() != fields.len() {
-        return Err(MagError::Type(format!(
-            "constructor fields must exactly match {payload_type}"
-        )));
-    }
-    Ok(Some(
-        fields
-            .iter()
-            .map(|(name, value)| (name.clone(), value, expected_fields[name].clone()))
-            .collect(),
-    ))
-}
-
 fn infer_construct(
     env: &Env,
     locals: &[CheckedScope],
     owner: ConstructionOwner,
     constructor: &str,
-    arguments: ConstructorPayload<'_>,
+    arguments: WrittenArguments<'_>,
 ) -> Result<MagType, InferError> {
-    let resolved = constructor_payload(env, &owner.ty, constructor)?;
-    resolved.check_spelling(arguments)?;
-    let (constructor, payload_type) = (resolved.id, resolved.payload);
+    let constructor = constructor_to_build(env, &owner.ty, constructor)?;
     let bindable = owner.bindable();
     let mut substitution = HashMap::new();
-    if let Some(fields) = constructor_fields(env, &constructor, &payload_type, arguments)? {
-        for (name, value, declared) in &fields {
-            let actual = infer(env, locals, value)?;
-            unify_payload(env, &actual, declared, &mut substitution, &bindable)
-                .map_err(|error| field_error(&constructor, name, error))?;
+    let mut unify = |actual: &MagType, declared: &MagType| {
+        unify_payload(env, actual, declared, &mut substitution, &bindable)
+    };
+    match payload(env, &constructor, arguments)? {
+        Payload::Unit => {}
+        Payload::Value(value) => unify(&infer(env, locals, value)?, &constructor.payload)?,
+        Payload::Items(values) => {
+            let types = values.iter().map(|value| infer(env, locals, value));
+            let actual = MagType::Product(types.collect::<Result<_, _>>()?);
+            unify(&actual, &constructor.payload)?;
         }
-        return Ok(owner.resolved(&substitution));
-    }
-    match arguments {
-        ConstructorPayload::Named(_) | ConstructorPayload::Bare => {}
-        ConstructorPayload::Positional([]) => {
-            return Err(payload_arity_error(&constructor, &payload_type, 0).into());
-        }
-        ConstructorPayload::Positional([value]) => {
-            unify_payload(
-                env,
-                &infer(env, locals, value)?,
-                &payload_type,
-                &mut substitution,
-                &bindable,
-            )?;
-        }
-        ConstructorPayload::Positional(values) => {
-            if !matches!(payload_type, MagType::Product(_)) {
-                return Err(payload_arity_error(&constructor, &payload_type, values.len()).into());
+        Payload::Fields(fields) => {
+            for (name, value, declared) in &fields {
+                let actual = infer(env, locals, value)?;
+                unify(&actual, declared)
+                    .map_err(|error| field_error(&constructor.id, name, error))?;
             }
-            let actual = MagType::Product(
-                values
-                    .iter()
-                    .map(|value| infer(env, locals, value))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-            unify_payload(env, &actual, &payload_type, &mut substitution, &bindable)?;
         }
     }
     // This pass has no expected type, so an argument the payload leaves open
@@ -1034,37 +1115,21 @@ fn infer_match(
     env: &Env,
     locals: &[CheckedScope],
     value: &Expr,
-    arms: &[crate::authored::MatchArm],
+    arms: &[MatchArm],
 ) -> Result<MagType, InferError> {
     let owner = infer(env, locals, value)?;
-    let constructors = adt_constructors(env, &owner)?;
-    let mut seen = HashSet::new();
+    let vars = mentioned_type_variables(locals);
+    let mut patterns = Patterns::new(env, &owner)?;
     let mut result = None;
     for arm in arms {
-        let resolved_pattern_owner = if let Some(pattern_owner) = arm.pattern.owner() {
-            let vars = mentioned_type_variables(locals);
-            Some(resolve_type(env, &Type::Name(pattern_owner), &vars)?)
-        } else {
-            None
-        };
-        let constructor_name =
-            match_constructor_name(&owner, resolved_pattern_owner.as_ref(), &arm.pattern)?;
-        let declared = instantiated_constructor(env, &owner, constructor_name)?;
-        check_pattern_spelling(&declared, arm.binding.as_deref())?;
-        let (constructor, payload_type) = (declared.id, declared.payload);
-        if !seen.insert(constructor.clone()) {
-            return Err(MagError::Type(format!("duplicate match arm for {}", arm.pattern)).into());
-        }
+        let payload_type = patterns.constructor(env, &vars, arm)?.payload;
         let mut arm_locals = locals.to_vec();
         if let Some(binding) = &arm.binding {
             if local_candidates(locals, binding)
                 .iter()
                 .any(|candidate| candidate.ty == payload_type)
             {
-                return Err(MagError::Type(format!(
-                    "duplicate visible overload {binding}: {payload_type}"
-                ))
-                .into());
+                return Err(duplicate_overload(binding, &payload_type).into());
             }
             // Inference reads types only; the checking pass allocates the binding.
             let candidate = CheckedCandidate::value(BindingId(u64::MAX), payload_type);
@@ -1073,21 +1138,15 @@ fn infer_match(
                 type_params: vec![],
             }));
         }
-        let body_type = infer(env, &arm_locals, &arm.body)?;
-        if result.as_ref() == Some(&MagType::Never) && body_type != MagType::Never {
-            result = Some(body_type);
-        } else if let Some(current) = &result {
-            let shape = common_shape(env, &body_type, current).map_err(|_| {
-                MagError::Type(format!(
-                    "match arms must return one compatible type, got {current} and {body_type}"
-                ))
-            })?;
-            result = Some(shape);
-        } else {
-            result = Some(body_type);
-        }
+        let ty = infer(env, &arm_locals, &arm.body)?;
+        result = Some(match &result {
+            Some(before) if *before != MagType::Never || ty == MagType::Never => {
+                common_shape(env, &ty, before).map_err(|_| arms_differ(before, &ty))?
+            }
+            _ => ty,
+        });
     }
-    ensure_adt_exhaustive(&constructors, &seen)?;
+    patterns.check_exhaustive()?;
     Ok(result.unwrap_or(MagType::Unit))
 }
 
@@ -1196,7 +1255,9 @@ fn validate_equality_requirements(
     Ok(())
 }
 
-/// The result type of a builtin call, from the types of its arguments.
+/// The result type of a builtin call, from the types of its arguments. A builtin
+/// whose parameters are not all of a fixed type has a rule of its own here; the
+/// others follow [`builtin_overload_types`].
 fn infer_builtin<E: From<MagError>>(
     env: &Env,
     name: &str,
@@ -1213,135 +1274,125 @@ fn infer_builtin<E: From<MagError>>(
             )))
         }
     };
+    let one_or_two = || {
+        if matches!(args.len(), 1 | 2) {
+            Ok(())
+        } else {
+            Err(MagError::Type(format!(
+                "{name} expects 1-2 arguments, got {}",
+                args.len()
+            )))
+        }
+    };
+    let fits = |actual: &MagType, expected: &MagType| {
+        compatible(env, actual, expected, &mut HashMap::new()).map_err(MagError::Type)
+    };
+    let expects = |what: &str, actual: &MagType| {
+        MagError::Type(format!("{name} expects {what}, got {actual}"))
+    };
+    let tagged = |what: &str, actual| match actual {
+        MagType::TypeTag(ty) => Ok(*ty),
+        actual => Err(expects(what, &actual)),
+    };
+    let map_of = |actual| {
+        let MagType::Map(key, value) = actual else {
+            return Err(expects("Map", &actual));
+        };
+        require_equality_admissible(env, &key)?;
+        Ok((key, value))
+    };
+    let set_of = |actual| {
+        let MagType::Set(item) = actual else {
+            return Err(expects("Set", &actual));
+        };
+        require_equality_admissible(env, &item)?;
+        Ok(item)
+    };
+    let list_of = |actual| match actual {
+        MagType::List(item) => Ok(*item),
+        _ => Err(MagError::Type(format!("{name} expects List"))),
+    };
+    let callback_of = |callback, given: &[&MagType]| {
+        let MagType::Function(params, result) = callback else {
+            return Err(MagError::Type(format!("{name} expects function")));
+        };
+        if params.len() != given.len() {
+            return Err(MagError::Type(format!(
+                "{name} callback expects {} parameter{}",
+                given.len(),
+                if given.len() == 1 { "" } else { "s" }
+            )));
+        }
+        for (given, parameter) in given.iter().zip(&params) {
+            fits(given, parameter)?;
+        }
+        Ok((params, *result))
+    };
     match name {
         "__map_empty" => {
-            if !(1..=2).contains(&args.len()) {
-                return Err(MagError::Type(format!(
-                    "__map_empty expects 1-2 arguments, got {}",
-                    args.len()
-                ))
-                .into());
-            }
-            let key = match argument(0)? {
-                MagType::TypeTag(key) => *key,
-                actual => {
-                    return Err(MagError::Type(format!(
-                        "__map_empty expects TypeTag keys, got {actual}"
-                    ))
-                    .into())
-                }
-            };
+            one_or_two()?;
+            let key = tagged("TypeTag keys", argument(0)?)?;
             require_equality_admissible(env, &key)?;
-            let value = if args.len() > 1 {
-                match argument(1)? {
-                    MagType::TypeTag(value) => *value,
-                    actual => {
-                        return Err(MagError::Type(format!(
-                            "__map_empty expects TypeTag values, got {actual}"
-                        ))
-                        .into())
-                    }
-                }
+            let value = if args.len() == 2 {
+                tagged("TypeTag values", argument(1)?)?
             } else {
                 MagType::Var("\0builtin.value".into())
             };
             Ok(MagType::Map(Box::new(key), Box::new(value)))
         }
-        "__map_insert" | "__map_put" | "__map_get_or" | "__map_get" | "__map_contains" => {
-            exact(
-                if matches!(name, "__map_insert" | "__map_put" | "__map_get_or") {
-                    3
-                } else {
-                    2
-                },
-            )?;
-            let target = argument(0)?;
-            let MagType::Map(key, value) = target else {
-                return Err(MagError::Type(format!("{name} expects Map, got {target}")).into());
-            };
-            require_equality_admissible(env, &key)?;
-            let actual_key = argument(1)?;
-            compatible(env, &actual_key, &key, &mut HashMap::new()).map_err(MagError::Type)?;
-            if matches!(name, "__map_insert" | "__map_put" | "__map_get_or") {
-                let actual_value = argument(2)?;
-                compatible(env, &actual_value, &value, &mut HashMap::new())
-                    .map_err(MagError::Type)?;
-                if name == "__map_get_or" {
-                    Ok(*value)
-                } else {
-                    Ok(MagType::Map(key, value))
-                }
-            } else if name == "__map_get" {
-                Ok(*value)
+        "__map_get" | "__map_contains" => {
+            exact(2)?;
+            let (key, value) = map_of(argument(0)?)?;
+            fits(&argument(1)?, &key)?;
+            Ok(if name == "__map_get" {
+                *value
             } else {
-                Ok(MagType::Bool)
-            }
+                MagType::Bool
+            })
+        }
+        "__map_insert" | "__map_put" | "__map_get_or" => {
+            exact(3)?;
+            let (key, value) = map_of(argument(0)?)?;
+            fits(&argument(1)?, &key)?;
+            fits(&argument(2)?, &value)?;
+            Ok(if name == "__map_get_or" {
+                *value
+            } else {
+                MagType::Map(key, value)
+            })
         }
         "__map_union_left" => {
             exact(2)?;
             let left = argument(0)?;
-            let right = argument(1)?;
-            compatible(env, &right, &left, &mut HashMap::new()).map_err(MagError::Type)?;
-            let MagType::Map(key, value) = left else {
-                return Err(
-                    MagError::Type(format!("__map_union_left expects Map, got {left}")).into(),
-                );
-            };
-            require_equality_admissible(env, &key)?;
+            fits(&argument(1)?, &left)?;
+            let (key, value) = map_of(left)?;
             Ok(MagType::Map(key, value))
         }
         "__map_count" => {
             exact(1)?;
-            match argument(0)? {
-                MagType::Map(key, _) => {
-                    require_equality_admissible(env, &key)?;
-                    Ok(MagType::Int)
-                }
-                actual => {
-                    Err(MagError::Type(format!("__map_count expects Map, got {actual}")).into())
-                }
-            }
+            map_of(argument(0)?)?;
+            Ok(MagType::Int)
         }
         "__set_empty" => {
             exact(1)?;
-            let item = match argument(0)? {
-                MagType::TypeTag(item) => *item,
-                actual => {
-                    return Err(MagError::Type(format!(
-                        "__set_empty expects TypeTag, got {actual}"
-                    ))
-                    .into())
-                }
-            };
+            let item = tagged("TypeTag", argument(0)?)?;
             require_equality_admissible(env, &item)?;
             Ok(MagType::Set(Box::new(item)))
         }
         "__set_insert" | "__set_contains" => {
             exact(2)?;
-            let target = argument(0)?;
-            let MagType::Set(item) = target else {
-                return Err(MagError::Type(format!("{name} expects Set, got {target}")).into());
-            };
-            require_equality_admissible(env, &item)?;
-            let actual = argument(1)?;
-            compatible(env, &actual, &item, &mut HashMap::new()).map_err(MagError::Type)?;
-            if name == "__set_insert" {
-                Ok(MagType::Set(item))
+            let item = set_of(argument(0)?)?;
+            fits(&argument(1)?, &item)?;
+            Ok(if name == "__set_insert" {
+                MagType::Set(item)
             } else {
-                Ok(MagType::Bool)
-            }
+                MagType::Bool
+            })
         }
         "__set_count" => {
             exact(1)?;
-            match argument(0)? {
-                MagType::Set(item) => {
-                    require_equality_admissible(env, &item)?;
-                    Ok(MagType::Int)
-                }
-                actual => {
-                    Err(MagError::Type(format!("__set_count expects Set, got {actual}")).into())
-                }
-            }
+            set_of(argument(0)?)?;
+            Ok(MagType::Int)
         }
         "get" => {
             exact(2)?;
@@ -1358,9 +1409,7 @@ fn infer_builtin<E: From<MagError>>(
                 ))
                 .into());
             }
-            let key_type = argument(1)?;
-            compatible(env, &key_type, &MagType::String, &mut HashMap::new())
-                .map_err(MagError::Type)?;
+            fits(&argument(1)?, &MagType::String)?;
             Ok(MagType::JsonValue)
         }
         "assoc" => {
@@ -1369,17 +1418,14 @@ fn infer_builtin<E: From<MagError>>(
             if matches!(target, MagType::Map(_, _)) {
                 return Err(MagError::Type("assoc expects a record".into()).into());
             }
-            let key_type = argument(1)?;
-            compatible(env, &key_type, &MagType::String, &mut HashMap::new())
-                .map_err(MagError::Type)?;
+            fits(&argument(1)?, &MagType::String)?;
             let key = match &args[1] {
-                Expr::Str(s) => Some(s.as_str()),
+                Expr::Str(key) => Some(key.as_str()),
                 _ => None,
             };
             let expected = field_type(env, &target, key)
-                .ok_or_else(|| MagError::Type(format!("cannot assoc {:?} into {target}", key)))?;
-            let value = argument(2)?;
-            compatible(env, &value, &expected, &mut HashMap::new()).map_err(MagError::Type)?;
+                .ok_or_else(|| MagError::Type(format!("cannot assoc {key:?} into {target}")))?;
+            fits(&argument(2)?, &expected)?;
             Ok(target)
         }
         "count" => {
@@ -1390,378 +1436,7 @@ fn infer_builtin<E: From<MagError>>(
             {
                 Ok(MagType::Int)
             } else {
-                Err(MagError::Type(format!("count expects a collection, got {actual}")).into())
-            }
-        }
-        "=" => {
-            exact(2)?;
-            let left = argument(0)?;
-            let right = argument(1)?;
-            compatible(env, &left, &right, &mut HashMap::new()).map_err(MagError::Type)?;
-            require_equality_admissible(env, &left)?;
-            require_equality_admissible(env, &right)?;
-            Ok(MagType::Bool)
-        }
-        "not" => {
-            exact(1)?;
-            let actual = argument(0)?;
-            compatible(env, &actual, &MagType::Bool, &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            Ok(MagType::Bool)
-        }
-        "int_mul" | "int_gt" => {
-            exact(2)?;
-            for index in 0..args.len() {
-                let actual = argument(index)?;
-                compatible(env, &actual, &MagType::Int, &mut HashMap::new())
-                    .map_err(MagError::Type)?;
-            }
-            if name == "int_mul" {
-                Ok(MagType::Int)
-            } else {
-                Ok(MagType::Bool)
-            }
-        }
-        "host_input" => {
-            exact(2)?;
-            let key = argument(0)?;
-            compatible(env, &key, &MagType::String, &mut HashMap::new()).map_err(MagError::Type)?;
-            match argument(1)? {
-                MagType::TypeTag(expected) => Ok(*expected),
-                actual => {
-                    Err(MagError::Type(format!("host_input expects TypeTag, got {actual}")).into())
-                }
-            }
-        }
-        "type_evidence" => {
-            exact(1)?;
-            match argument(0)? {
-                MagType::TypeTag(_) => Ok(MagType::TypeDescriptor),
-                actual => Err(MagError::Type(format!(
-                    "type_evidence expects TypeTag, got {actual}"
-                ))
-                .into()),
-            }
-        }
-        "type_schema" => {
-            exact(1)?;
-            match argument(0)? {
-                MagType::TypeTag(_) => Ok(MagType::TypeSchema),
-                actual => {
-                    Err(MagError::Type(format!("type_schema expects TypeTag, got {actual}")).into())
-                }
-            }
-        }
-        "type_constructor" => {
-            exact(1)?;
-            let descriptor = argument(0)?;
-            compatible(
-                env,
-                &descriptor,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            Ok(MagType::String)
-        }
-        "adt_constructor_payload" => {
-            exact(2)?;
-            let descriptor = argument(0)?;
-            compatible(
-                env,
-                &descriptor,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            let name = argument(1)?;
-            compatible(env, &name, &MagType::String, &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            Ok(MagType::TypeDescriptor)
-        }
-        "type_arguments" | "type_components" => {
-            exact(1)?;
-            let descriptor = argument(0)?;
-            compatible(
-                env,
-                &descriptor,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            Ok(MagType::List(Box::new(MagType::TypeDescriptor)))
-        }
-        "list_type" => {
-            exact(1)?;
-            let descriptor = argument(0)?;
-            compatible(
-                env,
-                &descriptor,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            Ok(MagType::TypeDescriptor)
-        }
-        "descriptor_schema" => {
-            exact(1)?;
-            let descriptor = argument(0)?;
-            compatible(
-                env,
-                &descriptor,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            Ok(MagType::TypeSchema)
-        }
-        "type_id" => {
-            exact(1)?;
-            let descriptor = argument(0)?;
-            compatible(
-                env,
-                &descriptor,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            Ok(MagType::SemanticTypeId)
-        }
-        "value_type_id" => {
-            exact(2)?;
-            let actual = argument(0)?;
-            match argument(1)? {
-                MagType::TypeTag(expected) => {
-                    compatible(env, &expected, &actual, &mut HashMap::new())
-                        .map_err(MagError::Type)?;
-                }
-                MagType::TypeDescriptor => {}
-                _ => {
-                    return Err(MagError::Type(
-                        "value_type_id expects TypeTag or TypeDescriptor evidence".into(),
-                    )
-                    .into())
-                }
-            }
-            Ok(MagType::SemanticTypeId)
-        }
-        "value_type_evidence" => {
-            exact(2)?;
-            let _ = argument(0)?;
-            let evidence = argument(1)?;
-            compatible(
-                env,
-                &evidence,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            Ok(MagType::TypeDescriptor)
-        }
-        "or" => {
-            exact(2)?;
-            let a = argument(0)?;
-            let b = argument(1)?;
-            compatible(env, &a, &b, &mut HashMap::new()).map_err(|_| {
-                MagError::Type(format!(
-                    "or operands must return one compatible type, got {a} and {b}"
-                ))
-            })?;
-            Ok(b)
-        }
-        "str" => Ok(MagType::String),
-        "canonical" => {
-            exact(1)?;
-            let _ = argument(0)?;
-            Ok(MagType::String)
-        }
-        "function_name" => {
-            exact(1)?;
-            match argument(0)? {
-                MagType::Function(_, _) => Ok(MagType::String),
-                actual => Err(MagError::Type(format!(
-                    "function_name expects a function, got {actual}"
-                ))
-                .into()),
-            }
-        }
-        "conforms" => {
-            exact(2)?;
-            let _ = argument(0)?;
-            let evidence = argument(1)?;
-            compatible(
-                env,
-                &evidence,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            Ok(MagType::Bool)
-        }
-        "fail" => {
-            exact(1)?;
-            let _ = argument(0)?;
-            Ok(MagType::Never)
-        }
-        "pack" => {
-            exact(1)?;
-            let _ = argument(0)?;
-            Ok(MagType::PackedValue)
-        }
-        "packed_empty_record" => {
-            exact(1)?;
-            let value = argument(0)?;
-            compatible(env, &value, &MagType::PackedValue, &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            Ok(MagType::Bool)
-        }
-        "packed_path_strings" => {
-            exact(3)?;
-            let value = argument(0)?;
-            compatible(env, &value, &MagType::PackedValue, &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            let path = argument(1)?;
-            compatible(
-                env,
-                &path,
-                &MagType::List(Box::new(MagType::String)),
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            let list = argument(2)?;
-            compatible(env, &list, &MagType::Bool, &mut HashMap::new()).map_err(MagError::Type)?;
-            Ok(MagType::List(Box::new(MagType::String)))
-        }
-        "packed_record_has_only_key" | "packed_record_has_only_keys" | "packed_field_conforms" => {
-            exact(if name == "packed_field_conforms" {
-                3
-            } else {
-                2
-            })?;
-            let value = argument(0)?;
-            compatible(env, &value, &MagType::PackedValue, &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            let key = argument(1)?;
-            let expected_key = if name == "packed_record_has_only_keys" {
-                MagType::List(Box::new(MagType::String))
-            } else {
-                MagType::String
-            };
-            compatible(env, &key, &expected_key, &mut HashMap::new()).map_err(MagError::Type)?;
-            if name == "packed_field_conforms" {
-                let descriptor = argument(2)?;
-                compatible(
-                    env,
-                    &descriptor,
-                    &MagType::TypeDescriptor,
-                    &mut HashMap::new(),
-                )
-                .map_err(MagError::Type)?;
-            }
-            Ok(MagType::Bool)
-        }
-        "descriptor_accepts"
-        | "descriptor_accepts_value"
-        | "descriptor_input_covered_by"
-        | "descriptor_input_assignments"
-        | "descriptor_output_covered_by" => {
-            exact(2)?;
-            let descriptor = argument(0)?;
-            compatible(
-                env,
-                &descriptor,
-                &MagType::TypeDescriptor,
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            let expected = if matches!(name, "descriptor_accepts" | "descriptor_accepts_value") {
-                MagType::TypeDescriptor
-            } else {
-                MagType::List(Box::new(MagType::TypeDescriptor))
-            };
-            let value = argument(1)?;
-            compatible(env, &value, &expected, &mut HashMap::new()).map_err(MagError::Type)?;
-            if name == "descriptor_input_assignments" {
-                Ok(MagType::List(Box::new(MagType::Int)))
-            } else {
-                Ok(MagType::Bool)
-            }
-        }
-        "descriptor_table" => {
-            exact(1)?;
-            let descriptors = argument(0)?;
-            compatible(
-                env,
-                &descriptors,
-                &MagType::List(Box::new(MagType::TypeDescriptor)),
-                &mut HashMap::new(),
-            )
-            .map_err(MagError::Type)?;
-            Ok(MagType::Map(
-                Box::new(MagType::String),
-                Box::new(MagType::TypeDescriptor),
-            ))
-        }
-        "read" => {
-            if !(1..=2).contains(&args.len()) {
-                return Err(MagError::Type(format!(
-                    "read expects 1-2 arguments, got {}",
-                    args.len()
-                ))
-                .into());
-            }
-            let path = argument(0)?;
-            compatible(env, &path, &MagType::String, &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            if args.len() == 2 {
-                let _ = argument(1)?;
-            }
-            Ok(MagType::String)
-        }
-        "read_json" => {
-            exact(1)?;
-            let path = argument(0)?;
-            compatible(env, &path, &MagType::String, &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            Ok(MagType::JsonValue)
-        }
-        "artifact" => {
-            exact(1)?;
-            Ok(MagType::Artifact)
-        }
-        "strip_margin" => {
-            exact(1)?;
-            let value = argument(0)?;
-            compatible(env, &value, &MagType::String, &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            Ok(MagType::String)
-        }
-        "replace" => {
-            exact(3)?;
-            for index in 0..args.len() {
-                let value = argument(index)?;
-                compatible(env, &value, &MagType::String, &mut HashMap::new())
-                    .map_err(MagError::Type)?;
-            }
-            Ok(MagType::String)
-        }
-        "concat" => {
-            exact(2)?;
-            let a = argument(0)?;
-            let b = argument(1)?;
-            compatible(env, &a, &b, &mut HashMap::new()).map_err(MagError::Type)?;
-            Ok(a)
-        }
-        "remove_at" => {
-            exact(2)?;
-            let collection = argument(0)?;
-            let index = argument(1)?;
-            compatible(env, &index, &MagType::Int, &mut HashMap::new()).map_err(MagError::Type)?;
-            match collection {
-                MagType::List(_) => Ok(collection),
-                actual => {
-                    Err(MagError::Type(format!("remove_at expects List, got {actual}")).into())
-                }
+                Err(expects("a collection", &actual).into())
             }
         }
         "keys" => {
@@ -1772,103 +1447,161 @@ fn infer_builtin<E: From<MagError>>(
             if named_field_types(env, &actual).is_some() || actual == MagType::JsonValue {
                 Ok(MagType::List(Box::new(MagType::String)))
             } else {
-                Err(MagError::Type(format!("keys expects a named value, got {actual}")).into())
+                Err(expects("a named value", &actual).into())
+            }
+        }
+        "=" => {
+            exact(2)?;
+            let left = argument(0)?;
+            let right = argument(1)?;
+            fits(&left, &right)?;
+            require_equality_admissible(env, &left)?;
+            require_equality_admissible(env, &right)?;
+            Ok(MagType::Bool)
+        }
+        "or" => {
+            exact(2)?;
+            let left = argument(0)?;
+            let right = argument(1)?;
+            fits(&left, &right).map_err(|_| {
+                MagError::Type(format!(
+                    "or operands must return one compatible type, got {left} and {right}"
+                ))
+            })?;
+            Ok(right)
+        }
+        "concat" => {
+            exact(2)?;
+            let left = argument(0)?;
+            fits(&left, &argument(1)?)?;
+            Ok(left)
+        }
+        "host_input" => {
+            exact(2)?;
+            fits(&argument(0)?, &MagType::String)?;
+            Ok(tagged("TypeTag", argument(1)?)?)
+        }
+        "type_evidence" => {
+            exact(1)?;
+            tagged("TypeTag", argument(0)?)?;
+            Ok(MagType::TypeDescriptor)
+        }
+        "type_schema" => {
+            exact(1)?;
+            tagged("TypeTag", argument(0)?)?;
+            Ok(MagType::TypeSchema)
+        }
+        "value_type_id" => {
+            exact(2)?;
+            let actual = argument(0)?;
+            match argument(1)? {
+                MagType::TypeTag(expected) => fits(&expected, &actual)?,
+                MagType::TypeDescriptor => {}
+                _ => {
+                    return Err(MagError::Type(
+                        "value_type_id expects TypeTag or TypeDescriptor evidence".into(),
+                    )
+                    .into())
+                }
+            }
+            Ok(MagType::SemanticTypeId)
+        }
+        "str" => Ok(MagType::String),
+        // Its argument can be data that has no type outside of an artifact.
+        "artifact" => {
+            exact(1)?;
+            Ok(MagType::Artifact)
+        }
+        "function_name" => {
+            exact(1)?;
+            match argument(0)? {
+                MagType::Function(_, _) => Ok(MagType::String),
+                actual => Err(expects("a function", &actual).into()),
+            }
+        }
+        "read" => {
+            one_or_two()?;
+            fits(&argument(0)?, &MagType::String)?;
+            if args.len() == 2 {
+                argument(1)?;
+            }
+            Ok(MagType::String)
+        }
+        "remove_at" => {
+            exact(2)?;
+            let collection = argument(0)?;
+            fits(&argument(1)?, &MagType::Int)?;
+            match collection {
+                MagType::List(_) => Ok(collection),
+                actual => Err(expects("List", &actual).into()),
             }
         }
         "first" => {
             exact(1)?;
             match argument(0)? {
                 MagType::List(item) => Ok(*item),
-                actual => Err(MagError::Type(format!("first expects List, got {actual}")).into()),
+                actual => Err(expects("List", &actual).into()),
             }
         }
-        "map" | "filter" | "flat_map" | "sort_by" | "group_by" => {
+        "map" | "indexed_map" | "filter" | "flat_map" | "sort_by" | "group_by" => {
             exact(2)?;
-            let fun = argument(0)?;
-            let collection = argument(1)?;
-            let item = match collection {
-                MagType::List(t) => *t,
-                _ => return Err(MagError::Type(format!("{name} expects List")).into()),
+            let callback = argument(0)?;
+            let item = list_of(argument(1)?)?;
+            let given: &[&MagType] = if name == "indexed_map" {
+                &[&MagType::Int, &item]
+            } else {
+                &[&item]
             };
-            let (params, result) = match fun {
-                MagType::Function(p, r) => (p, r),
-                _ => return Err(MagError::Type(format!("{name} expects function")).into()),
-            };
-            if params.len() != 1 {
-                return Err(MagError::Type(format!("{name} callback expects 1 parameter")).into());
-            }
-            compatible(env, &item, &params[0], &mut HashMap::new()).map_err(MagError::Type)?;
-            if name == "filter" {
-                compatible(env, &result, &MagType::Bool, &mut HashMap::new())
-                    .map_err(MagError::Type)?;
-                Ok(MagType::List(Box::new(item)))
-            } else if name == "sort_by" || name == "group_by" {
-                compatible(env, &result, &MagType::String, &mut HashMap::new())
-                    .map_err(MagError::Type)?;
-                if name == "group_by" {
+            let (_, result) = callback_of(callback, given)?;
+            let list = |item| MagType::List(Box::new(item));
+            match name {
+                "filter" => {
+                    fits(&result, &MagType::Bool)?;
+                    Ok(list(item))
+                }
+                "sort_by" => {
+                    fits(&result, &MagType::String)?;
+                    Ok(list(item))
+                }
+                "group_by" => {
+                    fits(&result, &MagType::String)?;
                     Ok(MagType::Map(
                         Box::new(MagType::String),
-                        Box::new(MagType::List(Box::new(item))),
+                        Box::new(list(item)),
                     ))
-                } else {
-                    Ok(MagType::List(Box::new(item)))
                 }
-            } else if name == "flat_map" {
-                match *result {
-                    MagType::List(_) => Ok(*result),
-                    actual => Err(MagError::Type(format!(
-                        "flat_map callback must return List, got {actual}"
-                    ))
-                    .into()),
-                }
-            } else {
-                Ok(MagType::List(result))
+                "flat_map" if !matches!(result, MagType::List(_)) => Err(MagError::Type(format!(
+                    "flat_map callback must return List, got {result}"
+                ))
+                .into()),
+                "flat_map" => Ok(result),
+                _ => Ok(list(result)),
             }
-        }
-        "indexed_map" => {
-            exact(2)?;
-            let fun = argument(0)?;
-            let collection = argument(1)?;
-            let item = match collection {
-                MagType::List(t) => *t,
-                _ => return Err(MagError::Type("indexed_map expects List".into()).into()),
-            };
-            let (params, result) = match fun {
-                MagType::Function(p, r) => (p, r),
-                _ => return Err(MagError::Type("indexed_map expects function".into()).into()),
-            };
-            if params.len() != 2 {
-                return Err(
-                    MagError::Type("indexed_map callback expects 2 parameters".into()).into(),
-                );
-            }
-            compatible(env, &MagType::Int, &params[0], &mut HashMap::new())
-                .map_err(MagError::Type)?;
-            compatible(env, &item, &params[1], &mut HashMap::new()).map_err(MagError::Type)?;
-            Ok(MagType::List(result))
         }
         "fold" => {
             exact(3)?;
-            let fun = argument(0)?;
-            let init = argument(1)?;
-            let collection = argument(2)?;
-            let item = match collection {
-                MagType::List(t) => *t,
-                _ => return Err(MagError::Type("fold expects List".into()).into()),
+            let callback = argument(0)?;
+            let initial = argument(1)?;
+            let item = list_of(argument(2)?)?;
+            let (params, result) = callback_of(callback, &[&initial, &item])?;
+            fits(&result, &params[0])?;
+            Ok(result)
+        }
+        _ => {
+            let signature = builtin_overload_types(name, None).pop();
+            let Some(MagType::Function(params, result)) = signature else {
+                return Err(MagError::Type(format!("no type rule for builtin {name}")).into());
             };
-            let (params, result) = match fun {
-                MagType::Function(p, r) => (p, r),
-                _ => return Err(MagError::Type("fold expects function".into()).into()),
-            };
-            if params.len() != 2 {
-                return Err(MagError::Type("fold callback expects 2 parameters".into()).into());
+            exact(params.len())?;
+            for (index, parameter) in params.iter().enumerate() {
+                let actual = argument(index)?;
+                // A variable here takes a value of any type.
+                if !matches!(parameter, MagType::Var(_)) {
+                    fits(&actual, parameter)?;
+                }
             }
-            compatible(env, &init, &params[0], &mut HashMap::new()).map_err(MagError::Type)?;
-            compatible(env, &item, &params[1], &mut HashMap::new()).map_err(MagError::Type)?;
-            compatible(env, &result, &params[0], &mut HashMap::new()).map_err(MagError::Type)?;
             Ok(*result)
         }
-        _ => Err(MagError::Type(format!("no type rule for builtin {name}")).into()),
     }
 }
 
@@ -1972,235 +1705,139 @@ pub(crate) const BUILTIN_NAMES: &[&str] = &[
     "host_input",
 ];
 
+/// The types a builtin can be called with, against which declarations of its name
+/// are compared. `str` takes any number of arguments and returns text, so it has
+/// the type of `candidate`.
 fn builtin_overload_types(name: &str, candidate: Option<&MagType>) -> Vec<MagType> {
+    use MagType::{Bool, Int, JsonValue, PackedValue, TypeDescriptor};
     let var = |name: &str| MagType::Var(format!("\0builtin.{name}"));
     let function =
         |params: Vec<MagType>, result: MagType| MagType::Function(params, Box::new(result));
     let list = |item: MagType| MagType::List(Box::new(item));
-    let set = |item: MagType| MagType::Set(Box::new(item));
-    let map = |key: MagType, value: MagType| MagType::Map(Box::new(key), Box::new(value));
-    let tag = |value: MagType| MagType::TypeTag(Box::new(value));
-    let descriptor = MagType::TypeDescriptor;
-    let packed = MagType::PackedValue;
-    let mut signatures = match name {
+    let set = || MagType::Set(Box::new(var("item")));
+    let map = || MagType::Map(Box::new(var("key")), Box::new(var("value")));
+    let tag = |name: &str| MagType::TypeTag(Box::new(var(name)));
+    let string = || MagType::String;
+    let items = || list(var("item"));
+    let results = || list(var("result"));
+    let signature = |params, result| vec![function(params, result)];
+    let over_items = |callback_result, result| {
+        vec![function(
+            vec![function(vec![var("item")], callback_result), items()],
+            result,
+        )]
+    };
+    match name {
         "__map_empty" => vec![
-            function(vec![tag(var("key"))], map(var("key"), var("value"))),
-            function(
-                vec![tag(var("key")), tag(var("value"))],
-                map(var("key"), var("value")),
-            ),
+            function(vec![tag("key")], map()),
+            function(vec![tag("key"), tag("value")], map()),
         ],
-        "__map_insert" => vec![function(
-            vec![map(var("key"), var("value")), var("key"), var("value")],
-            map(var("key"), var("value")),
-        )],
-        "__map_put" => vec![function(
-            vec![map(var("key"), var("value")), var("key"), var("value")],
-            map(var("key"), var("value")),
-        )],
-        "__map_get_or" => vec![function(
-            vec![map(var("key"), var("value")), var("key"), var("value")],
-            var("value"),
-        )],
-        "__map_get" => vec![function(
-            vec![map(var("key"), var("value")), var("key")],
-            var("value"),
-        )],
-        "__map_contains" => vec![function(
-            vec![map(var("key"), var("value")), var("key")],
-            MagType::Bool,
-        )],
-        "__map_count" => vec![function(vec![map(var("key"), var("value"))], MagType::Int)],
-        "__map_union_left" => vec![function(
-            vec![map(var("key"), var("value")), map(var("key"), var("value"))],
-            map(var("key"), var("value")),
-        )],
-        "__set_empty" => vec![function(vec![tag(var("item"))], set(var("item")))],
-        "__set_insert" => vec![function(
-            vec![set(var("item")), var("item")],
-            set(var("item")),
-        )],
-        "__set_contains" => vec![function(vec![set(var("item")), var("item")], MagType::Bool)],
-        "__set_count" => vec![function(vec![set(var("item"))], MagType::Int)],
-        "str" => candidate
-            .and_then(|candidate| match candidate {
-                MagType::Function(params, _) => {
-                    Some(vec![function(params.clone(), MagType::String)])
-                }
-                _ => None,
-            })
-            .unwrap_or_default(),
-        "strip_margin" => vec![function(vec![MagType::String], MagType::String)],
-        "replace" => vec![function(
-            vec![MagType::String, MagType::String, MagType::String],
-            MagType::String,
-        )],
-        "count" => vec![
-            function(vec![list(var("item"))], MagType::Int),
-            function(vec![MagType::String], MagType::Int),
-        ],
-        "first" => vec![function(vec![list(var("item"))], var("item"))],
-        "remove_at" => vec![function(
-            vec![list(var("item")), MagType::Int],
-            list(var("item")),
-        )],
+        "__map_insert" | "__map_put" => signature(vec![map(), var("key"), var("value")], map()),
+        "__map_get_or" => signature(vec![map(), var("key"), var("value")], var("value")),
+        "__map_get" => signature(vec![map(), var("key")], var("value")),
+        "__map_contains" => signature(vec![map(), var("key")], Bool),
+        "__map_count" => signature(vec![map()], Int),
+        "__map_union_left" => signature(vec![map(), map()], map()),
+        "__set_empty" => signature(vec![tag("item")], set()),
+        "__set_insert" => signature(vec![set(), var("item")], set()),
+        "__set_contains" => signature(vec![set(), var("item")], Bool),
+        "__set_count" => signature(vec![set()], Int),
+        "str" => match candidate {
+            Some(MagType::Function(params, _)) => signature(params.clone(), string()),
+            _ => vec![],
+        },
+        "strip_margin" => signature(vec![string()], string()),
+        "replace" => signature(vec![string(), string(), string()], string()),
+        "count" => vec![function(vec![items()], Int), function(vec![string()], Int)],
+        "first" => signature(vec![items()], var("item")),
+        "remove_at" => signature(vec![items(), Int], items()),
         "concat" => vec![
-            function(
-                vec![list(var("item")), list(var("item"))],
-                list(var("item")),
-            ),
-            function(vec![MagType::String, MagType::String], MagType::String),
+            function(vec![items(), items()], items()),
+            function(vec![string(), string()], string()),
         ],
-        "not" => vec![function(vec![MagType::Bool], MagType::Bool)],
-        "int_mul" => vec![function(vec![MagType::Int, MagType::Int], MagType::Int)],
-        "int_gt" => vec![function(vec![MagType::Int, MagType::Int], MagType::Bool)],
-        "=" => vec![function(vec![var("value"), var("value")], MagType::Bool)],
-        "host_input" => vec![function(
-            vec![MagType::String, tag(var("value"))],
-            var("value"),
-        )],
-        "type_evidence" => vec![function(vec![tag(var("value"))], descriptor)],
-        "type_schema" => vec![function(vec![tag(var("value"))], MagType::TypeSchema)],
-        "type_constructor" => vec![function(vec![descriptor.clone()], MagType::String)],
-        "adt_constructor_payload" => vec![function(
-            vec![descriptor.clone(), MagType::String],
-            descriptor,
-        )],
-        "type_arguments" | "type_components" => {
-            vec![function(vec![descriptor], list(MagType::TypeDescriptor))]
+        "not" => signature(vec![Bool], Bool),
+        "int_mul" => signature(vec![Int, Int], Int),
+        "int_gt" => signature(vec![Int, Int], Bool),
+        "=" => signature(vec![var("value"), var("value")], Bool),
+        "or" => {
+            let mut signatures = signature(vec![var("value"), var("value")], var("value"));
+            if let Some(MagType::Function(params, _)) = candidate {
+                if params.len() == 2 && params[0] == params[1] {
+                    signatures.push(function(params.clone(), params[0].clone()));
+                }
+            }
+            signatures
         }
-        "list_type" => vec![function(vec![descriptor], MagType::TypeDescriptor)],
-        "descriptor_schema" => vec![function(vec![descriptor], MagType::TypeSchema)],
-        "type_id" => vec![function(vec![descriptor], MagType::SemanticTypeId)],
+        "host_input" => signature(vec![string(), tag("value")], var("value")),
+        "type_evidence" => signature(vec![tag("value")], TypeDescriptor),
+        "type_schema" => signature(vec![tag("value")], MagType::TypeSchema),
+        "type_constructor" => signature(vec![TypeDescriptor], string()),
+        "adt_constructor_payload" => signature(vec![TypeDescriptor, string()], TypeDescriptor),
+        "type_arguments" | "type_components" => {
+            signature(vec![TypeDescriptor], list(TypeDescriptor))
+        }
+        "list_type" => signature(vec![TypeDescriptor], TypeDescriptor),
+        "descriptor_schema" => signature(vec![TypeDescriptor], MagType::TypeSchema),
+        "type_id" => signature(vec![TypeDescriptor], MagType::SemanticTypeId),
         "value_type_id" => vec![
-            function(
-                vec![var("value"), tag(var("value"))],
-                MagType::SemanticTypeId,
-            ),
-            function(
-                vec![var("value"), descriptor.clone()],
-                MagType::SemanticTypeId,
-            ),
+            function(vec![var("value"), tag("value")], MagType::SemanticTypeId),
+            function(vec![var("value"), TypeDescriptor], MagType::SemanticTypeId),
         ],
-        "value_type_evidence" => vec![function(
-            vec![var("value"), descriptor.clone()],
-            descriptor.clone(),
-        )],
-        "canonical" => vec![function(vec![var("value")], MagType::String)],
-        "function_name" => vec![function(
-            vec![function(vec![var("input")], var("output"))],
-            MagType::String,
-        )],
-        "conforms" => vec![function(vec![var("value"), descriptor], MagType::Bool)],
-        "fail" => vec![function(vec![var("value")], MagType::Never)],
-        "pack" => vec![function(vec![var("value")], packed.clone())],
-        "packed_empty_record" => vec![function(vec![packed.clone()], MagType::Bool)],
-        "packed_path_strings" => vec![function(
-            vec![packed.clone(), list(MagType::String), MagType::Bool],
-            list(MagType::String),
-        )],
-        "packed_record_has_only_key" => vec![function(
-            vec![packed.clone(), MagType::String],
-            MagType::Bool,
-        )],
-        "packed_record_has_only_keys" => vec![function(
-            vec![packed.clone(), list(MagType::String)],
-            MagType::Bool,
-        )],
-        "packed_field_conforms" => vec![function(
-            vec![packed, MagType::String, descriptor],
-            MagType::Bool,
-        )],
-        "descriptor_accepts" | "descriptor_accepts_value" => vec![function(
-            vec![descriptor.clone(), descriptor.clone()],
-            MagType::Bool,
-        )],
-        "descriptor_input_covered_by" | "descriptor_output_covered_by" => vec![function(
-            vec![descriptor.clone(), list(descriptor.clone())],
-            MagType::Bool,
-        )],
-        "descriptor_input_assignments" => vec![function(
-            vec![descriptor.clone(), list(descriptor.clone())],
-            list(MagType::Int),
-        )],
-        "descriptor_table" => vec![function(
-            vec![list(descriptor.clone())],
-            map(MagType::String, descriptor.clone()),
-        )],
+        "value_type_evidence" => signature(vec![var("value"), TypeDescriptor], TypeDescriptor),
+        "canonical" => signature(vec![var("value")], string()),
+        "function_name" => signature(vec![function(vec![var("input")], var("output"))], string()),
+        "conforms" => signature(vec![var("value"), TypeDescriptor], Bool),
+        "fail" => signature(vec![var("value")], MagType::Never),
+        "pack" => signature(vec![var("value")], PackedValue),
+        "packed_empty_record" => signature(vec![PackedValue], Bool),
+        "packed_path_strings" => signature(vec![PackedValue, list(string()), Bool], list(string())),
+        "packed_record_has_only_key" => signature(vec![PackedValue, string()], Bool),
+        "packed_record_has_only_keys" => signature(vec![PackedValue, list(string())], Bool),
+        "packed_field_conforms" => signature(vec![PackedValue, string(), TypeDescriptor], Bool),
+        "descriptor_accepts" | "descriptor_accepts_value" => {
+            signature(vec![TypeDescriptor, TypeDescriptor], Bool)
+        }
+        "descriptor_input_covered_by" | "descriptor_output_covered_by" => {
+            signature(vec![TypeDescriptor, list(TypeDescriptor)], Bool)
+        }
+        "descriptor_input_assignments" => {
+            signature(vec![TypeDescriptor, list(TypeDescriptor)], list(Int))
+        }
+        "descriptor_table" => signature(
+            vec![list(TypeDescriptor)],
+            MagType::Map(Box::new(string()), Box::new(TypeDescriptor)),
+        ),
         "read" => vec![
-            function(vec![MagType::String], MagType::String),
-            function(vec![MagType::String, var("fallback")], MagType::String),
+            function(vec![string()], string()),
+            function(vec![string(), var("fallback")], string()),
         ],
-        "read_json" => vec![function(vec![MagType::String], MagType::JsonValue)],
-        "artifact" => vec![function(vec![var("value")], MagType::Artifact)],
-        "or" => vec![function(vec![var("value"), var("value")], var("value"))],
-        "keys" => vec![function(vec![var("named")], list(MagType::String))],
-        "get" => vec![function(
-            vec![MagType::JsonValue, MagType::String],
-            MagType::JsonValue,
-        )],
-        "assoc" => vec![function(
-            vec![var("named"), MagType::String, var("field")],
-            var("named"),
-        )],
-        "map" => vec![function(
-            vec![
-                function(vec![var("item")], var("result")),
-                list(var("item")),
-            ],
-            list(var("result")),
-        )],
-        "group_by" => vec![function(
-            vec![
-                function(vec![var("item")], MagType::String),
-                list(var("item")),
-            ],
-            map(MagType::String, list(var("item"))),
-        )],
-        "filter" => vec![function(
-            vec![
-                function(vec![var("item")], MagType::Bool),
-                list(var("item")),
-            ],
-            list(var("item")),
-        )],
-        "flat_map" => vec![function(
-            vec![
-                function(vec![var("item")], list(var("result"))),
-                list(var("item")),
-            ],
-            list(var("result")),
-        )],
-        "sort_by" => vec![function(
-            vec![
-                function(vec![var("item")], MagType::String),
-                list(var("item")),
-            ],
-            list(var("item")),
-        )],
-        "indexed_map" => vec![function(
-            vec![
-                function(vec![MagType::Int, var("item")], var("result")),
-                list(var("item")),
-            ],
-            list(var("result")),
-        )],
-        "fold" => vec![function(
+        "read_json" => signature(vec![string()], JsonValue),
+        "artifact" => signature(vec![var("value")], MagType::Artifact),
+        "keys" => signature(vec![var("named")], list(string())),
+        "get" => signature(vec![JsonValue, string()], JsonValue),
+        "assoc" => signature(vec![var("named"), string(), var("field")], var("named")),
+        "map" => over_items(var("result"), results()),
+        "flat_map" => over_items(results(), results()),
+        "filter" => over_items(Bool, items()),
+        "sort_by" => over_items(string(), items()),
+        "group_by" => over_items(
+            string(),
+            MagType::Map(Box::new(string()), Box::new(items())),
+        ),
+        "indexed_map" => signature(
+            vec![function(vec![Int, var("item")], var("result")), items()],
+            results(),
+        ),
+        "fold" => signature(
             vec![
                 function(vec![var("state"), var("item")], var("state")),
                 var("state"),
-                list(var("item")),
+                items(),
             ],
             var("state"),
-        )],
-        _ => Vec::new(),
-    };
-    if let Some(MagType::Function(params, _)) = candidate {
-        if name == "or" && params.len() == 2 && params[0] == params[1] {
-            signatures.push(function(params.clone(), params[0].clone()));
-        }
+        ),
+        _ => vec![],
     }
-    signatures
 }
 
 fn collides_with_builtin(env: &Env, name: &str, candidate: &MagType) -> bool {
@@ -2320,13 +1957,21 @@ fn collect_called_bindings(expression: &CheckedExpr, calls: &mut Vec<(BindingId,
     expression.for_each_part(&mut |part| collect_called_bindings(part, calls));
 }
 
-fn resolved_binding_requirements(env: &Env, id: BindingId, resolved: &MagType) -> Vec<MagType> {
-    let mut requirements = env.equality_requirements(id);
+/// The types that must support equality wherever a binding is used, in terms of
+/// its own type parameters.
+fn binding_requirements(env: &Env, id: BindingId) -> Vec<MagType> {
+    let requirements = env.equality_requirements(id);
     if requirements.is_empty() {
         if let Ok(Value::Fn(function)) = env.ready_binding(id) {
-            requirements = function.equality_requirements();
+            return function.equality_requirements();
         }
     }
+    requirements
+}
+
+/// [`binding_requirements`] at a use of the binding with the type `resolved`.
+fn resolved_binding_requirements(env: &Env, id: BindingId, resolved: &MagType) -> Vec<MagType> {
+    let requirements = binding_requirements(env, id);
     if requirements.is_empty() {
         return requirements;
     }
@@ -2352,27 +1997,6 @@ fn finalize_block_equality_requirements(
     while changed {
         changed = false;
         for binding in bindings.iter() {
-            let CheckedExprKind::Function(function) = &binding.initializer.kind else {
-                let (_, variables) = with_equality_obligation_scope(|| {
-                    check_equality_specialization(
-                        env,
-                        &binding.initializer,
-                        &binding.ty,
-                        &HashMap::new(),
-                    )
-                })?;
-                let mut requirements = variables.into_iter().map(MagType::Var).collect::<Vec<_>>();
-                requirements.sort_by_key(ToString::to_string);
-                if requirements != env.equality_requirements(binding.id) {
-                    env.set_equality_requirements(binding.id, requirements);
-                    changed = true;
-                }
-                continue;
-            };
-            let mut required = env
-                .equality_requirements(binding.id)
-                .into_iter()
-                .collect::<HashSet<_>>();
             let (_, variables) = with_equality_obligation_scope(|| {
                 check_equality_specialization(
                     env,
@@ -2381,20 +2005,29 @@ fn finalize_block_equality_requirements(
                     &HashMap::new(),
                 )
             })?;
-            required.extend(
-                variables
-                    .into_iter()
-                    .filter(|name| function.type_params.contains(name))
-                    .map(MagType::Var),
-            );
-            let mut calls = Vec::new();
-            collect_called_bindings(&binding.initializer, &mut calls);
-            for (callee, resolved) in calls {
-                for requirement in resolved_binding_requirements(env, callee, &resolved) {
-                    let mut variables = HashSet::new();
-                    equality_admissible_in(env, &requirement, &mut variables, &mut HashSet::new())
+            let mut required = variables
+                .into_iter()
+                .map(MagType::Var)
+                .collect::<HashSet<_>>();
+            if let CheckedExprKind::Function(function) = &binding.initializer.kind {
+                required.retain(|requirement| {
+                    matches!(requirement, MagType::Var(name) if function.type_params.contains(name))
+                });
+                required.extend(env.equality_requirements(binding.id));
+                let mut calls = Vec::new();
+                collect_called_bindings(&binding.initializer, &mut calls);
+                for (callee, resolved) in calls {
+                    for requirement in resolved_binding_requirements(env, callee, &resolved) {
+                        let mut variables = HashSet::new();
+                        equality_admissible_in(
+                            env,
+                            &requirement,
+                            &mut variables,
+                            &mut HashSet::new(),
+                        )
                         .map_err(MagError::Type)?;
-                    required.extend(variables.into_iter().map(MagType::Var));
+                        required.extend(variables.into_iter().map(MagType::Var));
+                    }
                 }
             }
             let mut required = required.into_iter().collect::<Vec<_>>();
@@ -2544,7 +2177,7 @@ fn compile_block_in(
             // The value exists once, so no use of it can still settle what its
             // type leaves open: that keeps the name it has in the declaration of
             // the generic function. A function gets its type arguments in each call.
-            if !matches!(checked.ty, MagType::Function(_, _)) {
+            if !is_function(&checked.ty) {
                 let unknown = inference_variables(&checked.ty)
                     .into_iter()
                     .map(|name| {
@@ -2664,10 +2297,7 @@ fn names_any<'a>(expr: &'a Expr, names: &HashSet<&str>, bound: &mut Vec<&'a str>
     ) -> bool {
         let outside = bound.len();
         bound.extend(parameters);
-        bound.extend(body.iter().filter_map(|item| match item {
-            BlockItem::Let { name, .. } => Some(name.as_str()),
-            _ => None,
-        }));
+        bound.extend(body.iter().filter_map(direct_let).map(|(name, _)| name));
         let found = body.iter().any(|item| match item {
             BlockItem::Let { value, .. } | BlockItem::Expr(value) => names_any(value, names, bound),
         });
@@ -2767,10 +2397,7 @@ fn insert_checked_candidate(
         .any(|candidate| canonical_type(&candidate.ty) == canonical)
         || collides_with_builtin(env, name, &candidate.ty)
     {
-        return Err(MagError::Type(format!(
-            "duplicate visible overload {name}: {}",
-            candidate.ty
-        )));
+        return Err(duplicate_overload(name, &candidate.ty));
     }
     env.set_binding_type(candidate.id, candidate.ty.clone());
     Arc::make_mut(current)
@@ -2872,7 +2499,7 @@ fn compile_expr(
                     scopes,
                     owner,
                     name.last(),
-                    ConstructorPayload::Bare,
+                    WrittenArguments::Bare,
                     expected,
                 )?,
                 Some(DottedReference::Field { value, fields }) => {
@@ -2886,11 +2513,7 @@ fn compile_expr(
         }
         Expr::Vector(items) => compile_vector(env, scopes, items, expected)?,
         Expr::Tuple(items) => compile_tuple(env, scopes, items, expected)?,
-        Expr::Fields(_) => {
-            return Err(MagError::Type(
-                "standalone record values are unsupported; use a named type or Map".into(),
-            ))
-        }
+        Expr::Fields(_) => return Err(record_without_a_type()),
         Expr::If {
             condition,
             then_branch,
@@ -3025,60 +2648,33 @@ fn compile_symbol(
     let mut matches = candidates
         .iter()
         .filter_map(|candidate| {
-            let (candidate_type, mut bindable) =
-                instantiate_candidate(candidate, Instance::fresh());
-            let resolved = if let Some(expected) = expected {
+            let (mut ty, mut bindable) = instantiate_candidate(candidate, Instance::fresh());
+            if let Some(expected) = expected {
                 bindable.extend(inference_variables(expected));
                 let mut substitution = HashMap::new();
-                if !candidate.generic_binders.is_empty() {
-                    compatible_with_bindable(
-                        env,
-                        expected,
-                        &candidate_type,
-                        &mut substitution,
-                        &bindable,
-                    )
-                    .ok()?;
-                    candidate_type.substitute(&substitution)
+                // The expected type says what the type parameters of this use are.
+                let (actual, wanted) = if candidate.generic_binders.is_empty() {
+                    (&ty, expected)
                 } else {
-                    compatible_with_bindable(
-                        env,
-                        &candidate_type,
-                        expected,
-                        &mut substitution,
-                        &bindable,
-                    )
-                    .ok()?;
-                    candidate_type
+                    (expected, &ty)
+                };
+                compatible_with_bindable(env, actual, wanted, &mut substitution, &bindable).ok()?;
+                if !candidate.generic_binders.is_empty() {
+                    ty = ty.substitute(&substitution);
                 }
-            } else {
-                candidate_type
-            };
-            Some((candidate, resolved))
+            }
+            Some((candidate, ty))
         })
         .collect::<Vec<_>>();
-    if matches.len() > 1 {
-        let concrete = matches
-            .iter()
-            .filter(|(candidate, _)| candidate.generic_binders.is_empty())
-            .count();
-        if concrete == 1 {
-            matches.retain(|(candidate, _)| candidate.generic_binders.is_empty());
-        }
-    }
-    if expected.is_none() && matches.len() > 1 {
-        let data = matches
-            .iter()
-            .filter(|(_, resolved)| !matches!(resolved, MagType::Function(_, _)))
-            .cloned()
-            .collect::<Vec<_>>();
-        if data.len() == 1 {
-            matches = data;
-        }
+    prefer_only(&mut matches, |(candidate, _)| {
+        candidate.generic_binders.is_empty()
+    });
+    if expected.is_none() {
+        prefer_only(&mut matches, |(_, ty)| !is_function(ty));
     }
     match matches.as_slice() {
-        [(candidate, resolved)] => Ok(checked(
-            resolved.clone(),
+        [(candidate, ty)] => Ok(checked(
+            ty.clone(),
             CheckedExprKind::BindingRef(candidate.id),
         )),
         [] if candidates.is_empty() => Err(MagError::Unresolved(name.into())),
@@ -3088,14 +2684,7 @@ fn compile_symbol(
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "context".into())
         ))),
-        _ => Err(MagError::Type(format!(
-            "ambiguous overload {name}; candidates: {}",
-            matches
-                .iter()
-                .map(|(_, resolved)| resolved.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
+        _ => Err(ambiguous_overload(name, matches.iter().map(|(_, ty)| ty))),
     }
 }
 
@@ -3198,32 +2787,26 @@ fn compile_tuple(
     ))
 }
 
-fn compile_map(
+/// The fields of `Type {field: value}` for a record type.
+fn compile_record(
     env: &Env,
     scopes: &[CheckedScope],
     fields: &[(String, Expr)],
-    expected: Option<&MagType>,
+    target: &MagType,
 ) -> Result<CheckedExpr, MagError> {
-    let expected = expected.ok_or_else(|| {
-        MagError::Type("standalone record values are unsupported; use a named type or Map".into())
-    })?;
-    let expected_fields = named_field_types(env, expected).ok_or_else(|| {
-        MagError::Type(format!("named field literal cannot construct {expected}"))
-    })?;
+    let field_types = named_field_types(env, target)
+        .ok_or_else(|| MagError::Type(format!("named field literal cannot construct {target}")))?;
     let mut names = HashSet::new();
     let mut checked_fields = Vec::with_capacity(fields.len());
-    for (key, value) in fields {
-        if !names.insert(key) {
-            return Err(MagError::Type(format!("duplicate named field {key}")));
+    for (name, value) in fields {
+        if !names.insert(name) {
+            return Err(MagError::Type(format!("duplicate named field {name}")));
         }
-        let value = match expected_fields.get(key) {
-            Some(expected_field) => compile_expr(env, scopes, value, Some(expected_field))?,
-            None => compile_expr(env, scopes, value, None)?,
-        };
-        checked_fields.push((key.clone(), value));
+        let value = compile_expr(env, scopes, value, field_types.get(name))?;
+        checked_fields.push((name.clone(), value));
     }
     Ok(checked(
-        expected.clone(),
+        target.clone(),
         CheckedExprKind::Fields(checked_fields),
     ))
 }
@@ -3250,14 +2833,14 @@ fn compile_call(
                     scopes,
                     owner,
                     name.last(),
-                    ConstructorPayload::Positional(expressions),
+                    WrittenArguments::Positional(expressions),
                     expected,
                 );
             }
         }
         let function_candidates = candidates
             .into_iter()
-            .filter(|candidate| matches!(candidate.ty, MagType::Function(_, _)))
+            .filter(|candidate| is_function(&candidate.ty))
             .collect::<Vec<_>>();
         if !function_candidates.is_empty() {
             let user_call = compile_overloaded_call(
@@ -3275,17 +2858,13 @@ fn compile_call(
         }
         if let Some(id) = builtin_id(env, name) {
             if explicit_type_args.is_some() {
-                return Err(MagError::Type(format!(
-                    "{name} is not a generic function and does not accept explicit type arguments"
-                )));
+                return Err(not_generic(name));
             }
             return compile_builtin_call(env, scopes, name, id, expressions, expected);
         }
     }
     if explicit_type_args.is_some() {
-        return Err(MagError::Type(
-            "explicit type arguments require an immediate call to a named generic function".into(),
-        ));
+        return Err(type_arguments_without_a_name());
     }
     if let Expr::Lambda(lambda) = callee_expression {
         return compile_lambda_call(env, scopes, lambda, expressions, expected);
@@ -3329,150 +2908,66 @@ fn compile_construct(
     env: &Env,
     scopes: &[CheckedScope],
     owner: ConstructionOwner,
-    constructor_name: &str,
-    arguments: ConstructorPayload<'_>,
+    constructor: &str,
+    arguments: WrittenArguments<'_>,
     expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
-    let resolved = constructor_payload(env, &owner.ty, constructor_name)?;
-    resolved.check_spelling(arguments)?;
-    let (constructor, payload_type) = (resolved.id, resolved.payload);
+    let constructor = constructor_to_build(env, &owner.ty, constructor)?;
+    let declared = &constructor.payload;
     let bindable = owner.bindable();
-    let mut substitution = HashMap::new();
     // The expected type goes first so that the payload is checked against the
     // most specific payload type; a mismatch is reported once the construction
     // has a type of its own.
-    if let (Some(MagType::Named(expected_name, _)), MagType::Named(owner_name, _)) =
-        (expected, &owner.ty)
-    {
-        if expected_name == owner_name && !owner.open.is_empty() {
-            let mut constrained = substitution.clone();
-            if let Some(expected) = expected {
-                if compatible_with_bindable(env, expected, &owner.ty, &mut constrained, &bindable)
-                    .is_ok()
-                {
-                    substitution = constrained;
-                }
-            }
+    let mut substitution = HashMap::new();
+    if let Some(expected) = expected.filter(|expected| same_declaration(expected, &owner.ty)) {
+        let mut constrained = HashMap::new();
+        if !bindable.is_empty()
+            && compatible_with_bindable(env, expected, &owner.ty, &mut constrained, &bindable)
+                .is_ok()
+        {
+            substitution = constrained;
         }
     }
-    enum Shape {
-        Plain,
-        Ascribed,
-    }
-    let fields = constructor_fields(env, &constructor, &payload_type, arguments)?;
-    let (mut payload, shape) = match (fields, arguments) {
-        (Some(fields), _) => {
-            let mut names = HashSet::new();
-            let mut checked_fields = Vec::with_capacity(fields.len());
-            for (name, _, _) in &fields {
-                if !names.insert(name) {
-                    return Err(MagError::Type(format!("duplicate named field {name}")));
-                }
-            }
-            // Like the arguments of a call, the fields of one construction
-            // are solved together: a field whose type is still undetermined
-            // waits for the constraints of the others. A lambda that lacks a
-            // parameter type waits unchecked, because a block around it would be
-            // checked in vain.
-            let mut waiting = fields.iter().collect::<Vec<_>>();
-            let mut check_all = false;
-            loop {
-                let mut still_waiting = Vec::new();
-                let mut unchecked = false;
-                let mut first_error = None;
-                let before = checked_fields.len();
-                for field in waiting {
-                    let (name, value, declared) = field;
-                    let field_expected = substitute_fully(declared, &substitution);
-                    let lacks_parameter = matches!(&field_expected, MagType::Function(params, _)
-                        if params.iter().any(leaves_type_open));
-                    if !check_all && lacks_parameter && resulting_lambda(value).is_some() {
-                        unchecked = true;
-                        still_waiting.push(field);
-                        continue;
-                    }
-                    let compiled = compile_expr(env, scopes, value, Some(&field_expected))
-                        .map_err(|error| match error {
-                            MagError::Type(_) => field_error(&constructor, name, error),
-                            other => other,
-                        })
-                        .and_then(|value| {
-                            unify_payload(env, &value.ty, declared, &mut substitution, &bindable)
-                                .map_err(|error| field_error(&constructor, name, error))?;
-                            Ok(value)
-                        });
-                    match compiled {
-                        Ok(value) => checked_fields.push((name.clone(), value)),
-                        Err(error) if has_type_variables(&field_expected) => {
-                            first_error.get_or_insert(error);
-                            still_waiting.push(field);
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                waiting = still_waiting;
-                if waiting.is_empty() {
-                    break;
-                }
-                let progressed = checked_fields.len() > before;
-                match first_error {
-                    Some(error) if !progressed && !unchecked => return Err(error),
-                    _ => check_all = !progressed,
-                }
-            }
-            (
-                checked(
-                    payload_type.clone(),
-                    CheckedExprKind::Fields(checked_fields),
-                ),
-                Shape::Ascribed,
-            )
-        }
-        (None, ConstructorPayload::Named(_)) => {
-            return Err(MagError::Type(format!(
-                "constructor {}.{} does not take named fields",
-                constructor.owner, constructor.name
-            )));
-        }
-        (None, ConstructorPayload::Bare) => {
-            (checked(MagType::Unit, CheckedExprKind::Unit), Shape::Plain)
-        }
-        (None, ConstructorPayload::Positional([])) => {
-            return Err(payload_arity_error(&constructor, &payload_type, 0));
-        }
-        (None, ConstructorPayload::Positional([value])) => {
-            let value_expected = substitute_fully(&payload_type, &substitution);
-            let value = compile_expr(env, scopes, value, Some(&value_expected))?;
-            unify_payload(env, &value.ty, &payload_type, &mut substitution, &bindable)?;
-            (value, Shape::Plain)
-        }
-        (None, ConstructorPayload::Positional(values)) => {
-            if !matches!(payload_type, MagType::Product(_)) {
-                return Err(payload_arity_error(
-                    &constructor,
-                    &payload_type,
-                    values.len(),
-                ));
-            }
-            let tuple_expected = substitute_fully(&payload_type, &substitution);
-            let tuple = compile_vector(env, scopes, values, Some(&tuple_expected))?;
-            unify_payload(env, &tuple.ty, &payload_type, &mut substitution, &bindable)?;
-            (tuple, Shape::Ascribed)
-        }
-    };
-    let applied = !matches!(arguments, ConstructorPayload::Bare);
-    if let Some(error) = owner.undetermined(&constructor.name, applied, &substitution) {
-        return Err(error);
-    }
-    let owner = owner.resolved(&substitution);
-    let payload_type = substitute_fully(&payload_type, &substitution);
-    resolve_checked_types(&mut payload, &substitution);
+    let payload = payload(env, &constructor, arguments)?;
     // Several arguments and labelled arguments are sugar for a tuple or record
     // payload; ascribing the declared payload type gives them its identity.
+    let ascribed = matches!(payload, Payload::Items(_) | Payload::Fields(_));
+    let mut payload = match payload {
+        Payload::Unit => checked(MagType::Unit, CheckedExprKind::Unit),
+        Payload::Value(value) => {
+            let value_expected = substitute_fully(declared, &substitution);
+            let value = compile_expr(env, scopes, value, Some(&value_expected))?;
+            unify_payload(env, &value.ty, declared, &mut substitution, &bindable)?;
+            value
+        }
+        Payload::Items(values) => {
+            let tuple_expected = substitute_fully(declared, &substitution);
+            let tuple = compile_vector(env, scopes, values, Some(&tuple_expected))?;
+            unify_payload(env, &tuple.ty, declared, &mut substitution, &bindable)?;
+            tuple
+        }
+        Payload::Fields(fields) => {
+            let fields = compile_payload_fields(
+                env,
+                scopes,
+                &constructor.id,
+                &fields,
+                &mut substitution,
+                &bindable,
+            )?;
+            checked(declared.clone(), CheckedExprKind::Fields(fields))
+        }
+    };
+    let applied = !matches!(arguments, WrittenArguments::Bare);
+    if let Some(error) = owner.undetermined(&constructor.id.name, applied, &substitution) {
+        return Err(error);
+    }
+    resolve_checked_types(&mut payload, &substitution);
+    let payload_type = substitute_fully(declared, &substitution);
     if matches!(payload.kind, CheckedExprKind::Fields(_)) {
         payload.ty = payload_type.clone();
     }
-    if matches!(shape, Shape::Ascribed) {
+    if ascribed {
         payload = checked(
             payload_type.clone(),
             CheckedExprKind::Ascribe {
@@ -3481,98 +2976,124 @@ fn compile_construct(
             },
         );
     }
+    let owner = owner.resolved(&substitution);
     Ok(checked(
         owner.clone(),
         CheckedExprKind::Construct {
             owner,
-            constructor,
+            constructor: constructor.id,
             payload: Box::new(payload),
         },
     ))
+}
+
+/// Like the arguments of a call, the fields of one construction are solved
+/// together: a field whose type is still undetermined waits for the constraints of
+/// the others. A lambda that lacks a parameter type waits unchecked, because a
+/// block around it would be checked in vain.
+fn compile_payload_fields(
+    env: &Env,
+    scopes: &[CheckedScope],
+    constructor: &ConstructorDeclarationId,
+    fields: &[(String, &Expr, MagType)],
+    substitution: &mut HashMap<String, MagType>,
+    bindable: &HashSet<String>,
+) -> Result<Vec<(String, CheckedExpr)>, MagError> {
+    let mut checked_fields = Vec::with_capacity(fields.len());
+    let mut waiting = fields.iter().collect::<Vec<_>>();
+    let mut check_all = false;
+    while !waiting.is_empty() {
+        let mut still_waiting = Vec::new();
+        let mut unchecked = false;
+        let mut first_error = None;
+        let before = checked_fields.len();
+        for field in waiting {
+            let (name, value, declared) = field;
+            let field_expected = substitute_fully(declared, substitution);
+            let lacks_parameter = matches!(&field_expected, MagType::Function(params, _)
+                if params.iter().any(leaves_type_open));
+            if !check_all && lacks_parameter && resulting_lambda(value).is_some() {
+                unchecked = true;
+                still_waiting.push(field);
+                continue;
+            }
+            let compiled = compile_expr(env, scopes, value, Some(&field_expected))
+                .and_then(|value| {
+                    unify_payload(env, &value.ty, declared, substitution, bindable)?;
+                    Ok(value)
+                })
+                .map_err(|error| match error {
+                    MagError::Type(_) => field_error(constructor, name, error),
+                    other => other,
+                });
+            match compiled {
+                Ok(value) => checked_fields.push((name.clone(), value)),
+                Err(error) if has_type_variables(&field_expected) => {
+                    first_error.get_or_insert(error);
+                    still_waiting.push(field);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let progressed = checked_fields.len() > before;
+        match first_error {
+            Some(error) if !progressed && !unchecked => return Err(error),
+            _ => check_all = !progressed,
+        }
+        waiting = still_waiting;
+    }
+    Ok(checked_fields)
 }
 
 fn compile_match(
     env: &Env,
     scopes: &[CheckedScope],
     value_expression: &Expr,
-    arm_expressions: &[crate::authored::MatchArm],
+    arm_expressions: &[MatchArm],
     expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
     let value = compile_expr(env, scopes, value_expression, None)?;
-    let constructors = adt_constructors(env, &value.ty)?;
-    let mut seen = HashSet::new();
+    let vars = visible_type_variables(scopes);
+    let mut patterns = Patterns::new(env, &value.ty)?;
     let mut arms = Vec::with_capacity(arm_expressions.len());
     let mut result = expected.cloned();
-    for arm_expression in arm_expressions {
-        let resolved_pattern_owner = arm_expression
-            .pattern
-            .owner()
-            .map(|owner| parse_checked_type(env, scopes, &Type::Name(owner)))
-            .transpose()?;
-        let constructor_name = match_constructor_name(
-            &value.ty,
-            resolved_pattern_owner.as_ref(),
-            &arm_expression.pattern,
-        )?;
-        let declared = instantiated_constructor(env, &value.ty, constructor_name)?;
-        check_pattern_spelling(&declared, arm_expression.binding.as_deref())?;
-        let (constructor, payload_type) = (declared.id, declared.payload);
-        if !seen.insert(constructor.clone()) {
-            return Err(MagError::Type(format!(
-                "duplicate match arm for {}",
-                arm_expression.pattern
-            )));
-        }
+    for arm in arm_expressions {
+        let constructor = patterns.constructor(env, &vars, arm)?;
         // A pattern without a binding still receives the (Unit) payload at
         // evaluation; its slot has no name the arm could refer to.
-        let binding_name = arm_expression.binding.clone().unwrap_or_default();
-        let binding_id = env.allocate_binding_id(&binding_name, Some(payload_type.clone()));
+        let name = arm.binding.clone().unwrap_or_default();
+        let ty = constructor.payload;
+        let id = env.allocate_binding_id(&name, Some(ty.clone()));
         let mut arm_scope = CheckedScope::default();
-        if arm_expression.binding.is_some() {
-            insert_checked_candidate(
-                env,
-                scopes,
-                &mut arm_scope,
-                &binding_name,
-                CheckedCandidate::value(binding_id, payload_type.clone()),
-            )?;
+        if arm.binding.is_some() {
+            let candidate = CheckedCandidate::value(id, ty.clone());
+            insert_checked_candidate(env, scopes, &mut arm_scope, &name, candidate)?;
         }
         let mut arm_scopes = scopes.to_vec();
         arm_scopes.push(arm_scope);
         let arm_expected = result.as_ref().filter(|ty| **ty != MagType::Never);
-        let body = match compile_expr(env, &arm_scopes, &arm_expression.body, arm_expected) {
+        let body = match compile_expr(env, &arm_scopes, &arm.body, arm_expected) {
             // The arms before may say less than this one: `[]`, then `[1]`.
             Err(error)
                 if arm_expected != expected && arm_expected.is_some_and(leaves_type_open) =>
             {
-                compile_expr(env, &arm_scopes, &arm_expression.body, expected).map_err(|_| error)?
+                compile_expr(env, &arm_scopes, &arm.body, expected).map_err(|_| error)?
             }
             body => body?,
         };
-        if result.as_ref() == Some(&MagType::Never) && body.ty != MagType::Never {
-            result = Some(body.ty.clone());
-        } else if let Some(current) = &result {
-            let common = common_type(env, &body.ty, current).map_err(|_| {
-                MagError::Type(format!(
-                    "match arms must return one compatible type, got {current} and {}",
-                    body.ty
-                ))
-            })?;
-            result = Some(common);
-        } else {
-            result = Some(body.ty.clone());
-        }
+        result = Some(match &result {
+            Some(before) if *before != MagType::Never || body.ty == MagType::Never => {
+                common_type(env, &body.ty, before).map_err(|_| arms_differ(before, &body.ty))?
+            }
+            _ => body.ty.clone(),
+        });
         arms.push(CheckedMatchArm {
-            constructor,
-            binding: CheckedParam {
-                id: binding_id,
-                name: binding_name.clone(),
-                ty: payload_type,
-            },
+            constructor: constructor.id,
+            binding: CheckedParam { id, name, ty },
             body: Box::new(body),
         });
     }
-    ensure_adt_exhaustive(&constructors, &seen)?;
+    patterns.check_exhaustive()?;
     let result = result.unwrap_or(MagType::Unit);
     for arm in &mut arms {
         settle(env, &mut arm.body, &result);
@@ -3586,11 +3107,74 @@ fn compile_match(
     ))
 }
 
+/// The patterns of a `match`, read one after another.
+struct Patterns<'a> {
+    /// The type of the value being matched.
+    owner: &'a MagType,
+    constructors: Vec<ConstructorDecl>,
+    seen: HashSet<ConstructorDeclarationId>,
+}
+
+impl<'a> Patterns<'a> {
+    fn new(env: &Env, owner: &'a MagType) -> Result<Self, MagError> {
+        Ok(Self {
+            owner,
+            constructors: adt_constructors(env, owner)?,
+            seen: HashSet::new(),
+        })
+    }
+
+    /// The constructor that an arm matches.
+    fn constructor(
+        &mut self,
+        env: &Env,
+        vars: &HashSet<String>,
+        arm: &MatchArm,
+    ) -> Result<ConstructorDecl, MagError> {
+        let (pattern, owner) = (&arm.pattern, self.owner);
+        if let Some(pattern_owner) = pattern.owner() {
+            let pattern_owner = resolve_type(env, &Type::Name(pattern_owner), vars)?;
+            if !same_declaration(owner, &pattern_owner) {
+                return Err(MagError::Type(format!(
+                    "pattern owner {pattern_owner} does not match scrutinee owner {owner}"
+                )));
+            }
+        }
+        let constructor = member(&self.constructors, owner, pattern.last())?;
+        check_pattern_spelling(constructor, arm.binding.as_deref())?;
+        if !self.seen.insert(constructor.id.clone()) {
+            return Err(MagError::Type(format!("duplicate match arm for {pattern}")));
+        }
+        Ok(constructor.clone())
+    }
+
+    fn check_exhaustive(&self) -> Result<(), MagError> {
+        let missing = self
+            .constructors
+            .iter()
+            .filter(|constructor| !self.seen.contains(&constructor.id))
+            .map(|constructor| constructor.id.name.as_str())
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(MagError::Type(format!(
+                "non-exhaustive match; missing {}",
+                missing.join(", ")
+            )))
+        }
+    }
+}
+
+/// Whether two types are uses of one declaration, whatever their type arguments.
+fn same_declaration(left: &MagType, right: &MagType) -> bool {
+    matches!((left, right), (MagType::Named(left, _), MagType::Named(right, _)) if left == right)
+}
+
 fn adt_constructors(env: &Env, owner: &MagType) -> Result<Vec<ConstructorDecl>, MagError> {
+    let not_an_adt = || MagError::Type(format!("match expects an ADT value, got {owner}"));
     let MagType::Named(name, arguments) = owner else {
-        return Err(MagError::Type(format!(
-            "match expects an ADT value, got {owner}"
-        )));
+        return Err(not_an_adt());
     };
     let declaration = env
         .type_decl(name)
@@ -3603,154 +3187,34 @@ fn adt_constructors(env: &Env, owner: &MagType) -> Result<Vec<ConstructorDecl>, 
         )));
     }
     let TypeDeclBody::Adt(constructors) = &declaration.body else {
-        return Err(MagError::Type(format!(
-            "match expects an ADT value, got {owner}"
-        )));
+        return Err(not_an_adt());
     };
-    let substitutions = declaration.substitution(arguments);
+    let substitution = declaration.substitution(arguments);
     Ok(constructors
         .iter()
-        .map(|constructor| ConstructorDecl {
-            payloadless: constructor.payloadless,
-            id: constructor.id.clone(),
-            payload: constructor.payload.substitute(&substitutions),
-        })
+        .map(|constructor| constructor.substitute(&substitution))
         .collect())
 }
 
-fn match_constructor_name<'a>(
-    owner: &MagType,
-    resolved_pattern_owner: Option<&MagType>,
-    pattern: &'a NamePath,
-) -> Result<&'a str, MagError> {
-    if let Some(pattern_owner) = resolved_pattern_owner {
-        let same_owner = matches!(
-            (owner, pattern_owner),
-            (MagType::Named(actual, _), MagType::Named(authored, _)) if actual == authored
-        );
-        if !same_owner {
-            return Err(MagError::Type(format!(
-                "pattern owner {pattern_owner} does not match scrutinee owner {owner}"
-            )));
-        }
-    }
-    Ok(pattern.last())
-}
-
-fn instantiated_constructor(
-    env: &Env,
+/// The constructor of `owner` called `name`.
+fn member<'a>(
+    constructors: &'a [ConstructorDecl],
     owner: &MagType,
     name: &str,
-) -> Result<ConstructorDecl, MagError> {
-    let constructors = adt_constructors(env, owner)?;
-    if let Some(constructor) = constructors
+) -> Result<&'a ConstructorDecl, MagError> {
+    let named = constructors
         .iter()
-        .find(|constructor| constructor.id.name == name)
-    {
-        return Ok(constructor.clone());
-    }
-    Err(unknown_constructor(
-        name,
-        owner,
-        constructors.iter().map(|constructor| &constructor.id),
-    ))
-}
-
-fn unknown_constructor<'a>(
-    name: &str,
-    owner: &MagType,
-    constructors: impl Iterator<Item = &'a ConstructorDeclarationId>,
-) -> MagError {
-    MagError::Type(format!(
-        "constructor {name} is not a member of {owner}; available constructors: {}",
-        constructors
-            .map(|constructor| constructor.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
-}
-
-/// Looks `name` up in the scope of the type being constructed.
-fn constructor_payload(
-    env: &Env,
-    owner: &MagType,
-    name: &str,
-) -> Result<ResolvedConstructor, MagError> {
-    let not_an_adt = || {
+        .find(|constructor| constructor.id.name == name);
+    named.ok_or_else(|| {
+        let names = constructors
+            .iter()
+            .map(|constructor| constructor.id.name.as_str())
+            .collect::<Vec<_>>();
         MagError::Type(format!(
-            "{owner} is not an ADT and has no constructor {name}; only ADT alternatives are constructed as Type.Constructor(...)"
+            "constructor {name} is not a member of {owner}; available constructors: {}",
+            names.join(", ")
         ))
-    };
-    let MagType::Named(type_name, arguments) = owner else {
-        return Err(not_an_adt());
-    };
-    let declaration = env.type_decl(type_name).ok_or_else(not_an_adt)?;
-    let TypeDeclBody::Adt(constructors) = &declaration.body else {
-        return Err(not_an_adt());
-    };
-    if !constructors
-        .iter()
-        .any(|constructor| constructor.id.name == name)
-    {
-        return Err(unknown_constructor(
-            name,
-            owner,
-            constructors.iter().map(|constructor| &constructor.id),
-        ));
-    }
-    if declaration.params.len() != arguments.len() {
-        return Err(MagError::Type(format!(
-            "{type_name} expects {} type arguments, got {}; construct it with explicit arguments as {}<...>.{name}(...)",
-            declaration.params.len(),
-            arguments.len(),
-            type_name.rsplit('.').next().unwrap_or(type_name),
-        )));
-    }
-    let constructor = instantiated_constructor(env, owner, name)?;
-    Ok(ResolvedConstructor {
-        id: constructor.id,
-        payload: constructor.payload,
-        payloadless: constructor.payloadless,
     })
-}
-
-/// A constructor of the type being constructed, with the payload type at the
-/// owner's type arguments.
-struct ResolvedConstructor {
-    id: ConstructorDeclarationId,
-    payload: MagType,
-    /// Declared as a bare name. The declaration decides this, not the payload
-    /// type: `Empty(Unit)` and `Full(T)` at `T = Unit` both take a `nil`.
-    payloadless: bool,
-}
-
-impl ResolvedConstructor {
-    fn spelling(&self) -> String {
-        let short = self.id.owner.rsplit('.').next().unwrap_or(&self.id.owner);
-        format!("{short}.{}", self.id.name)
-    }
-
-    /// A constructor declared without a payload is written `Type.C`, with no
-    /// argument list; every other constructor is applied to its payload.
-    fn check_spelling(&self, arguments: ConstructorPayload<'_>) -> Result<(), MagError> {
-        match (self.payloadless, arguments) {
-            (true, ConstructorPayload::Bare)
-            | (false, ConstructorPayload::Positional(_) | ConstructorPayload::Named(_)) => Ok(()),
-            (true, _) => Err(MagError::Type(format!(
-                "constructor {}.{} has no payload and takes no argument list; write {}",
-                self.id.owner,
-                self.id.name,
-                self.spelling()
-            ))),
-            (false, ConstructorPayload::Bare) => Err(MagError::Type(format!(
-                "constructor {}.{} takes a payload of type {}; write {}(...)",
-                self.id.owner,
-                self.id.name,
-                self.payload,
-                self.spelling()
-            ))),
-        }
-    }
 }
 
 /// How a `case` pattern must be written for a constructor.
@@ -3771,25 +3235,6 @@ fn check_pattern_spelling(
     }
 }
 
-fn ensure_adt_exhaustive(
-    constructors: &[ConstructorDecl],
-    seen: &HashSet<ConstructorDeclarationId>,
-) -> Result<(), MagError> {
-    let missing = constructors
-        .iter()
-        .filter(|constructor| !seen.contains(&constructor.id))
-        .map(|constructor| constructor.id.name.clone())
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(MagError::Type(format!(
-            "non-exhaustive match; missing {}",
-            missing.join(", ")
-        )))
-    }
-}
-
 fn compile_if(
     env: &Env,
     scopes: &[CheckedScope],
@@ -3806,12 +3251,8 @@ fn compile_if(
     } else if else_branch.ty == MagType::Never {
         then_branch.ty.clone()
     } else {
-        common_type(env, &then_branch.ty, &else_branch.ty).map_err(|_| {
-            MagError::Type(format!(
-                "if branches must return one compatible type, got {} and {}",
-                then_branch.ty, else_branch.ty
-            ))
-        })?
+        common_type(env, &then_branch.ty, &else_branch.ty)
+            .map_err(|_| branches_differ(&then_branch.ty, &else_branch.ty))?
     };
     settle(env, &mut then_branch, &ty);
     settle(env, &mut else_branch, &ty);
@@ -3840,77 +3281,49 @@ fn compile_ascribe(
     ) {
         return compile_construct(env, scopes, owner, constructor, fields, expected);
     }
-    let target = parse_checked_type(env, scopes, authored_target)?;
+    let target = resolve_type_in(env, scopes, authored_target)?;
     let underlying = newtype_underlying(env, &target);
-    let source_expected = match source {
-        Expr::Fields(_) => Some(&target),
-        Expr::Name(name) if all_candidates(env, scopes, name).len() != 1 => Some(&target),
-        source if resulting_lambda(source).is_some() => {
-            Some(underlying.as_ref().unwrap_or(&target))
-        }
-        _ => None,
-    };
     let mut value = match source {
-        Expr::Fields(fields) => compile_map(env, scopes, fields, Some(&target))?,
+        Expr::Fields(fields) => compile_record(env, scopes, fields, &target)?,
         Expr::Vector(values) if matches!(target, MagType::Product(_)) => {
             compile_vector(env, scopes, values, Some(&target))?
         }
-        // An explicit ascription owns a possible newtype conversion, while
-        // ordinary result-only overloads and generics still need target context.
-        Expr::Call {
-            callee,
-            type_args,
-            args,
-        } if underlying.is_some() => {
-            match compile_call(
-                env,
-                scopes,
-                callee,
-                type_args.as_deref(),
-                args,
-                underlying.as_ref(),
-            ) {
-                Ok(value) => value,
-                Err(context_error) => {
-                    match compile_call(env, scopes, callee, type_args.as_deref(), args, None) {
-                        Ok(value)
-                            if compatible_static(env, &value.ty, &target, &mut HashMap::new())
-                                .is_ok()
-                                || is_newtype_boundary(env, &value.ty, &target) =>
-                        {
-                            value
-                        }
-                        _ => return Err(context_error),
-                    }
-                }
-            }
+        Expr::Name(name) if all_candidates(env, scopes, name).len() != 1 => {
+            compile_expr(env, scopes, source, Some(&target))?
         }
+        // The ascription may convert to or from a newtype, while a call can still
+        // need its context: an overload or a type argument that only the result
+        // determines.
         Expr::Call {
             callee,
             type_args,
             args,
-        } if contains_newtype(env, &target) => {
+        } => {
             let call =
                 |expected| compile_call(env, scopes, callee, type_args.as_deref(), args, expected);
-            match call(None) {
-                Err(error) if needs_context(&error) => call(Some(&target))?,
-                value => value?,
+            let converts = |value: &CheckedExpr| {
+                compatible_static(env, &value.ty, &target, &mut HashMap::new()).is_ok()
+                    || is_newtype_boundary(env, &value.ty, &target)
+            };
+            if underlying.is_some() {
+                call(underlying.as_ref())
+                    .or_else(|error| call(None).ok().filter(converts).ok_or(error))?
+            } else if contains_newtype(env, &target) {
+                match call(None) {
+                    Err(error) if needs_context(&error) => call(Some(&target))?,
+                    value => value?,
+                }
+            } else {
+                call(Some(&target))?
             }
         }
-        Expr::Call {
-            callee,
-            type_args,
-            args,
-        } => compile_call(
+        _ if resulting_lambda(source).is_some() => compile_expr(
             env,
             scopes,
-            callee,
-            type_args.as_deref(),
-            args,
-            Some(&target),
+            source,
+            Some(underlying.as_ref().unwrap_or(&target)),
         )?,
-        source if source_expected.is_some() => compile_expr(env, scopes, source, source_expected)?,
-        source => compile_convertible(env, scopes, source, Some(&target))?,
+        _ => compile_convertible(env, scopes, source, Some(&target))?,
     };
     if (contains_newtype(env, &value.ty) || contains_newtype(env, &target))
         && compatible_static(env, &value.ty, &target, &mut HashMap::new()).is_err()
@@ -3953,9 +3366,9 @@ fn compile_annotate(
     authored_target: &Type,
     source: &Expr,
 ) -> Result<CheckedExpr, MagError> {
-    let target = parse_checked_type(env, scopes, authored_target)?;
+    let target = resolve_type_in(env, scopes, authored_target)?;
     let value = match source {
-        Expr::Fields(fields) => compile_map(env, scopes, fields, Some(&target))?,
+        Expr::Fields(fields) => compile_record(env, scopes, fields, &target)?,
         Expr::Vector(values) if matches!(target, MagType::Product(_)) => {
             compile_vector(env, scopes, values, Some(&target))?
         }
@@ -4000,7 +3413,7 @@ fn compile_type_tag(
     scopes: &[CheckedScope],
     authored_target: &Type,
 ) -> Result<CheckedExpr, MagError> {
-    let target = parse_checked_type(env, scopes, authored_target)?;
+    let target = resolve_type_in(env, scopes, authored_target)?;
     Ok(checked(
         MagType::TypeTag(Box::new(target.clone())),
         CheckedExprKind::TypeTag(target),
@@ -4972,88 +4385,33 @@ fn compile_builtin_call(
     expressions: &[Expr],
     expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
-    if name == "__map_empty" && expressions.len() == 1 {
-        let Some(MagType::Map(key_type, _)) = expected else {
-            return Err(MagError::Type(
-                "one-argument __map_empty requires an expected Map type".into(),
-            ));
-        };
-        require_equality_admissible(env, key_type)?;
-        let key = compile_expr(
-            env,
-            scopes,
-            &expressions[0],
-            Some(&MagType::TypeTag(key_type.clone())),
-        )?;
-        let output = expected.cloned().unwrap_or_else(|| unreachable!());
-        return Ok(checked(
-            output.clone(),
-            CheckedExprKind::Call {
-                callee: Box::new(checked(
-                    MagType::Function(vec![key.ty.clone()], Box::new(output.clone())),
-                    CheckedExprKind::BindingRef(id),
-                )),
-                args: vec![key],
-                type_bindings: BTreeMap::new(),
-            },
-        ));
-    }
-    if name == "canonical" && expressions.len() != 1 {
-        return Err(MagError::Arity {
-            expected: 1,
-            got: expressions.len(),
-        });
-    }
-    if name == "artifact" {
-        if expressions.len() != 1 {
+    match (name, expressions) {
+        ("__map_empty", [key]) => {
+            let Some(output @ MagType::Map(key_type, _)) = expected else {
+                return Err(MagError::Type(
+                    "one-argument __map_empty requires an expected Map type".into(),
+                ));
+            };
+            require_equality_admissible(env, key_type)?;
+            let key_type = MagType::TypeTag(key_type.clone());
+            let key = compile_expr(env, scopes, key, Some(&key_type))?;
+            return Ok(builtin_call(id, vec![key], output.clone()));
+        }
+        ("artifact", [data]) => {
+            let data = compile_artifact_expr(env, scopes, data)?;
+            return Ok(builtin_call(id, vec![data], MagType::Artifact));
+        }
+        ("canonical" | "artifact", _) if expressions.len() != 1 => {
             return Err(MagError::Arity {
                 expected: 1,
                 got: expressions.len(),
             });
         }
-        let data = compile_artifact_expr(env, scopes, &expressions[0])?;
-        let result = MagType::Artifact;
-        return Ok(checked(
-            result.clone(),
-            CheckedExprKind::Call {
-                callee: Box::new(checked(
-                    MagType::Function(vec![data.ty.clone()], Box::new(result.clone())),
-                    CheckedExprKind::BindingRef(id),
-                )),
-                args: vec![data],
-                type_bindings: BTreeMap::new(),
-            },
-        ));
-    }
-    if name == "str" {
-        let args = expressions
-            .iter()
-            .map(|expression| compile_expr(env, scopes, expression, None))
-            .collect::<Result<Vec<_>, _>>()?;
-        let result = MagType::String;
-        return Ok(checked(
-            result.clone(),
-            CheckedExprKind::Call {
-                callee: Box::new(checked(
-                    MagType::Function(
-                        args.iter().map(|argument| argument.ty.clone()).collect(),
-                        Box::new(result.clone()),
-                    ),
-                    CheckedExprKind::BindingRef(id),
-                )),
-                args,
-                type_bindings: BTreeMap::new(),
-            },
-        ));
-    }
-    if matches!(
-        name,
-        "map" | "filter" | "flat_map" | "sort_by" | "group_by" | "indexed_map"
-    ) {
-        return compile_collection_builtin(env, scopes, name, id, expressions, expected);
-    }
-    if name == "fold" {
-        return compile_fold_builtin(env, scopes, id, expressions, expected);
+        ("map" | "filter" | "flat_map" | "sort_by" | "group_by" | "indexed_map", _) => {
+            return compile_collection_builtin(env, scopes, name, id, expressions, expected);
+        }
+        ("fold", _) => return compile_fold_builtin(env, scopes, id, expressions, expected),
+        _ => {}
     }
     let mut args = Vec::<CheckedExpr>::with_capacity(expressions.len());
     for expression in expressions {
@@ -5072,25 +4430,23 @@ fn compile_builtin_call(
         }
     }
     let result = infer_builtin(env, name, expressions, |index| {
-        args.get(index)
-            .map(|argument| argument.ty.clone())
-            .ok_or(MagError::Arity {
-                expected: index + 1,
-                got: args.len(),
-            })
+        Ok::<_, MagError>(args[index].ty.clone())
     })?;
-    let callee_type = MagType::Function(
-        args.iter().map(|argument| argument.ty.clone()).collect(),
-        Box::new(result.clone()),
-    );
-    Ok(checked(
+    Ok(builtin_call(id, args, result))
+}
+
+/// A call of the builtin `id`, which gets the type that this use of it has.
+fn builtin_call(id: BindingId, args: Vec<CheckedExpr>, result: MagType) -> CheckedExpr {
+    let params = args.iter().map(|argument| argument.ty.clone()).collect();
+    let callee_type = MagType::Function(params, Box::new(result.clone()));
+    checked(
         result,
         CheckedExprKind::Call {
             callee: Box::new(checked(callee_type, CheckedExprKind::BindingRef(id))),
             args,
             type_bindings: BTreeMap::new(),
         },
-    ))
+    )
 }
 
 fn compile_collection_builtin(
@@ -5114,18 +4470,13 @@ fn compile_collection_builtin(
     let callback_result = match name {
         "filter" => MagType::Bool,
         "sort_by" | "group_by" => MagType::String,
-        "map" => match expected {
-            Some(MagType::List(result)) => (**result).clone(),
-            _ => MagType::Var("\0builtin.result".into()),
-        },
         "flat_map" => expected
             .cloned()
             .unwrap_or_else(|| MagType::List(Box::new(MagType::Var("\0builtin.result".into())))),
-        "indexed_map" => match expected {
+        _ => match expected {
             Some(MagType::List(result)) => (**result).clone(),
             _ => MagType::Var("\0builtin.result".into()),
         },
-        _ => unreachable!(),
     };
     let callback_params = if name == "indexed_map" {
         vec![MagType::Int, (**item).clone()]
@@ -5154,21 +4505,9 @@ fn compile_collection_builtin(
         "filter" | "sort_by" => collection.ty.clone(),
         "group_by" => MagType::Map(Box::new(MagType::String), Box::new(collection.ty.clone())),
         "flat_map" => (**result).clone(),
-        "map" | "indexed_map" => MagType::List(result.clone()),
-        _ => unreachable!(),
+        _ => MagType::List(result.clone()),
     };
-    let callee_type = MagType::Function(
-        vec![callback.ty.clone(), collection.ty.clone()],
-        Box::new(output.clone()),
-    );
-    Ok(checked(
-        output,
-        CheckedExprKind::Call {
-            callee: Box::new(checked(callee_type, CheckedExprKind::BindingRef(id))),
-            args: vec![callback, collection],
-            type_bindings: BTreeMap::new(),
-        },
-    ))
+    Ok(builtin_call(id, vec![callback, collection], output))
 }
 
 fn compile_fold_builtin(
@@ -5216,18 +4555,7 @@ fn compile_fold_builtin(
         }
     }
     let output = init.ty.clone();
-    let callee_type = MagType::Function(
-        vec![callback.ty.clone(), init.ty.clone(), collection.ty.clone()],
-        Box::new(output.clone()),
-    );
-    Ok(checked(
-        output,
-        CheckedExprKind::Call {
-            callee: Box::new(checked(callee_type, CheckedExprKind::BindingRef(id))),
-            args: vec![callback, init, collection],
-            type_bindings: BTreeMap::new(),
-        },
-    ))
+    Ok(builtin_call(id, vec![callback, init, collection], output))
 }
 
 fn compile_function(
@@ -5568,7 +4896,7 @@ fn written_type(ty: &MagType) -> String {
     }
 }
 
-fn parse_checked_type(
+fn resolve_type_in(
     env: &Env,
     scopes: &[CheckedScope],
     expression: &Type,
@@ -5834,7 +5162,7 @@ fn instantiate_call_candidate(
     let mut holes = Vec::new();
     for (index, (binder, argument)) in candidate.generic_binders.iter().zip(arguments).enumerate() {
         let ty = match argument {
-            TypeArgument::Explicit(ty) => parse_checked_type(env, scopes, ty)?,
+            TypeArgument::Explicit(ty) => resolve_type_in(env, scopes, ty)?,
             TypeArgument::Infer => {
                 let variable = instance.variable(index, binder);
                 bindable.insert(variable.clone());

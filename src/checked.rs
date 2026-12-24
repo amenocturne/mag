@@ -202,6 +202,17 @@ pub struct ConstructorDecl {
     pub payloadless: bool,
 }
 
+impl ConstructorDecl {
+    /// The constructor for the type arguments of one use of its type.
+    pub fn substitute(&self, substitution: &HashMap<String, MagType>) -> Self {
+        Self {
+            id: self.id.clone(),
+            payload: self.payload.substitute(substitution),
+            payloadless: self.payloadless,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FieldTypes {
     /// Field types by name. The sorted map is what type identity, schemas and
