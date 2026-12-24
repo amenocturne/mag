@@ -33,6 +33,10 @@ pub enum MagType {
     Function(Vec<MagType>, Box<MagType>),
 }
 
+/// How the name of a variable starts that stands for a type nothing says. No type
+/// parameter of a program has such a name.
+pub(crate) const UNKNOWN_PREFIX: char = '?';
+
 impl MagType {
     /// The types that this one is directly made of.
     fn parts(&self) -> impl Iterator<Item = &MagType> {
@@ -714,6 +718,7 @@ impl fmt::Display for MagType {
             Self::Int => write!(f, "Int"),
             Self::Float => write!(f, "Float"),
             Self::String => write!(f, "String"),
+            Self::Var(name) if name.starts_with(UNKNOWN_PREFIX) => write!(f, "_"),
             Self::Var(name) => write!(f, "{name}"),
             Self::Named(name, args) if args.is_empty() => write!(f, "{name}"),
             Self::Named(name, args) => write!(f, "({name} {})", join(args)),

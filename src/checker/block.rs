@@ -6,13 +6,15 @@ use super::names::{
     all_candidates, insert_checked_candidate, instantiate_candidate, is_function,
     visible_type_variables, CheckedCandidate, CheckedScope,
 };
-use super::variables::{has_open_variables, inference_variables, Instance};
-use super::{compile_expr, infer, resolve_checked_types, InferError};
+use super::variables::{has_open_variables, inference_variables, unknown_variable, Instance};
+use super::{checked, compile_expr, infer, resolve_checked_types, InferError};
 use crate::authored::{BlockItem, ConstructorArguments, Expr, NamePath};
-use crate::checked::{BindingId, CheckedBinding, CheckedBlock, CheckedExpr};
+use crate::checked::{
+    BindingId, CheckedBinding, CheckedBlock, CheckedExpr, CheckedExprKind, CheckedFn,
+};
 use crate::env::Env;
 use crate::error::MagError;
-use crate::types::MagType;
+use crate::types::{MagType, UNKNOWN_PREFIX};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -78,12 +80,12 @@ pub(super) fn compile_block_in(
         id,
     } in lets
     {
-        let ty = names
+        let candidate = names
             .bindings
             .get(name)
             .and_then(|candidates| candidates.iter().find(|candidate| candidate.id == id))
-            .map(|candidate| &candidate.ty)
             .ok_or_else(|| MagError::Unresolved(name.into()))?;
+        let ty = &candidate.ty;
         let checked = if let Expr::Function(function) = initializer {
             compile_function(env, &scopes, Some(name), function, Some(ty), Some(id))?
         } else if let Some(checked) = checked_early.remove(&id) {
@@ -97,12 +99,17 @@ pub(super) fn compile_block_in(
                 checked.ty
             )));
         }
+        let open_value = candidate.open_value.map(|id| {
+            let types = candidate.generic_binders.clone();
+            open_value_function(id, name, types, checked.clone())
+        });
         bindings.push(CheckedBinding {
             id,
             name: name.into(),
             ty: ty.clone(),
             initializer: Arc::new(checked),
         });
+        bindings.extend(open_value);
     }
     finalize_block_equality_requirements(env, &mut bindings)?;
 
@@ -158,10 +165,9 @@ fn infer_binding_types(
     let mut names = CheckedScope::default();
     let insert = |names: &mut CheckedScope, item: LetItem<'_>, ty, generic_binders| {
         let candidate = CheckedCandidate {
-            id: item.id,
-            ty,
             generic_binders,
             parameter_names: function_parameter_names(item.initializer),
+            ..CheckedCandidate::value(item.id, ty)
         };
         insert_checked_candidate(env, outer, names, item.name, candidate)
     };
@@ -229,11 +235,19 @@ fn infer_binding_types(
                 )));
             };
             let item = lambda_dependent.remove(ready);
-            let checked = {
+            let (checked, unknown) = {
                 let scopes = with_names(&names);
                 compile_untyped_initializer(env, &scopes, item.initializer)?
             };
-            insert(&mut names, item, checked.ty.clone(), vec![])?;
+            let mut candidate = CheckedCandidate::value(item.id, checked.ty.clone());
+            candidate.parameter_names = function_parameter_names(item.initializer);
+            if !unknown.is_empty() {
+                candidate.generic_binders = unknown;
+                let ty = MagType::Function(vec![], Box::new(checked.ty.clone()));
+                let id = env.allocate_binding_id(&open_value_name(item.name), Some(ty));
+                candidate.open_value = Some(id);
+            }
+            insert_checked_candidate(env, outer, &mut names, item.name, candidate)?;
             checked_early.insert(item.id, checked);
         }
     }
@@ -256,27 +270,57 @@ fn infer_initializer(
     infer(env, scopes, initializer)
 }
 
-/// Checks an initializer that has no type before it is checked.
+/// Checks an initializer that has no type before it is checked. Also returns the
+/// variables in its type that nothing in it says.
 fn compile_untyped_initializer(
     env: &Env,
     scopes: &[CheckedScope],
     initializer: &Expr,
-) -> Result<CheckedExpr, MagError> {
+) -> Result<(CheckedExpr, Vec<String>), MagError> {
     let mut checked = compile_expr(env, scopes, initializer, None)?;
-    // The value exists once, so no use of it can still settle what its type
-    // leaves open: that keeps the name it has in the declaration of the generic
-    // function. A function gets its type arguments in each call.
-    if !is_function(&checked.ty) {
-        let unknown = inference_variables(&checked.ty)
-            .into_iter()
-            .map(|name| {
-                let binder = Instance::binder(&name).unwrap_or("_").to_owned();
-                (name, MagType::Var(binder))
-            })
-            .collect();
-        resolve_checked_types(&mut checked, &unknown);
+    let open = inference_variables(&checked.ty);
+    // A module can export a function, and each call of it says these types.
+    if is_function(&checked.ty) || has_open_variables(&checked.ty) {
+        return Ok((checked, open.into_iter().collect()));
     }
-    Ok(checked)
+    let unknown = open.iter().map(|name| (name, unknown_variable(name)));
+    let types = unknown
+        .clone()
+        .map(|(name, unknown)| (name.clone(), MagType::Var(unknown)));
+    resolve_checked_types(&mut checked, &types.collect());
+    Ok((checked, unknown.map(|(_, unknown)| unknown).collect()))
+}
+
+/// The name of [`CheckedCandidate::open_value`], which no program can write.
+fn open_value_name(name: &str) -> String {
+    format!("{UNKNOWN_PREFIX}{name}")
+}
+
+fn open_value_function(
+    id: BindingId,
+    name: &str,
+    type_params: Vec<String>,
+    value: CheckedExpr,
+) -> CheckedBinding {
+    let ty = MagType::Function(vec![], Box::new(value.ty.clone()));
+    let function = CheckedFn {
+        name: Some(name.to_owned()),
+        type_params,
+        equality_params: vec![],
+        params: vec![],
+        result: value.ty.clone(),
+        body: Arc::new(CheckedBlock {
+            bindings: vec![],
+            expressions: vec![value],
+        }),
+    };
+    let initializer = checked(ty.clone(), CheckedExprKind::Function(Arc::new(function)));
+    CheckedBinding {
+        id,
+        name: open_value_name(name),
+        ty,
+        initializer: Arc::new(initializer),
+    }
 }
 
 /// Whether an expression refers to one of `names`; `bound` holds the names bound

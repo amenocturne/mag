@@ -10,7 +10,7 @@ use super::names::{
 use super::resolve::resolve_type;
 use super::variables::{
     fresh_lambda_variable, is_inference_variable, leaves_type_open, substitute_fully,
-    with_fresh_variables,
+    with_fresh_variables, with_unknown_variables,
 };
 use super::{checked, compile_expr, resolve_checked_types};
 use crate::authored::{Expr, Function, Lambda};
@@ -161,9 +161,12 @@ pub(super) fn compile_lambda(
     expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
     let (params, result) = match expected {
-        Some(MagType::Function(params, result)) => (params.as_slice(), Some(result.as_ref())),
-        None => (&[][..], None),
-        Some(open) if is_inference_variable(open) => (&[][..], None),
+        Some(MagType::Function(params, result)) => {
+            let params = params.iter().map(with_unknown_variables);
+            (params.collect::<Vec<_>>(), Some(result.as_ref()))
+        }
+        None => (vec![], None),
+        Some(open) if is_inference_variable(open) => (vec![], None),
         Some(other) => {
             return Err(lambda_error(
                 lambda,
@@ -213,7 +216,6 @@ pub(super) fn compile_lambda(
         Some(result) => with_fresh_variables(result),
         None => fresh_lambda_variable(),
     };
-    let params = params.to_vec();
     let function = check_lambda_body(env, scopes, lambda, &params, &returned)?;
     if open && leaves_type_open(&function.result) {
         let known = params.iter().map(written_type).collect::<Vec<_>>();

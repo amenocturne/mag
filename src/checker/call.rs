@@ -16,7 +16,7 @@ use super::names::{
 use super::overload::compile_overloaded_call;
 use super::resolve::resolve_type;
 use super::values::value_type;
-use super::variables::{inference_variables, substitute_fully, type_variables};
+use super::variables::{inference_variables, substitute_fully, type_variables, Instance};
 use super::{checked, compile_expr, infer, InferError};
 use crate::authored::{Expr, TypeArgument};
 use crate::checked::{CheckedExpr, CheckedExprKind, Value};
@@ -127,7 +127,7 @@ pub(super) fn infer_call(
         let builtin = || infer_builtin(env, name, args, |index| infer(env, locals, &args[index]));
         let signatures = named_signatures(locals, name, &env_candidates);
         if !signatures.is_empty() {
-            let is_concrete = |signature: &Signature| signature.binders.is_empty();
+            let is_concrete = |signature: &Signature| !signature.is_generic;
             if explicit_type_args.is_some() && signatures.iter().all(is_concrete) {
                 return Err(not_generic(name).into());
             }
@@ -189,6 +189,9 @@ pub(super) fn infer_call(
 /// A function that a name can mean in a call.
 #[derive(PartialEq)]
 struct Signature {
+    /// Declared with type parameters.
+    is_generic: bool,
+    /// The variables that each use has its own types for.
     binders: Vec<String>,
     params: Vec<MagType>,
     result: MagType,
@@ -203,6 +206,7 @@ fn named_signatures(
         .into_iter()
         .filter_map(|candidate| match &candidate.ty {
             MagType::Function(params, result) => Some(Signature {
+                is_generic: !candidate.is_concrete(),
                 binders: candidate.generic_binders.clone(),
                 params: params.clone(),
                 result: (**result).clone(),
@@ -218,6 +222,7 @@ fn named_signatures(
         };
         if let Value::Fn(function) = candidate {
             let signature = Signature {
+                is_generic: !function.checked.type_params.is_empty(),
                 binders: function.checked.type_params.clone(),
                 params: function.param_types.clone(),
                 result: function.return_type.clone(),
@@ -244,39 +249,40 @@ impl Signature {
             return None;
         }
         let mut substitution = HashMap::new();
+        // The caller may have type parameters of the same names.
+        let instance = Instance::fresh();
+        let variables = self.binders.iter().enumerate();
+        let variables = variables.map(|(index, binder)| instance.variable(index, binder));
+        let variables = variables.collect::<Vec<_>>();
+        let own = self.binders.iter().cloned();
+        let own = own.zip(variables.iter().cloned().map(MagType::Var));
+        let own = own.collect::<HashMap<_, _>>();
         if let Some(type_args) = explicit_type_args {
-            if self.binders.len() != type_args.len() {
+            if !self.is_generic || self.binders.len() != type_args.len() {
                 return None;
             }
-            for (binder, argument) in self.binders.iter().zip(type_args) {
+            for (variable, argument) in variables.iter().zip(type_args) {
                 if let TypeArgument::Explicit(argument) = argument {
                     let ty = resolve_type(env, argument, vars).ok()?;
-                    substitution.insert(binder.clone(), ty);
+                    substitution.insert(variable.clone(), ty);
                 }
             }
         }
-        let bindable = self.binders.iter().cloned().collect::<HashSet<_>>();
+        let bindable = variables.iter().cloned().collect::<HashSet<_>>();
         for index in concrete_first(&self.params) {
+            let parameter = self.params[index].substitute(&own);
             compatible_with_bindable(
                 env,
                 &argument_types[index],
-                &self.params[index].substitute(&substitution),
+                &parameter.substitute(&substitution),
                 &mut substitution,
                 &bindable,
             )
             .ok()?;
         }
-        let variables = type_variables(&self.result);
-        let is_open = |name| variables.contains(name) && !substitution.contains_key(name);
-        if self.binders.iter().any(is_open) {
-            return Some(None);
-        }
-        // Binders are bound under their declared names, which a caller's own type
-        // variables may share, so they are substituted once; only inference
-        // variables chain.
-        let result = self.result.substitute(&substitution);
-        substitution.retain(|name, _| name.starts_with('\0'));
-        Some(Some(substitute_fully(&result, &substitution)))
+        let result = substitute_fully(&self.result.substitute(&own), &substitution);
+        let open = type_variables(&result);
+        Some((!variables.iter().any(|variable| open.contains(variable))).then_some(result))
     }
 }
 

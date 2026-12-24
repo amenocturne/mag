@@ -322,7 +322,8 @@ pub(super) fn finalize_block_equality_requirements(
                 }
             }
             let mut required = required.into_iter().collect::<Vec<_>>();
-            required.sort_by_key(ToString::to_string);
+            // Not by how they are written: two variables can look the same.
+            required.sort_by_key(|requirement| format!("{requirement:?}"));
             if required != env.equality_requirements(binding.id) {
                 env.set_equality_requirements(binding.id, required);
                 changed = true;

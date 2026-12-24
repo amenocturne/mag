@@ -14,7 +14,7 @@ use crate::checked::{BindingId, CheckedExpr, CheckedExprKind, Value};
 use crate::env::Env;
 use crate::error::MagError;
 use crate::types::MagType;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Of several matches, keeps the only one that is `preferred`, if it is the only one.
@@ -52,11 +52,9 @@ pub(super) fn infer_name(
 ) -> Result<MagType, InferError> {
     let mut candidates = local_candidates(locals, name);
     if !candidates.is_empty() {
-        if matches!(candidates.as_slice(), [candidate] if !candidate.is_concrete()) {
-            return Err(InferError::NeedsChecking);
-        }
         prefer_only(&mut candidates, |candidate| !is_function(&candidate.ty));
         return match candidates.as_slice() {
+            [candidate] if !candidate.generic_binders.is_empty() => Err(InferError::NeedsChecking),
             [candidate] => Ok(candidate.ty.clone()),
             _ => {
                 let types = candidates.iter().map(|candidate| &candidate.ty);
@@ -176,6 +174,10 @@ pub(super) struct CheckedCandidate {
     pub(super) ty: MagType,
     pub(super) generic_binders: Vec<String>,
     pub(super) parameter_names: Option<Vec<String>>,
+    /// For a binding whose type leaves the variables in `generic_binders` open: a
+    /// function without parameters that evaluates the initializer. A use of the
+    /// binding calls it with its own types for them.
+    pub(super) open_value: Option<BindingId>,
 }
 
 impl CheckedCandidate {
@@ -186,11 +188,32 @@ impl CheckedCandidate {
             ty,
             generic_binders: vec![],
             parameter_names: None,
+            open_value: None,
         }
     }
 
+    /// Whether this is no function declared with type parameters.
     pub(super) fn is_concrete(&self) -> bool {
-        self.generic_binders.is_empty()
+        self.generic_binders.is_empty() || self.open_value.is_some()
+    }
+
+    /// A use with the type `ty`, where `types` says the type arguments.
+    pub(super) fn reference(&self, ty: MagType, types: BTreeMap<String, MagType>) -> CheckedExpr {
+        let Some(function) = self.open_value else {
+            return checked(ty, CheckedExprKind::BindingRef(self.id));
+        };
+        let callee = checked(
+            MagType::Function(vec![], Box::new(ty.clone())),
+            CheckedExprKind::BindingRef(function),
+        );
+        checked(
+            ty,
+            CheckedExprKind::Call {
+                callee: Box::new(callee),
+                args: vec![],
+                type_bindings: types,
+            },
+        )
     }
 
     pub(super) fn parameter_name(&self, index: usize) -> Option<&String> {
@@ -297,6 +320,7 @@ fn env_candidates(env: &Env, name: &str) -> Vec<CheckedCandidate> {
                         ty,
                         generic_binders,
                         parameter_names,
+                        open_value: None,
                     }
                 })
         })
@@ -349,10 +373,11 @@ pub(super) fn compile_symbol(
     let mut matches = candidates
         .iter()
         .filter_map(|candidate| {
-            let (mut ty, mut bindable) = instantiate_candidate(candidate, Instance::fresh());
+            let instance = Instance::fresh();
+            let (mut ty, mut bindable) = instantiate_candidate(candidate, instance);
+            let mut substitution = HashMap::new();
             if let Some(expected) = expected {
                 bindable.extend(inference_variables(expected));
-                let mut substitution = HashMap::new();
                 // The expected type says what the type parameters of this use are.
                 let (actual, wanted) = if candidate.is_concrete() {
                     (&ty, expected)
@@ -360,22 +385,21 @@ pub(super) fn compile_symbol(
                     (expected, &ty)
                 };
                 compatible_with_bindable(env, actual, wanted, &mut substitution, &bindable).ok()?;
-                if !candidate.is_concrete() {
+                if !candidate.generic_binders.is_empty() {
                     ty = ty.substitute(&substitution);
                 }
             }
-            Some((candidate, ty))
+            let types = instance.substitution(candidate).into_iter();
+            let types = types.map(|(name, ty)| (name, ty.substitute(&substitution)));
+            Some((candidate, candidate.reference(ty, types.collect())))
         })
         .collect::<Vec<_>>();
     prefer_only(&mut matches, |(candidate, _)| candidate.is_concrete());
     if expected.is_none() {
-        prefer_only(&mut matches, |(_, ty)| !is_function(ty));
+        prefer_only(&mut matches, |(_, value)| !is_function(&value.ty));
     }
     match matches.as_slice() {
-        [(candidate, ty)] => Ok(checked(
-            ty.clone(),
-            CheckedExprKind::BindingRef(candidate.id),
-        )),
+        [(_, value)] => Ok(value.clone()),
         [] if candidates.is_empty() => Err(no_value(env, scopes, name)),
         [] => Err(MagError::Type(format!(
             "no overload {name} matches {}",
@@ -383,7 +407,10 @@ pub(super) fn compile_symbol(
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "context".into())
         ))),
-        _ => Err(ambiguous_overload(name, matches.iter().map(|(_, ty)| ty))),
+        _ => Err(ambiguous_overload(
+            name,
+            matches.iter().map(|(candidate, _)| &candidate.ty),
+        )),
     }
 }
 

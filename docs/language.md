@@ -168,6 +168,10 @@ selection and work through qualified module names and import aliases. The form
 specializes only that immediate call; it does not create a specialized
 function value.
 
+A call may leave a type parameter open. In `let empty = none()`, every use of
+`empty` then says its type for itself, as with `[]`: it can be an `Option<Int>`
+in one place and an `Option<String>` in another.
+
 Ordinary word identifiers use snake_case without quoting. Backticks are reserved for names that genuinely require escaping, such as a module-qualified symbolic operator like <code>m.`>>>`</code>. A field may be named `type` without them, as in `port.type`.
 
 Symbolic operators may be used as ordinary values and called with parentheses, or declared with a fixity and applied infix. `left op right` is the ordinary binary call `(op)(left, right)`, not a curried application. Infix application requires ASCII whitespace on both sides of a symbolic operator: write `left >>> right`, never `left>>>right`, `left >>>right`, or `(left)>>> right`. Spaces, tabs, and line breaks are separators; delimiters are not. A line may continue when a newline follows the operator (`left >>>` with `right` on the next line), while an operator at the start of the next line begins a new expression and is rejected. A `//` comment does not replace the required whitespace: write a space before the comment in `left >>> // explanation`. Alphabetic infix names use the same expression-separated position (`1 add 2`) without a separate symbolic-spacing check. This rule does not affect prefix calls such as `(>>>)(left, right)`, qualified calls such as <code>m.`>>>`(left, right)</code>, `->` in types, lambda delimiters, or signed numeric literals.

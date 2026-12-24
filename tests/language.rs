@@ -3213,17 +3213,105 @@ artifact {{
             "elements": true, "branch": true,
         })
     );
+}
 
-    // A type argument that nothing states keeps the name it is declared with.
-    let same_name = format!(
-        "{declarations}let empty<T>: fn(T) -> Maybe<T> = |value| => {{\n  let start = none()\n  start\n}}\nartifact((=)(empty(1), Maybe<Int>.None))"
+const OPEN_VALUES: &str = r#"
+type Maybe<T> = None | Some(T)
+type Tagged<T> {tag: TypeTag<T>, value: Int}
+type Rule<T> {same: fn(T, T) -> Bool}
+let none<T>: fn() -> Maybe<T> = | | => Maybe<T>.None
+let some<T>: fn(T) -> Maybe<T> = |value| => Maybe.Some(value)
+let later<T>: fn(Int) -> fn(Int) -> Maybe<T> = |a| => |b| => none()
+let tagged<T>: fn(Int) -> Tagged<T> = |value| => Tagged<T> {tag: type_tag<T>(), value: value}
+let rule<T>: fn() -> Rule<T> = | | => Rule<T> {same: |a, b| => (=)(a, b)}
+"#;
+
+#[test]
+fn every_use_of_a_value_with_an_open_type_says_that_type_for_itself() {
+    let root = workspace("open-values");
+    let artifact = compile(
+        &format!(
+            r#"{OPEN_VALUES}
+let ints: fn(List<Maybe<Int>>) -> Int = |items| => count(items)
+let texts: fn(List<Maybe<String>>) -> Int = |items| => count(items)
+let open = none()
+let two = [none(), open]
+let chosen = match open {{ case Some(item) => some(item), case None => open }}
+let answer = later(1)
+let same_answer = answer
+let pair = rule()
+let int: Maybe<Int> = chosen
+let text: Maybe<String> = chosen
+let from_function: (Maybe<Int>, Maybe<String>) = (answer(1), same_answer(1))
+let numbers: Rule<Int> = pair
+artifact {{
+  arguments: [ints(two), texts(two), ints([open, some(1)]), texts([open])],
+  equal: [(=)(open, Maybe<Int>.None), (=)(open, some("a")), (=)(int, none<Int>()), (=)(text, none<String>())],
+  branch: (=)(if true then open else some(1), none<Int>()),
+  function: (=)(from_function, (none<Int>(), none<String>())),
+  record: numbers.same(1, 1),
+  callback: map(|item| => 1, two),
+  callback_name: count(map(answer, [1, 2])),
+}}
+"#
+        ),
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({
+            "arguments": [2, 2, 2, 1], "equal": [true, false, true, true], "branch": true,
+            "function": true, "record": true, "callback": [1, 1], "callback_name": 2,
+        })
     );
-    assert_eq!(compile(&same_name, &root).unwrap(), json!(true));
 
-    // Nothing says which type this is of, so it is not known to be `Maybe<Int>`.
-    let source = format!("{declarations}let empty = none()\nartifact((=)(empty, Maybe<Int>.None))");
+    // A value that uses another one twice does not evaluate it twice.
+    let mut source = format!("{OPEN_VALUES}let step0 = none()\n");
+    for step in 1..40 {
+        let before = format!("step{}", step - 1);
+        source += &format!("let step{step} = first([{before}, {before}])\n");
+    }
+    source += "let last: Maybe<Int> = step39\nartifact((=)(last, none<Int>()))";
+    assert_eq!(compile(&source, &root).unwrap(), json!(true));
+
+    // The value has a type parameter of its own, which must support equality.
+    let source = format!(
+        "{OPEN_VALUES}let pair = rule()\nlet functions: Rule<fn(Int) -> Int> = pair\nartifact(1)"
+    );
     let error = compile(&source, &root).unwrap_err().to_string();
-    assert!(error.contains("expected Int, got T"), "{error}");
+    assert!(error.contains("does not support equality"), "{error}");
+}
+
+#[test]
+fn the_name_of_a_type_parameter_does_not_matter() {
+    let root = workspace("type-parameter-names");
+    // The functions that are called name theirs `T` too.
+    for name in ["T", "U"] {
+        let with = |body: &str| {
+            let caller =
+                format!("let start<T>: fn(T) -> {body}").replace("<T>", &format!("<{name}>"));
+            let caller = caller.replace("(T)", &format!("({name})"));
+            format!("{OPEN_VALUES}{caller}")
+        };
+        let compile = |body: &str| compile(&with(body), &root).map_err(|error| error.to_string());
+        for body in [
+            "Maybe<T> = |value| => {\n  let empty = none()\n  empty\n}\nartifact((=)(start(1), none<Int>()))",
+            "Maybe<T> = |value| => {\n  let answer = later(1)\n  answer(1)\n}\nartifact((=)(start(1), none<Int>()))",
+            "Bool = |value| => {\n  let empty = none()\n  (=)(empty, some(1))\n}\nartifact((=)(start(1), false))",
+        ] {
+            assert_eq!(compile(body), Ok(json!(true)), "{name}: {body}");
+        }
+        // Only the last use says a type, and it is not the one of the binding.
+        let error = compile(
+            "Tagged<T> = |value| => {\n  let found = tagged(1)\n  found\n}\nartifact(start(1).value)",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("initializing found: unresolved type variable"),
+            "{name}: {error}"
+        );
+    }
 }
 
 #[test]

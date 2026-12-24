@@ -168,7 +168,7 @@ fn with_type_arity<'a>(
     }
     let fitting = candidates
         .iter()
-        .filter(|candidate| candidate.generic_binders.len() == arity)
+        .filter(|candidate| !candidate.is_concrete() && candidate.generic_binders.len() == arity)
         .collect::<Vec<_>>();
     if fitting.is_empty() {
         let arities = candidates
@@ -607,7 +607,10 @@ impl<'a> CallAttempt<'a> {
             .type_bindings
             .iter()
             .map(|(name, ty)| (name.clone(), resolved(ty)))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
+        let callee = origin
+            .candidate
+            .reference(callee_type, type_bindings.clone());
         // An argument checked before the call was solved may still mention
         // the call's inference variables; it is evaluated at its final type.
         for argument in &mut args {
@@ -616,10 +619,7 @@ impl<'a> CallAttempt<'a> {
         Ok(checked(
             result,
             CheckedExprKind::Call {
-                callee: Box::new(checked(
-                    callee_type,
-                    CheckedExprKind::BindingRef(origin.candidate.id),
-                )),
+                callee: Box::new(callee),
                 args,
                 type_bindings,
             },

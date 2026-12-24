@@ -60,8 +60,14 @@ pub(super) fn settle(env: &Env, value: &mut CheckedExpr, ty: &MagType) {
     if !has_inference_variables(&value.ty) {
         return;
     }
+    // Of a variable in both types, the one in `ty` stays.
+    let own = inference_variables(&value.ty);
     let mut substitution = HashMap::new();
-    if compatible_static(env, &value.ty, ty, &mut substitution).is_ok() {
+    let fits = compatible_in(env, &value.ty, ty, &mut substitution, Some(&own)).or_else(|_| {
+        substitution.clear();
+        compatible_static(env, &value.ty, ty, &mut substitution)
+    });
+    if fits.is_ok() {
         resolve_checked_types(value, &substitution);
     }
 }

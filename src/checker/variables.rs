@@ -2,7 +2,7 @@
 //! inference makes up, whose names start with `\0`.
 
 use super::names::CheckedCandidate;
-use crate::types::MagType;
+use crate::types::{MagType, UNKNOWN_PREFIX};
 use std::collections::{HashMap, HashSet};
 
 /// Whether a type leaves something for its context to say: an undetermined
@@ -55,6 +55,22 @@ pub(super) fn with_fresh_variables(ty: &MagType) -> MagType {
     ty.substitute(&variables)
 }
 
+/// The name of the variable `name` in the type of a value that exists, where nothing
+/// can say any more what it stands for. It equals no other type, least of all a
+/// type parameter that a program declares.
+pub(super) fn unknown_variable(name: &str) -> String {
+    name.replacen('\0', &UNKNOWN_PREFIX.to_string(), 1)
+}
+
+/// The type with [`unknown_variable`]s for what the uses of open values leave open.
+/// A lambda that takes such a value cannot say it: its parameter has one type.
+pub(super) fn with_unknown_variables(ty: &MagType) -> MagType {
+    ty.replace_variables(&mut |name| {
+        let of_open_value = name.starts_with('\0') && name.ends_with(UNKNOWN_PREFIX);
+        of_open_value.then(|| MagType::Var(unknown_variable(name)))
+    })
+}
+
 pub(super) fn has_type_variables(ty: &MagType) -> bool {
     ty.any(&|ty| matches!(ty, MagType::Var(_)))
 }
@@ -82,14 +98,22 @@ impl Instance {
     }
 
     pub(super) fn variable(&self, index: usize, binder: &str) -> String {
-        // The closing dot keeps one name from being a prefix of another.
-        format!("\0use{}.{index}.{binder}.", self.0)
+        // The last character keeps one name from being a prefix of another, and
+        // says whether it is a variable of an open value.
+        let end = if binder.starts_with(UNKNOWN_PREFIX) {
+            UNKNOWN_PREFIX
+        } else {
+            '.'
+        };
+        let binder = Self::binder(binder).unwrap_or(binder);
+        format!("\0use{}.{index}.{binder}{end}", self.0)
     }
 
     /// The name a variable's parameter has in the declaration.
-    pub(super) fn binder(variable: &str) -> Option<&str> {
-        let mut parts = variable.strip_prefix("\0use")?.splitn(3, '.');
-        parts.nth(2)?.strip_suffix('.')
+    fn binder(variable: &str) -> Option<&str> {
+        let variable = variable.strip_prefix(['\0', UNKNOWN_PREFIX])?;
+        let mut parts = variable.strip_prefix("use")?.splitn(3, '.');
+        parts.nth(2)?.strip_suffix(['.', UNKNOWN_PREFIX])
     }
 
     /// The type parameters of `candidate` paired with this use's variables.
