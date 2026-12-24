@@ -218,7 +218,6 @@ pub(crate) fn eval_program(env: &mut Env, module: &Module) -> Result<Value, MagE
                     .map_err(|error| enrich_unresolved_import(env, error))?;
             }
             Form::Block(item) => source.push(item.clone()),
-            Form::Invalid(error) => return Err(error.clone().into_mag_error()),
         }
     }
     let checking_phase = env.profile_phase(Phase::Checking);
@@ -377,7 +376,6 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
         CheckedExprKind::Int(value) => Ok(Value::Int(*value)),
         CheckedExprKind::Float(value) => Ok(Value::Float(*value)),
         CheckedExprKind::Bool(value) => Ok(Value::Bool(*value)),
-        CheckedExprKind::Keyword(value) => Ok(Value::Str(format!(":{value}"))),
         CheckedExprKind::BindingRef(id) => force_binding(env, *id),
         CheckedExprKind::Vector(items) => Ok(Value::List(std::sync::Arc::new(
             items
@@ -1842,7 +1840,6 @@ fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
                 .map_err(|error| MagError::Eval(format!("cannot parse JSON {path}: {error}")))?;
             Ok(Value::JsonValue(value))
         }
-        "require" => Err(MagError::Eval("require is a special form".into())),
         _ => Err(MagError::Eval(format!("unknown builtin {name}"))),
     }
 }
@@ -2161,8 +2158,7 @@ fn truthy(v: &Value) -> bool {
 fn value_string(v: &Value) -> String {
     match raw(v) {
         Value::Unit => "()".into(),
-        Value::Str(s) | Value::Symbol(s) => s.clone(),
-        Value::Keyword(s) => format!(":{s}"),
+        Value::Str(s) => s.clone(),
         Value::Int(n) => n.to_string(),
         Value::Float(n) => n.to_string(),
         Value::Bool(n) => n.to_string(),
@@ -2221,8 +2217,6 @@ pub(crate) fn equal(env: &Env, a: &Value, b: &Value) -> bool {
         // Equality is bit-exact, including the sign of zero and NaN payloads.
         (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
         (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Keyword(a), Value::Keyword(b)) => a == b,
-        (Value::Symbol(a), Value::Symbol(b)) => a == b,
         (Value::List(a), Value::List(b)) | (Value::Product(a), Value::Product(b)) => {
             a.len() == b.len()
                 && a.iter()
@@ -2317,19 +2311,18 @@ fn selected_value_type(
 /// A module's direct exports by name; `true` marks a type declaration.
 fn direct_module_exports(env: &Env, name: &str) -> Result<BTreeMap<String, bool>, MagError> {
     let resolve_phase = env.profile_phase(Phase::ModuleResolve);
-    let resolved = crate::resolver::resolve_module(env.module_roots(), name)?;
+    let path = crate::resolver::resolve_module(env.module_roots(), name)?;
     drop(resolve_phase);
     let read_phase = env.profile_phase(Phase::ModuleRead);
-    let source = std::fs::read_to_string(&resolved.path)
+    let source = std::fs::read_to_string(&path)
         .map_err(|error| MagError::Eval(format!("cannot read module {name}: {error}")))?;
     drop(read_phase);
-    let snapshot = crate::diagnostic::SourceSnapshot::file(&resolved.path, &source);
+    let snapshot = crate::diagnostic::SourceSnapshot::file(&path, &source);
     let profiler = env.profiler();
-    let authored = crate::frontend::compile_source(
-        resolved.syntax,
+    let authored = crate::syntax::parse_source(
         &snapshot,
         profiler.as_ref(),
-        crate::frontend::SourceRole::Module,
+        crate::syntax::SourceRole::Module,
     )?;
     Ok(authored
         .forms
@@ -2722,9 +2715,7 @@ fn eval_require(env: &mut Env, name: &str) -> Result<Value, MagError> {
     }
     env.begin_module(name)?;
     let resolve_phase = env.profile_phase(Phase::ModuleResolve);
-    let resolved = crate::resolver::resolve_module(env.module_roots(), name)?;
-    let syntax = resolved.syntax;
-    let path = resolved.path;
+    let path = crate::resolver::resolve_module(env.module_roots(), name)?;
     drop(resolve_phase);
     let read_phase = env.profile_phase(Phase::ModuleRead);
     let content = std::fs::read_to_string(&path)
@@ -2737,11 +2728,10 @@ fn eval_require(env: &mut Env, name: &str) -> Result<Value, MagError> {
     drop(read_phase);
     let source_snapshot = crate::diagnostic::SourceSnapshot::file(&path, &content);
     let profiler = env.profiler();
-    let authored = crate::frontend::compile_source(
-        syntax,
+    let authored = crate::syntax::parse_source(
         &source_snapshot,
         profiler.as_ref(),
-        crate::frontend::SourceRole::Module,
+        crate::syntax::SourceRole::Module,
     )?;
     let mut module = env.module_env(name);
     let eval_phase = env.profile_phase(Phase::ModuleEvaluate);
@@ -2981,8 +2971,7 @@ mod tests {
         "#;
         let source = crate::diagnostic::SourceSnapshot::named("test.mag", source);
         let module =
-            crate::new_syntax::compile_source(&source, None, crate::frontend::SourceRole::Entry)
-                .unwrap();
+            crate::syntax::parse_source(&source, None, crate::syntax::SourceRole::Entry).unwrap();
         let mut env = Env::new();
         let _fuel = fuel::install(1_000);
         eval_program(&mut env, &module).unwrap();
@@ -3020,8 +3009,7 @@ mod tests {
         "#;
         let source = crate::diagnostic::SourceSnapshot::named("test.mag", source);
         let module =
-            crate::new_syntax::compile_source(&source, None, crate::frontend::SourceRole::Entry)
-                .unwrap();
+            crate::syntax::parse_source(&source, None, crate::syntax::SourceRole::Entry).unwrap();
         // Memoization keeps results of its own.
         let mut env = Env::new_with_stdlib_source_dir_module_roots_profiler_and_limits(
             std::path::Path::new("."),

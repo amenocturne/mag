@@ -51,7 +51,6 @@ impl Fixture {
             &self.request(),
             1,
             CompilerBuildId::from_executable_bytes(compiler),
-            crate::SyntaxMode::New,
         )
         .unwrap()
     }
@@ -237,21 +236,9 @@ fn compiler_and_complete_contexts_coexist_without_replacing_prior_records() {
             &f.request(),
             2,
             CompilerBuildId::from_executable_bytes(b"A"),
-            crate::SyntaxMode::New,
         )
         .unwrap(),
         original
-    );
-    assert_ne!(
-        Identity::new(
-            &f.request(),
-            1,
-            CompilerBuildId::from_executable_bytes(b"A"),
-            crate::SyntaxMode::Lisp,
-        )
-        .unwrap(),
-        original,
-        "an explicit entry frontend override is part of project cache identity"
     );
 }
 

@@ -1,8 +1,7 @@
 use mag::{
     compile as compile_artifact, compile_file_with_inputs,
-    compile_file_with_inputs_and_module_roots,
-    compile_file_with_inputs_and_module_roots_and_options_and_syntax, compile_with_options,
-    CompilerLimits, CompilerOptions, SyntaxMode,
+    compile_file_with_inputs_and_module_roots, compile_with_options, CompilerLimits,
+    CompilerOptions,
 };
 use serde_json::json;
 use std::fs;
@@ -12,13 +11,6 @@ fn compile(
     source_dir: &std::path::Path,
 ) -> Result<serde_json::Value, mag::error::MagError> {
     compile_artifact(source, source_dir)
-}
-
-fn compile_lisp(
-    source: &str,
-    source_dir: &std::path::Path,
-) -> Result<serde_json::Value, mag::error::MagError> {
-    mag::compile_with_syntax(source, source_dir, SyntaxMode::Lisp)
 }
 
 fn workspace(name: &str) -> std::path::PathBuf {
@@ -150,26 +142,6 @@ artifact(second("s"))"#,
     )
     .unwrap();
     assert_eq!(artifact, json!({"value": "s"}));
-}
-
-#[test]
-fn a_nested_type_parameter_is_checked_in_the_lisp_syntax_too() {
-    let root = workspace("nested-type-parameters-lisp");
-    let error = compile_lisp(
-        r#"(let outer (fn [T] [[x T]] -> Int
-  (let bad (fn [T] [[y T]] -> T x))
-  (bad 3)))
-(artifact (outer "s"))"#,
-        &root,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains(
-            "type parameter T of bad reuses the name of a type parameter of a function around it"
-        ),
-        "{error}"
-    );
 }
 
 #[test]
@@ -356,43 +328,6 @@ fn artifact_is_the_only_top_level_output() {
         .unwrap_err()
         .to_string()
         .contains("must return Artifact"));
-}
-
-#[test]
-fn lisp_form_diagnostics_survive_authored_lowering() {
-    let root = workspace("lisp-form-diagnostics");
-
-    assert!(matches!(
-        compile_lisp("(require)", &root),
-        Err(mag::error::MagError::Arity {
-            expected: 1,
-            got: 0
-        })
-    ));
-    assert_eq!(
-        compile_lisp("(artifact (let x 1))", &root)
-            .unwrap_err()
-            .to_string(),
-        "type error: let is only valid directly in a source or function block"
-    );
-    assert_eq!(
-        compile_lisp("(artifact (fn [] Int 1))", &root)
-            .unwrap_err()
-            .to_string(),
-        "type error: typed fn signature required"
-    );
-    assert_eq!(
-        compile_lisp("(artifact (match nil [Int value]))", &root)
-            .unwrap_err()
-            .to_string(),
-        "type error: match arm must be [Constructor binding expression]"
-    );
-    assert_eq!(
-        compile_lisp("(artifact (type-tag []))", &root)
-            .unwrap_err()
-            .to_string(),
-        "type error: invalid type expression"
-    );
 }
 
 #[test]
@@ -2344,13 +2279,11 @@ artifact {map_value: core.map.get(map, 1), map_count: core.map.count(map), set_m
     .unwrap();
     let module_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib");
     assert_eq!(
-        compile_file_with_inputs_and_module_roots_and_options_and_syntax(
+        compile_file_with_inputs_and_module_roots(
             &root,
             "main.mag",
             json!({}),
-            std::slice::from_ref(&module_root),
-            CompilerOptions::default(),
-            SyntaxMode::New,
+            std::slice::from_ref(&module_root)
         )
         .unwrap(),
         json!({"map_value":"one", "map_count":1, "set_member":true, "set_count":1})
@@ -2365,17 +2298,13 @@ let set = core.set.insert(core.set.empty<String>(), "ready")
 artifact(core.set.insert(set, "ready"))"#,
     ] {
         fs::write(root.join("main.mag"), source).unwrap();
-        assert!(
-            compile_file_with_inputs_and_module_roots_and_options_and_syntax(
-                &root,
-                "main.mag",
-                json!({}),
-                std::slice::from_ref(&module_root),
-                CompilerOptions::default(),
-                SyntaxMode::New,
-            )
-            .is_err()
-        );
+        assert!(compile_file_with_inputs_and_module_roots(
+            &root,
+            "main.mag",
+            json!({}),
+            std::slice::from_ref(&module_root)
+        )
+        .is_err());
     }
 }
 

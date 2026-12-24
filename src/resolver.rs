@@ -21,6 +21,22 @@ pub(crate) fn resolve_workspace_path(root: &Path, relative: &str) -> Result<Path
     Ok(joined)
 }
 
+/// A MAG source path is a file name followed by `.mag`. A path whose last
+/// component is only the suffix (`.mag`, `dir/.mag`) ends in the right letters
+/// but names no file, and says so.
+pub(crate) fn check_source_path(path: &str) -> Result<(), MagError> {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    match file_name.strip_suffix(".mag") {
+        None => Err(MagError::Eval(format!(
+            "MAG source path must end in .mag: {path}"
+        ))),
+        Some("") => Err(MagError::Eval(format!(
+            "MAG source path must name a file, like inspect.mag; this one has no name before the extension: {path}"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
 fn module_stem(name: &str) -> Result<String, MagError> {
     if name.split('.').any(|part| {
         part.is_empty()
@@ -33,48 +49,28 @@ fn module_stem(name: &str) -> Result<String, MagError> {
     Ok(name.replace('.', "/"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedModule {
-    pub path: PathBuf,
-    pub syntax: crate::frontend::SyntaxMode,
-}
-
-pub(crate) fn resolve_module(roots: &[PathBuf], name: &str) -> Result<ResolvedModule, MagError> {
-    let stem = module_stem(name)?;
+pub(crate) fn resolve_module(roots: &[PathBuf], name: &str) -> Result<PathBuf, MagError> {
+    let relative = format!("{}.mag", module_stem(name)?);
     let mut matches = roots
         .iter()
-        .flat_map(|root| {
-            [
-                (format!("{stem}.mag"), crate::frontend::SyntaxMode::New),
-                (format!("{stem}.magl"), crate::frontend::SyntaxMode::Lisp),
-            ]
-            .into_iter()
-            .filter_map(|(relative, syntax)| {
-                // Most roots don't have the module, and asking that is cheaper
-                // than resolving the path.
-                if !root.join(&relative).is_file() {
-                    return None;
-                }
-                let path = resolve_workspace_path(root, &relative).ok()?;
-                Some(ResolvedModule {
-                    path: path.canonicalize().unwrap_or(path),
-                    syntax,
-                })
-            })
-        })
+        // Most roots don't have the module, and asking that is cheaper than
+        // resolving the path.
+        .filter(|root| root.join(&relative).is_file())
+        .filter_map(|root| resolve_workspace_path(root, &relative).ok())
+        .map(|path| path.canonicalize().unwrap_or(path))
         .collect::<Vec<_>>();
-    matches.sort_by(|left, right| left.path.cmp(&right.path));
-    matches.dedup_by(|left, right| left.path == right.path && left.syntax == right.syntax);
+    matches.sort();
+    matches.dedup();
     match matches.as_slice() {
-        [resolved] => Ok(resolved.clone()),
+        [path] => Ok(path.clone()),
         [] => Err(MagError::Eval(format!(
             "cannot find module {name} in search roots"
         ))),
         paths => Err(MagError::Eval(format!(
-            "module {name} is ambiguous across search roots or syntax suffixes: {}",
+            "module {name} is ambiguous across search roots: {}",
             paths
                 .iter()
-                .map(|resolved| resolved.path.display().to_string())
+                .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         ))),
@@ -136,19 +132,16 @@ pub(crate) fn import_suggestions(roots: &[PathBuf], unresolved: &str) -> Vec<Str
         if qualified.is_some_and(|(module, _)| module != identity) {
             continue;
         }
-        let Ok(resolved) = resolve_module(roots, &identity) else {
+        let Ok(path) = resolve_module(roots, &identity) else {
             continue;
         };
-        let Ok(source) = std::fs::read_to_string(&resolved.path) else {
+        let Ok(source) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let snapshot = crate::diagnostic::SourceSnapshot::file(&resolved.path, &source);
-        let Ok(module) = crate::frontend::compile_source(
-            resolved.syntax,
-            &snapshot,
-            None,
-            crate::frontend::SourceRole::Module,
-        ) else {
+        let snapshot = crate::diagnostic::SourceSnapshot::file(&path, &source);
+        let Ok(module) =
+            crate::syntax::parse_source(&snapshot, None, crate::syntax::SourceRole::Module)
+        else {
             continue;
         };
         let export = qualified.map_or(unresolved, |(_, export)| export);
@@ -199,10 +192,7 @@ fn collect_module_identities(
             collect_module_identities(root, &path, canonical_root, ancestry, out);
             continue;
         }
-        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if !matches!(extension, "mag" | "magl") {
+        if path.extension().is_none_or(|extension| extension != "mag") {
             continue;
         }
         let Ok(relative) = path.strip_prefix(root) else {
@@ -217,4 +207,50 @@ fn collect_module_identities(
         }
     }
     ancestry.pop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(path: &str) -> String {
+        match check_source_path(path) {
+            Err(MagError::Eval(message)) => message,
+            other => panic!("{path} should be rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_source_path_names_a_mag_file() {
+        for path in [
+            "inspect.mag",
+            "checks/inspect.mag",
+            "a.b.mag",
+            ".hidden/inspect.mag",
+        ] {
+            check_source_path(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_path_with_another_suffix_is_told_the_suffix() {
+        for path in ["notes.txt", "mag", "inspect.mag.txt", "inspect.mag/", ""] {
+            assert_eq!(
+                message(path),
+                format!("MAG source path must end in .mag: {path}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_with_only_the_suffix_is_told_it_has_no_name() {
+        for path in [".mag", "dir/.mag"] {
+            assert_eq!(
+                message(path),
+                format!(
+                    "MAG source path must name a file, like inspect.mag; this one has no name before the extension: {path}"
+                )
+            );
+        }
+    }
 }

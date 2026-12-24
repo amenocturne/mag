@@ -58,70 +58,6 @@ fn compile_args<'a>(root: &'a Path, extra: &'a [&'a str]) -> Vec<&'a str> {
 }
 
 #[test]
-fn mag_suffix_selects_new_syntax_and_magl_selects_lisp_without_fallback() {
-    let fixture = Fixture::new("syntax-selection");
-    fixture.write("new.mag", "artifact(\"new\")\n");
-    fixture.write("legacy.magl", "(artifact \"lisp\")\n");
-    fixture.write("wrong.mag", "(artifact \"must not fall back\")\n");
-    let root = fixture.root.to_str().expect("utf8 fixture path");
-
-    let new = run(&["compile", "new.mag", "--source-dir", root]);
-    assert_eq!(json_stdout(&new), serde_json::json!("new"));
-    let legacy = run(&["compile", "legacy.magl", "--source-dir", root]);
-    assert_eq!(json_stdout(&legacy), serde_json::json!("lisp"));
-    let wrong = run(&["compile", "wrong.mag", "--source-dir", root]);
-    assert!(!wrong.status.success());
-    assert_eq!(json_stderr(&wrong)["diagnostic"]["syntax"], "new");
-    let overridden = run(&[
-        "compile",
-        "wrong.mag",
-        "--source-dir",
-        root,
-        "--syntax",
-        "lisp",
-    ]);
-    assert_eq!(
-        json_stdout(&overridden),
-        serde_json::json!("must not fall back")
-    );
-}
-
-#[test]
-fn build_entry_syntax_override_is_cached_without_changing_import_selection() {
-    let fixture = Fixture::new("build-syntax-override");
-    fixture.write("mag.toml", "version = 1\n");
-    fixture.write(
-        "main.mag",
-        "(require \"support\")\n(artifact support.value)\n",
-    );
-    fixture.write("support.mag", "let value = \"legacy entry, new module\"\n");
-    let root = fixture.root.to_str().expect("utf8 fixture path");
-    let args = [
-        "build",
-        "main.mag",
-        "--project",
-        root,
-        "--syntax",
-        "lisp",
-        "--profile",
-    ];
-
-    let miss = run(&args);
-    assert_eq!(
-        json_stdout(&miss),
-        serde_json::json!("legacy entry, new module")
-    );
-    assert_eq!(json_stderr(&miss)["cache"]["status"], "miss");
-
-    let hit = run(&args);
-    assert_eq!(
-        json_stdout(&hit),
-        serde_json::json!("legacy entry, new module")
-    );
-    assert_eq!(json_stderr(&hit)["cache"]["status"], "hit");
-}
-
-#[test]
 fn compiles_with_caller_supplied_module_root_and_host_input() {
     let fixture = Fixture::new("success");
     let modules = fixture.root.join("modules");
@@ -194,40 +130,24 @@ fn profile_is_opt_in_machine_readable_and_separate_from_the_artifact() {
 
 #[test]
 fn syntax_type_and_evaluation_failures_are_structured() {
-    for (name, entry, source, code, stage, syntax) in [
-        (
-            "syntax",
-            "main.magl",
-            "(artifact",
-            "syntax_parse",
-            "parse",
-            Some("lisp"),
-        ),
+    for (name, source, code, stage) in [
+        ("syntax", "artifact(", "MAG2001", "parser"),
         (
             "type",
-            "main.mag",
             "artifact(1 + \"x\")",
             "type_error",
             "typecheck",
-            None,
         ),
         (
             "evaluation",
-            "main.mag",
             "type Failure {kind: String, message: String}\nfail(Failure {kind: \"application\", message: \"requested failure\"})",
             "evaluation_error",
             "evaluate",
-            None,
         ),
     ] {
         let fixture = Fixture::new(name);
-        fixture.write(entry, source);
-        let root = fixture.root.to_str().expect("utf8 fixture path");
-        let mut args = vec!["compile", entry, "--source-dir", root];
-        if let Some(syntax) = syntax {
-            args.extend_from_slice(&["--syntax", syntax]);
-        }
-        let output = run(&args);
+        fixture.write("main.mag", source);
+        let output = run(&compile_args(&fixture.root, &[]));
         assert!(!output.status.success(), "{name} unexpectedly succeeded");
         assert!(output.stdout.is_empty(), "{name} produced a result value");
         assert!(!output.stderr.is_empty(), "{name} needs human stderr");
@@ -238,12 +158,11 @@ fn syntax_type_and_evaluation_failures_are_structured() {
         if name == "syntax" {
             assert_eq!(
                 body["diagnostic"]["path"],
-                fixture.root.join(entry).display().to_string()
+                fixture.root.join("main.mag").display().to_string()
             );
             assert_eq!(body["diagnostic"]["source"], source);
             assert_eq!(body["diagnostic"]["span"]["start"], source.len());
             assert_eq!(body["diagnostic"]["span"]["end"], source.len());
-            assert_eq!(body["diagnostic"]["related"]["span"]["start"], 0);
         }
     }
 }
@@ -273,13 +192,13 @@ fn profiling_does_not_change_failure_stdout_or_diagnostic() {
 #[test]
 fn required_module_syntax_diagnostic_owns_its_snapshot() {
     let fixture = Fixture::new("module-diagnostic");
-    let module = fixture.write("bad.magl", "[λ]");
+    let module = fixture.write("bad.mag", "[λ]");
     fixture.write("main.mag", "import bad.{}\nartifact(())");
     let output = run(&compile_args(&fixture.root, &[]));
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let body = json_stderr(&output);
-    assert_eq!(body["code"], "syntax_lex");
+    assert_eq!(body["code"], "MAG1001");
     assert_eq!(
         body["diagnostic"]["path"],
         module
@@ -369,11 +288,6 @@ fn command_surface_has_no_execute_or_run_operation() {
     assert!(compile_help.status.success());
     let stdout = String::from_utf8_lossy(&compile_help.stdout);
     assert!(stdout.contains("artifact"), "{stdout}");
-    assert!(stdout.contains("--syntax <SYNTAX>"), "{stdout}");
-    assert!(
-        stdout.contains("imports use their .mag/.magl suffix"),
-        "{stdout}"
-    );
     assert!(!stdout.contains("resulting graph"), "{stdout}");
 }
 

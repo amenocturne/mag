@@ -41,8 +41,6 @@ impl PartialEq for MemoArg {
         match (&self.0, &other.0) {
             (Value::Unit, Value::Unit) => true,
             (Value::Str(left), Value::Str(right))
-            | (Value::Keyword(left), Value::Keyword(right))
-            | (Value::Symbol(left), Value::Symbol(right))
             | (Value::BuiltinFn(left), Value::BuiltinFn(right)) => left == right,
             (Value::Int(left), Value::Int(right)) => left == right,
             (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
@@ -90,10 +88,7 @@ impl Hash for MemoArg {
         std::mem::discriminant(&self.0).hash(state);
         match &self.0 {
             Value::Unit => {}
-            Value::Str(value)
-            | Value::Keyword(value)
-            | Value::Symbol(value)
-            | Value::BuiltinFn(value) => value.hash(state),
+            Value::Str(value) | Value::BuiltinFn(value) => value.hash(state),
             Value::Int(value) => value.hash(state),
             Value::Float(value) => value.to_bits().hash(state),
             Value::Bool(value) => value.hash(state),

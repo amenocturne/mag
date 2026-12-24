@@ -106,42 +106,24 @@ fn failed_file_compile_records_total_and_every_started_entry_phase() {
             "missing",
             None,
             "missing.mag",
-            mag::SyntaxMode::New,
             "entry_read_ns",
-        ),
-        (
-            "new-lex",
-            Some("[λ]"),
-            "main.mag",
-            mag::SyntaxMode::New,
-            "entry_lex_ns",
-        ),
-        (
-            "new-parse",
-            Some("let = 1"),
-            "main.mag",
-            mag::SyntaxMode::New,
-            "entry_parse_ns",
         ),
         (
             "lex",
             Some("[λ]"),
-            "main.magl",
-            mag::SyntaxMode::Lisp,
+            "main.mag",
             "entry_lex_ns",
         ),
         (
             "parse",
-            Some("(artifact"),
-            "main.magl",
-            mag::SyntaxMode::Lisp,
+            Some("let = 1"),
+            "main.mag",
             "entry_parse_ns",
         ),
         (
             "checking",
             Some("artifact(1 + \"x\")"),
             "main.mag",
-            mag::SyntaxMode::New,
             "checking_ns",
         ),
         (
@@ -150,32 +132,28 @@ fn failed_file_compile_records_total_and_every_started_entry_phase() {
                 "type Failure {kind: String, message: String}\nfail(Failure {kind: \"test\", message: \"stop\"})",
             ),
             "main.mag",
-            mag::SyntaxMode::New,
             "entry_evaluate_ns",
         ),
         (
             "artifact",
             Some("let value = 1"),
             "main.mag",
-            mag::SyntaxMode::New,
             "artifact_conversion_ns",
         ),
     ];
 
-    for (label, source, entry, syntax, expected_phase) in cases {
+    for (label, source, entry, expected_phase) in cases {
         let root = temp_dir(label);
         if let Some(source) = source {
             fs::write(root.join(entry), source).expect("entry");
         }
         let profiler = CompileProfiler::new();
-        let error = mag::compile_file_with_profiler_and_options_and_syntax(
+        let error = mag::compile_file_with_profiler(
             &root,
             entry,
             json!({}),
             std::slice::from_ref(&root),
             &profiler,
-            mag::CompilerOptions::default(),
-            syntax,
         )
         .expect_err("fixture must fail");
         let profile = profiler.snapshot();
@@ -196,20 +174,8 @@ fn failed_file_compile_records_total_and_every_started_entry_phase() {
 fn failed_module_work_records_started_nested_phases() {
     let cases = [
         ("resolve", None, "support.mag", "module_resolve_ns"),
-        ("new-lex", Some("[λ]"), "support.mag", "module_lex_ns"),
-        (
-            "new-parse",
-            Some("let = 1"),
-            "support.mag",
-            "module_parse_ns",
-        ),
-        ("lex", Some("[λ]"), "support.magl", "module_lex_ns"),
-        (
-            "parse",
-            Some("(let broken"),
-            "support.magl",
-            "module_parse_ns",
-        ),
+        ("lex", Some("[λ]"), "support.mag", "module_lex_ns"),
+        ("parse", Some("let = 1"), "support.mag", "module_parse_ns"),
         (
             "evaluate",
             Some("let bad = 1 + \"x\""),

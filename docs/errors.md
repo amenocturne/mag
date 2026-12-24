@@ -12,7 +12,6 @@ A failed compilation produces one structured diagnostic with a `code`, `stage`, 
 
 Parsing, name resolution, and type checking reject a program before evaluation. Typical causes:
 
-- using a Lisp `(require "...")` form in a `.mag` file instead of a supported direct `import module.identity`, `import module.identity.{...}`, or `import module.identity as alias` declaration;
 - referencing an undeclared name or type, or a qualified name without a matching direct import;
 - an import collision between namespace roots, aliases, builtins, local declarations, and opened or selected exports. Values of one name and different types are overloads, not a collision; two values of one name and the same type report `import collision at 'name'; candidates: ...; same type T; repairs: ...`. One type imported under a name by several paths is one binding; two different types report `...; distinct types A, B; repairs: ...`;
 - `type parameter T of inner reuses the name of a type parameter of outer; rename one of them` when a generic function inside another one reuses a type parameter name; the error shows the inner declaration and says where the outer one is;

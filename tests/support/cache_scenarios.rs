@@ -447,8 +447,6 @@ fn assert_error_contains(sample: &CacheScenarioSample, expected: &str) {
 fn error_class(error: &MagError) -> &'static str {
     match error {
         MagError::Syntax(_) => "syntax",
-        MagError::Lex(_) => "lex",
-        MagError::Parse(_) => "parse",
         MagError::Eval(_) => "eval",
         MagError::Budget(_) => "budget",
         MagError::Type(_) => "type",

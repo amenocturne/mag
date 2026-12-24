@@ -4,10 +4,6 @@ use crate::diagnostic::SyntaxDiagnostic;
 pub enum MagError {
     #[error("{0}")]
     Syntax(Box<SyntaxDiagnostic>),
-    #[error("lexer: {0}")]
-    Lex(String),
-    #[error("parse: {0}")]
-    Parse(String),
     #[error("eval: {0}")]
     Eval(String),
     #[error("evaluation budget exceeded: {0}")]

@@ -4,21 +4,16 @@ mod checker;
 pub mod diagnostic;
 pub mod env;
 pub mod error;
-mod frontend;
-pub use frontend::SyntaxMode;
 pub mod eval;
 pub mod json;
-pub mod lexer;
-mod lisp;
-mod new_syntax;
 pub mod observation;
-pub mod parser;
 pub mod profile;
 pub mod project_cache;
 pub mod project_config;
 mod resolver;
 pub mod schema;
 pub mod session;
+mod syntax;
 pub mod types;
 
 use ast::Value;
@@ -87,46 +82,6 @@ pub fn compile_with_options(
         source_dir,
         serde_json::Value::Object(Default::default()),
         options,
-    )
-}
-
-/// Compiles an in-memory entry with an explicit frontend.
-pub fn compile_with_syntax(
-    source: &str,
-    source_dir: &Path,
-    syntax: SyntaxMode,
-) -> Result<serde_json::Value, MagError> {
-    compile_cold_with_syntax(
-        CompileRequest {
-            source,
-            source_dir,
-            inputs: serde_json::Value::Object(Default::default()),
-            module_roots: &[source_dir.to_path_buf()],
-            options: CompilerOptions::default(),
-        },
-        None,
-        syntax,
-    )
-}
-
-pub fn compile_with_inputs_and_module_roots_and_options_and_syntax(
-    source: &str,
-    source_dir: &Path,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    options: CompilerOptions,
-    syntax: SyntaxMode,
-) -> Result<serde_json::Value, MagError> {
-    compile_cold_with_syntax(
-        CompileRequest {
-            source,
-            source_dir,
-            inputs,
-            module_roots,
-            options,
-        },
-        None,
-        syntax,
     )
 }
 
@@ -219,14 +174,6 @@ pub(crate) fn compile_cold(
     request: CompileRequest<'_>,
     profiler: Option<&CompileProfiler>,
 ) -> Result<serde_json::Value, MagError> {
-    compile_cold_with_syntax(request, profiler, SyntaxMode::New)
-}
-
-fn compile_cold_with_syntax(
-    request: CompileRequest<'_>,
-    profiler: Option<&CompileProfiler>,
-    syntax: SyntaxMode,
-) -> Result<serde_json::Value, MagError> {
     let _total = profiler.map(CompileProfiler::start_total);
     let CompileRequest {
         source,
@@ -244,12 +191,7 @@ fn compile_cold_with_syntax(
     );
     env.define("inputs", Value::HostInputs(inputs.into()));
     let source_snapshot = diagnostic::SourceSnapshot::named("<memory>", source);
-    let module = frontend::compile_source(
-        syntax,
-        &source_snapshot,
-        profiler,
-        frontend::SourceRole::Entry,
-    )?;
+    let module = syntax::parse_source(&source_snapshot, profiler, syntax::SourceRole::Entry)?;
 
     let phase = profiler.map(|profiler| profiler.start_phase(Phase::EntryEvaluate));
     let value = eval::eval_program(&mut env, &module)?;
@@ -264,69 +206,6 @@ fn compile_cold_with_syntax(
 
 pub fn compile_file(source_dir: &Path, entry: &str) -> Result<serde_json::Value, MagError> {
     compile_file_with_options(source_dir, entry, CompilerOptions::default())
-}
-
-/// Compiles a file-backed entry with an explicit entry frontend. Required
-/// modules always select their frontend from their own suffix.
-pub fn compile_file_with_syntax(
-    source_dir: &Path,
-    entry: &str,
-    syntax: SyntaxMode,
-) -> Result<serde_json::Value, MagError> {
-    let roots = [source_dir.to_path_buf()];
-    compile_file_with_inputs_and_module_roots_and_options_and_syntax(
-        source_dir,
-        entry,
-        serde_json::Value::Object(Default::default()),
-        &roots,
-        CompilerOptions::default(),
-        syntax,
-    )
-}
-
-pub fn compile_file_with_profiler_and_options_and_syntax(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    profiler: &CompileProfiler,
-    options: CompilerOptions,
-    syntax: SyntaxMode,
-) -> Result<serde_json::Value, MagError> {
-    compile_file_cold_observing_with_syntax(
-        FileCompileRequest {
-            source_dir,
-            entry,
-            inputs,
-            module_roots,
-            options,
-        },
-        Some(profiler),
-        None,
-        syntax,
-    )
-}
-
-pub fn compile_file_with_inputs_and_module_roots_and_options_and_syntax(
-    source_dir: &Path,
-    entry: &str,
-    inputs: serde_json::Value,
-    module_roots: &[std::path::PathBuf],
-    options: CompilerOptions,
-    syntax: SyntaxMode,
-) -> Result<serde_json::Value, MagError> {
-    compile_file_cold_observing_with_syntax(
-        FileCompileRequest {
-            source_dir,
-            entry,
-            inputs,
-            module_roots,
-            options,
-        },
-        None,
-        None,
-        syntax,
-    )
 }
 
 pub fn compile_file_with_options(
@@ -476,16 +355,7 @@ pub(crate) fn compile_file_cold_observing(
     profiler: Option<&CompileProfiler>,
     observer: Option<observation::Observer>,
 ) -> Result<serde_json::Value, MagError> {
-    let syntax = frontend::syntax_for_path(request.entry)?;
-    compile_file_cold_observing_with_syntax(request, profiler, observer, syntax)
-}
-
-pub(crate) fn compile_file_cold_observing_with_syntax(
-    request: FileCompileRequest<'_>,
-    profiler: Option<&CompileProfiler>,
-    observer: Option<observation::Observer>,
-    syntax: SyntaxMode,
-) -> Result<serde_json::Value, MagError> {
+    resolver::check_source_path(request.entry)?;
     let _total = profiler.map(CompileProfiler::start_total);
     let FileCompileRequest {
         source_dir,
@@ -515,12 +385,7 @@ pub(crate) fn compile_file_cold_observing_with_syntax(
     );
     env.define("inputs", Value::HostInputs(inputs.into()));
     let source_snapshot = diagnostic::SourceSnapshot::file(&path, &source);
-    let module = frontend::compile_source(
-        syntax,
-        &source_snapshot,
-        profiler,
-        frontend::SourceRole::Entry,
-    )?;
+    let module = syntax::parse_source(&source_snapshot, profiler, syntax::SourceRole::Entry)?;
 
     let phase = profiler.map(|profiler| profiler.start_phase(Phase::EntryEvaluate));
     let value = eval::eval_program(&mut env, &module)?;

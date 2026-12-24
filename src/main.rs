@@ -3,7 +3,7 @@ mod build_request;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use mag::error::MagError;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -36,28 +36,14 @@ struct CompileArgs {
     #[arg(long)]
     source_dir: PathBuf,
 
-    /// Override the entry frontend (new|lisp); imports use their .mag/.magl suffix
-    #[arg(long, value_enum, value_name = "SYNTAX")]
-    syntax: Option<CliSyntax>,
-
     #[command(flatten)]
     common: CommonArgs,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum CliSyntax {
-    New,
-    Lisp,
-}
-
 #[derive(Args)]
 struct BuildArgs {
-    /// .mag or .magl entry file relative to the selected project root
+    /// .mag entry file relative to the selected project root
     entry: String,
-
-    /// Override the entry frontend (new|lisp); imports use their .mag/.magl suffix
-    #[arg(long, value_enum, value_name = "SYNTAX")]
-    syntax: Option<CliSyntax>,
 
     /// Project directory containing mag.toml (defaults to cwd; no upward search)
     #[arg(long)]
@@ -141,7 +127,6 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
     let CompileArgs {
         entry,
         source_dir,
-        syntax,
         common: args,
     } = args;
     require_directory(&source_dir, "source_dir")?;
@@ -156,21 +141,8 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
     let inputs = load_inputs(&args.inputs, None)?;
     let options = args.options();
     let profiler = args.profile.then(mag::profile::CompileProfiler::new);
-    let syntax = syntax.map(|syntax| match syntax {
-        CliSyntax::New => mag::SyntaxMode::New,
-        CliSyntax::Lisp => mag::SyntaxMode::Lisp,
-    });
-    let artifact = match (&profiler, syntax) {
-        (Some(profiler), Some(syntax)) => mag::compile_file_with_profiler_and_options_and_syntax(
-            &source_dir,
-            &entry,
-            inputs,
-            &module_roots,
-            profiler,
-            options,
-            syntax,
-        ),
-        (Some(profiler), None) => mag::compile_file_with_profiler_and_options(
+    let artifact = match &profiler {
+        Some(profiler) => mag::compile_file_with_profiler_and_options(
             &source_dir,
             &entry,
             inputs,
@@ -178,17 +150,7 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
             profiler,
             options,
         ),
-        (None, Some(syntax)) => {
-            mag::compile_file_with_inputs_and_module_roots_and_options_and_syntax(
-                &source_dir,
-                &entry,
-                inputs,
-                &module_roots,
-                options,
-                syntax,
-            )
-        }
-        (None, None) => mag::compile_file_with_inputs_and_module_roots_and_options(
+        None => mag::compile_file_with_inputs_and_module_roots_and_options(
             &source_dir,
             &entry,
             inputs,
@@ -290,8 +252,6 @@ fn mag_diagnostic(error: MagError) -> Diagnostic {
         };
     }
     let (code, stage) = match error {
-        MagError::Lex(_) => ("syntax_lex", "lex"),
-        MagError::Parse(_) => ("syntax_parse", "parse"),
         MagError::Syntax(_) => unreachable!("handled above"),
         MagError::Type(_) | MagError::Unresolved(_) | MagError::Arity { .. } => {
             ("type_error", "typecheck")
@@ -371,28 +331,12 @@ fn build(args: BuildArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
         build_request::CachePolicy::Use
     };
     let profiler = args.common.profile.then(mag::profile::CompileProfiler::new);
-    let artifact = match args.syntax {
-        Some(CliSyntax::New) => mag::project_cache::build_with_syntax(
-            request.as_file_request(),
-            request.config_version,
-            policy,
-            profiler.as_ref(),
-            mag::SyntaxMode::New,
-        ),
-        Some(CliSyntax::Lisp) => mag::project_cache::build_with_syntax(
-            request.as_file_request(),
-            request.config_version,
-            policy,
-            profiler.as_ref(),
-            mag::SyntaxMode::Lisp,
-        ),
-        None => mag::project_cache::build(
-            request.as_file_request(),
-            request.config_version,
-            policy,
-            profiler.as_ref(),
-        ),
-    };
+    let artifact = mag::project_cache::build(
+        request.as_file_request(),
+        request.config_version,
+        policy,
+        profiler.as_ref(),
+    );
     match artifact {
         Ok(output) => Ok((
             output.bytes,

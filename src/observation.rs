@@ -50,9 +50,7 @@ impl Query {
                 [root] => resolver::resolve_workspace_path(root, &self.requested).ok(),
                 _ => None,
             },
-            Operation::Require => resolver::resolve_module(&self.roots, &self.requested)
-                .ok()
-                .map(|resolved| resolved.path),
+            Operation::Require => resolver::resolve_module(&self.roots, &self.requested).ok(),
             Operation::ReadJson => resolver::resolve_json(&self.roots, &self.requested).ok(),
         }
     }
@@ -165,22 +163,8 @@ pub fn compile_file_observed(
     request: FileCompileRequest<'_>,
     profiler: Option<&CompileProfiler>,
 ) -> Result<ObservedCompilation, MagError> {
-    let syntax = crate::frontend::syntax_for_path(request.entry)?;
-    compile_file_observed_with_syntax(request, profiler, syntax)
-}
-
-pub fn compile_file_observed_with_syntax(
-    request: FileCompileRequest<'_>,
-    profiler: Option<&CompileProfiler>,
-    syntax: crate::SyntaxMode,
-) -> Result<ObservedCompilation, MagError> {
     let observer = Observer::new();
-    let artifact = crate::compile_file_cold_observing_with_syntax(
-        request,
-        profiler,
-        Some(observer.clone()),
-        syntax,
-    )?;
+    let artifact = crate::compile_file_cold_observing(request, profiler, Some(observer.clone()))?;
     let observations = observer.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(ObservedCompilation {
         artifact,

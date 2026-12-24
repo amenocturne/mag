@@ -92,7 +92,6 @@ pub enum Form {
     Require(Require),
     Type(TypeDeclaration),
     Block(BlockItem),
-    Invalid(AuthoringError),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,7 +142,6 @@ pub struct ConstructorDeclaration {
 pub enum BlockItem {
     Let { name: String, value: Expr },
     Expr(Expr),
-    Invalid(AuthoringError),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,7 +151,6 @@ pub enum Expr {
     Int(i64),
     Float(f64),
     Bool(bool),
-    Keyword(String),
     Name(NamePath),
     Vector(Vec<Expr>),
     /// A tuple whose element types are not evident from syntax alone; the
@@ -192,7 +189,6 @@ pub enum Expr {
         value: Box<Expr>,
     },
     TypeTag(Type),
-    Invalid(AuthoringError),
 }
 
 /// Constructor arguments as written. The checker shapes them into the payload
@@ -201,9 +197,6 @@ pub enum Expr {
 pub enum ConstructorArguments {
     Positional(Vec<Expr>),
     Named(Vec<(String, Expr)>),
-    /// The payload value itself, with no argument sugar (the Lisp
-    /// `construct` form, which always states its payload).
-    Payload(Box<Expr>),
     /// No argument list at all: `Owner<Args>.Constructor`.
     Bare,
 }
@@ -249,22 +242,4 @@ pub enum Type {
         constructor: NamePath,
         arguments: Vec<Type>,
     },
-    Invalid(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum AuthoringError {
-    Type(String),
-    Eval(String),
-    Arity { expected: usize, got: usize },
-}
-
-impl AuthoringError {
-    pub fn into_mag_error(self) -> crate::error::MagError {
-        match self {
-            Self::Type(message) => crate::error::MagError::Type(message),
-            Self::Eval(message) => crate::error::MagError::Eval(message),
-            Self::Arity { expected, got } => crate::error::MagError::Arity { expected, got },
-        }
-    }
 }

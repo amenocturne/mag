@@ -29,8 +29,6 @@ pub fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Value, MagE
             "cannot serialize non-finite Float {v} to JSON"
         ))),
         Value::Bool(v) => Ok((*v).into()),
-        Value::Keyword(v) => Ok(format!(":{v}").into()),
-        Value::Symbol(v) => Ok(v.clone().into()),
         Value::TypeTag(ty) => concrete_type_to_json(ty),
         Value::TypeDescriptor(ty) => concrete_type_to_json(ty),
         Value::TypeSchema(schema) => serde_json::to_value(schema)

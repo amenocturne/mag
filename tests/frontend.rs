@@ -1,4 +1,4 @@
-use mag::{compile_file_with_syntax, compile_with_syntax, SyntaxMode};
+use mag::{compile, compile_file};
 use std::fs;
 use std::path::Path;
 
@@ -10,27 +10,8 @@ fn workspace(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn new_and_lisp_frontends_preserve_nominal_artifact_semantics() {
-    let new = compile_with_syntax(
-        "type Box { value: Int }\nartifact(Box { value: 42 })\n",
-        Path::new("."),
-        SyntaxMode::New,
-    )
-    .unwrap();
-    let lisp = compile_with_syntax(
-        "(type Box {:value Int})\n(artifact (as Box {:value 42}))\n",
-        Path::new("."),
-        SyntaxMode::Lisp,
-    )
-    .unwrap();
-
-    assert_eq!(new, lisp);
-    assert_eq!(new, serde_json::json!({"value": 42}));
-}
-
-#[test]
 fn infix_and_prefix_forms_make_equivalent_binary_calls_while_nary_calls_remain_intact() {
-    let artifact = compile_with_syntax(
+    let artifact = compile(
         r#"
 infixl 5 (<>)
 let (<>): fn(String, String) -> String = |left, right| => str("(", left, "<>", right, ")")
@@ -42,7 +23,6 @@ artifact {
 }
 "#,
         Path::new("."),
-        SyntaxMode::New,
     )
     .unwrap();
 
@@ -58,7 +38,7 @@ artifact {
 
 #[test]
 fn infix_binary_calls_preserve_declared_precedence_and_associativity() {
-    let artifact = compile_with_syntax(
+    let artifact = compile(
         r#"
 infixl 4 (<+>)
 infixl 5 (<*>)
@@ -73,7 +53,6 @@ artifact {
 }
 "#,
         Path::new("."),
-        SyntaxMode::New,
     )
     .unwrap();
 
@@ -101,13 +80,13 @@ fn imported_arrow_operator_is_infix_only_in_expression_context() {
     )
     .unwrap();
 
-    let artifact = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap();
+    let artifact = compile_file(&root, "main.mag").unwrap();
     assert_eq!(artifact, serde_json::json!(1));
 }
 
 #[test]
 fn generic_adt_match_and_expression_block_use_existing_semantics() {
-    let artifact = compile_with_syntax(
+    let artifact = compile(
         r#"
 type Score {name: String, accepted: Bool}
 type Result<E, T> = Error(E) | Ok(T)
@@ -126,7 +105,6 @@ let label: String = {
 artifact(label)
 "#,
         Path::new("."),
-        SyntaxMode::New,
     )
     .unwrap();
 
@@ -135,14 +113,13 @@ artifact(label)
 
 #[test]
 fn generic_functions_can_construct_generic_nominal_records() {
-    let artifact = compile_with_syntax(
+    let artifact = compile(
         r#"
 type Box<T> {value: T}
 let boxed<T>: fn(T) -> Box<T> = |value| => Box<T> {value: value}
 artifact(boxed("value"))
 "#,
         Path::new("."),
-        SyntaxMode::New,
     )
     .unwrap();
 
@@ -151,45 +128,16 @@ artifact(boxed("value"))
 
 #[test]
 fn ordinary_binary_functions_can_be_used_infix() {
-    let artifact = compile_with_syntax(
+    let artifact = compile(
         r#"
 let take_left: fn(Int, Int) -> Int = |left, right| => left
 artifact(1 take_left 2)
 "#,
         Path::new("."),
-        SyntaxMode::New,
     )
     .unwrap();
 
     assert_eq!(artifact, serde_json::json!(1));
-}
-
-#[test]
-fn new_entry_can_load_an_explicit_lisp_module() {
-    let root = workspace("new-loads-lisp");
-    fs::write(root.join("support.magl"), "(let value \"mixed\")\n").unwrap();
-    fs::write(
-        root.join("main.mag"),
-        "import support.{}\nartifact(support.value)\n",
-    )
-    .unwrap();
-
-    let artifact = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap();
-    assert_eq!(artifact, serde_json::json!("mixed"));
-}
-
-#[test]
-fn lisp_entry_can_load_a_new_syntax_module() {
-    let root = workspace("lisp-loads-new");
-    fs::write(root.join("support.mag"), "let value = \"mixed\"\n").unwrap();
-    fs::write(
-        root.join("main.magl"),
-        "(require \"support\")\n(artifact support.value)\n",
-    )
-    .unwrap();
-
-    let artifact = compile_file_with_syntax(&root, "main.magl", SyntaxMode::Lisp).unwrap();
-    assert_eq!(artifact, serde_json::json!("mixed"));
 }
 
 #[test]
@@ -215,7 +163,7 @@ artifact(message)
     )
     .unwrap();
 
-    let artifact = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap();
+    let artifact = compile_file(&root, "main.mag").unwrap();
     assert_eq!(artifact, serde_json::json!("failed"));
 }
 
@@ -233,21 +181,8 @@ fn selectively_imported_values_keep_dot_field_access() {
     )
     .unwrap();
 
-    let artifact = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap();
+    let artifact = compile_file(&root, "main.mag").unwrap();
     assert_eq!(artifact, serde_json::json!(42));
-}
-
-#[test]
-fn both_module_suffixes_are_ambiguous() {
-    let root = workspace("ambiguous-suffix");
-    fs::write(root.join("support.mag"), "let value = 1\n").unwrap();
-    fs::write(root.join("support.magl"), "(let value 1)\n").unwrap();
-    fs::write(root.join("main.mag"), "import support.{}\nartifact(())\n").unwrap();
-
-    let error = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap_err();
-    assert!(error.to_string().contains("ambiguous"));
-    assert!(error.to_string().contains("support.mag"));
-    assert!(error.to_string().contains("support.magl"));
 }
 
 #[test]
@@ -282,7 +217,7 @@ fn import_exposure_modes_are_explicit_and_non_transitive() {
         let entry = format!("{name}.mag");
         fs::write(root.join(&entry), source).unwrap();
         assert_eq!(
-            compile_file_with_syntax(&root, &entry, SyntaxMode::New).unwrap(),
+            compile_file(&root, &entry).unwrap(),
             serde_json::json!(expected)
         );
     }
@@ -292,8 +227,7 @@ fn import_exposure_modes_are_explicit_and_non_transitive() {
         "import middle.{}\nartifact(base.value)\n",
     )
     .unwrap();
-    let missing_direct =
-        compile_file_with_syntax(&root, "missing-direct.mag", SyntaxMode::New).unwrap_err();
+    let missing_direct = compile_file(&root, "missing-direct.mag").unwrap_err();
     let missing_direct = missing_direct.to_string();
     assert!(missing_direct.contains("base.value"), "{missing_direct}");
     assert!(
@@ -305,35 +239,29 @@ fn import_exposure_modes_are_explicit_and_non_transitive() {
         "import base\nimport base.{value as _}\nartifact(value)\n",
     )
     .unwrap();
-    assert!(compile_file_with_syntax(&root, "suppressed-missing.mag", SyntaxMode::New).is_err());
+    assert!(compile_file(&root, "suppressed-missing.mag").is_err());
 }
 
 #[test]
 fn transparent_aliases_erase_while_newtypes_require_explicit_boundaries() {
-    let transparent = compile_with_syntax(
+    let transparent = compile(
         "type Label = String\nlet label: Label = \"ok\"\nartifact(type_id(type_evidence(type_tag<Label>())))\n",
-        Path::new("."),
-        SyntaxMode::New,
-    ).unwrap();
-    let target = compile_with_syntax(
+        Path::new(".")).unwrap();
+    let target = compile(
         "artifact(type_id(type_evidence(type_tag<String>())))\n",
         Path::new("."),
-        SyntaxMode::New,
     )
     .unwrap();
     assert_eq!(transparent, target);
 
-    let explicit = compile_with_syntax(
+    let explicit = compile(
         "newtype UserId = String\nlet raw = \"u-1\"\nlet id: UserId = (raw: UserId)\nlet erased: String = (id: String)\nartifact(erased)\n",
-        Path::new("."),
-        SyntaxMode::New,
-    ).unwrap();
+        Path::new(".")).unwrap();
     assert_eq!(explicit, serde_json::json!("u-1"));
 
-    let implicit = compile_with_syntax(
+    let implicit = compile(
         "newtype UserId = String\nlet raw = \"u-1\"\nlet id: UserId = raw\nartifact(id)\n",
         Path::new("."),
-        SyntaxMode::New,
     );
     assert!(implicit.is_err());
 }
@@ -348,7 +276,7 @@ fn unresolved_names_get_static_non_evaluating_import_suggestions() {
     .unwrap();
     fs::write(root.join("main.mag"), "artifact(desired)\n").unwrap();
 
-    let error = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap_err();
+    let error = compile_file(&root, "main.mag").unwrap_err();
     let message = error.to_string();
     assert!(message.contains("desired"), "{message}");
     assert!(message.contains("import candidate.{desired}"), "{message}");
@@ -367,7 +295,7 @@ fn import_collisions_use_canonical_declarations_and_preserve_overload_sets() {
     )
     .unwrap();
 
-    let error = compile_file_with_syntax(&root, "collision.mag", SyntaxMode::New)
+    let error = compile_file(&root, "collision.mag")
         .unwrap_err()
         .to_string();
     assert!(error.contains("a.value"), "{error}");
@@ -386,7 +314,7 @@ fn import_collisions_use_canonical_declarations_and_preserve_overload_sets() {
         "import typed\ntype Shared {value: Int}\nartifact(1)\n",
     )
     .unwrap();
-    let error = compile_file_with_syntax(&root, "type-collision.mag", SyntaxMode::New)
+    let error = compile_file(&root, "type-collision.mag")
         .unwrap_err()
         .to_string();
     assert!(error.contains("import collision at 'Shared'"), "{error}");
@@ -403,7 +331,7 @@ fn import_collisions_use_canonical_declarations_and_preserve_overload_sets() {
     )
     .unwrap();
     assert_eq!(
-        compile_file_with_syntax(&root, "overload-main.mag", SyntaxMode::New).unwrap(),
+        compile_file(&root, "overload-main.mag").unwrap(),
         serde_json::json!(["1", "1"])
     );
 }
@@ -426,19 +354,17 @@ fn imports_do_not_reexport_dependency_bindings_but_keep_type_closure() {
         "import facade.{}\nartifact(type_id(type_evidence(type_tag<facade.Public>())))\n",
     )
     .unwrap();
-    assert!(compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).is_ok());
+    assert!(compile_file(&root, "main.mag").is_ok());
 
     fs::write(root.join("leak.mag"), "import facade\nartifact(hidden)\n").unwrap();
-    assert!(compile_file_with_syntax(&root, "leak.mag", SyntaxMode::New).is_err());
+    assert!(compile_file(&root, "leak.mag").is_err());
 }
 
 #[test]
 fn newtype_ascriptions_reject_nested_conversion_and_accept_call_results() {
-    let call = compile_with_syntax(
+    let call = compile(
         "newtype UserId = String\nlet raw: fn(Unit) -> String = |value| => \"u-1\"\nlet id = (raw(nil): UserId)\nartifact((id: String))\n",
-        Path::new("."),
-        SyntaxMode::New,
-    )
+        Path::new("."))
     .unwrap();
     assert_eq!(call, serde_json::json!("u-1"));
 
@@ -446,7 +372,7 @@ fn newtype_ascriptions_reject_nested_conversion_and_accept_call_results() {
         "newtype UserId = String\nlet raw = [\"u-1\"]\nlet ids = (raw: List<UserId>)\nartifact(ids)\n",
         "newtype FirstId = String\nnewtype SecondId = String\nlet first: List<FirstId> = [((\"u-1\": FirstId))]\nlet second = (first: List<SecondId>)\nartifact(second)\n",
     ] {
-        assert!(compile_with_syntax(source, Path::new("."), SyntaxMode::New).is_err());
+        assert!(compile(source, Path::new(".")).is_err());
     }
 }
 
@@ -458,7 +384,7 @@ fn newtype_grammar_never_declares_records_or_sums() {
         "newtype WrongBar = | Variant(Int)\nartifact(())\n",
         "newtype WrongFields = Variant {value: Int}\nartifact(())\n",
     ] {
-        assert!(compile_with_syntax(source, Path::new("."), SyntaxMode::New).is_err());
+        assert!(compile(source, Path::new(".")).is_err());
     }
 }
 
@@ -479,9 +405,7 @@ fn import_suggestions_do_not_follow_cycles_or_escape_module_roots() {
     )
     .unwrap();
 
-    let error = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New)
-        .unwrap_err()
-        .to_string();
+    let error = compile_file(&root, "main.mag").unwrap_err().to_string();
     assert!(error.contains("import valid.{Desired}"), "{error}");
     assert!(!error.contains("escape"), "{error}");
 }
@@ -496,9 +420,7 @@ fn namespace_alias_collisions_are_order_independent() {
         ("reverse.mag", "import b as x\nimport a as x\n"),
     ] {
         fs::write(root.join(name), format!("{imports}artifact(x.value)\n")).unwrap();
-        let error = compile_file_with_syntax(&root, name, SyntaxMode::New)
-            .unwrap_err()
-            .to_string();
+        let error = compile_file(&root, name).unwrap_err().to_string();
         assert!(error.contains("namespace alias x for a"), "{error}");
         assert!(error.contains("namespace alias x for b"), "{error}");
     }
@@ -509,7 +431,7 @@ fn wildcard_import_is_not_language_syntax() {
     let root = workspace("wildcard-removed");
     fs::write(root.join("base.mag"), "let value = 1\n").unwrap();
     fs::write(root.join("main.mag"), "import base.*\nartifact(value)\n").unwrap();
-    assert!(compile_file_with_syntax(&root, "main.mag", SyntaxMode::New)
+    assert!(compile_file(&root, "main.mag")
         .unwrap_err()
         .to_string()
         .contains("wildcard imports are unsupported"));
@@ -542,15 +464,13 @@ let On: fn(Bool) -> String = |flag| => str("fn:", flag)
 fn constructor_error(name: &str, source: &str) -> String {
     let root = constructor_workspace(name);
     fs::write(root.join("main.mag"), source).unwrap();
-    compile_file_with_syntax(&root, "main.mag", SyntaxMode::New)
-        .unwrap_err()
-        .to_string()
+    compile_file(&root, "main.mag").unwrap_err().to_string()
 }
 
 fn constructor_artifact(name: &str, source: &str) -> serde_json::Value {
     let root = constructor_workspace(name);
     fs::write(root.join("main.mag"), source).unwrap();
-    compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap()
+    compile_file(&root, "main.mag").unwrap()
 }
 
 #[test]
@@ -1119,7 +1039,7 @@ fn generic_let_requires_a_function_literal_value() {
         "let id<T>: fn(T) -> T = |x| => x\nlet same<T>: fn(T) -> T = id\nartifact(same(1))\n",
     )
     .unwrap();
-    let error = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap_err();
+    let error = compile_file(&root, "main.mag").unwrap_err();
     assert!(
         error
             .to_string()
@@ -1131,7 +1051,7 @@ fn generic_let_requires_a_function_literal_value() {
         "let id<T>: fn(T) -> T = |x| => x\nlet same<T>: fn(T) -> T = |x| => id(x)\nartifact(same<Int>(1))\n",
     )
     .unwrap();
-    let artifact = compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap();
+    let artifact = compile_file(&root, "main.mag").unwrap();
     assert_eq!(artifact, serde_json::json!(1));
 }
 
@@ -1163,7 +1083,7 @@ artifact {
     )
     .unwrap();
     assert_eq!(
-        compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap(),
+        compile_file(&root, "main.mag").unwrap(),
         serde_json::json!({
             "imported": {"constructor": "At", "value": {"x": "declared order", "y": 1}},
             "single": {"constructor": "One", "value": {"only": 2}},
@@ -1182,7 +1102,7 @@ artifact {
             format!("import shapes.{{Pt}}\nlet value = {body}\nartifact(1)\n"),
         )
         .unwrap();
-        compile_file_with_syntax(&root, "main.mag", SyntaxMode::New)
+        compile_file(&root, "main.mag")
             .map(|artifact| format!("{name} unexpectedly compiled: {artifact}"))
             .unwrap_or_else(|error| error.to_string())
     };
@@ -1255,7 +1175,7 @@ artifact {
     )
     .unwrap();
     assert_eq!(
-        compile_file_with_syntax(&root, "main.mag", SyntaxMode::New).unwrap(),
+        compile_file(&root, "main.mag").unwrap(),
         serde_json::json!({
             "owners": ["unlimited", "unlimited", "unlimited", "unlimited"],
             "payloads": ["3", "explicit"],
@@ -1275,7 +1195,7 @@ artifact {
             format!("import shapes.{{Timeout, Maybe, outer}}\n{body}\nartifact(1)\n"),
         )
         .unwrap();
-        compile_file_with_syntax(&root, "main.mag", SyntaxMode::New)
+        compile_file(&root, "main.mag")
             .map(|artifact| format!("unexpectedly compiled: {artifact}"))
             .unwrap_or_else(|error| error.to_string())
     };
@@ -1343,21 +1263,16 @@ artifact {
     }
 
     // `C()` is not a declaration form, and a bare name alone is an alias.
-    let empty = compile_with_syntax(
-        "type Flag = Yes() | No\nartifact(1)\n",
-        Path::new("."),
-        SyntaxMode::New,
-    )
-    .unwrap_err()
-    .to_string();
+    let empty = compile("type Flag = Yes() | No\nartifact(1)\n", Path::new("."))
+        .unwrap_err()
+        .to_string();
     assert!(
         empty.contains("constructor Yes() declares no payload; write it as the bare name Yes"),
         "{empty}"
     );
-    let alias = compile_with_syntax(
+    let alias = compile(
         "type Label = String\nlet label: Label = \"plain\"\nartifact(label)\n",
         Path::new("."),
-        SyntaxMode::New,
     )
     .unwrap();
     assert_eq!(alias, serde_json::json!("plain"));
@@ -1366,32 +1281,16 @@ artifact {
 #[test]
 fn bare_and_unit_payload_declarations_share_one_identity() {
     let identity = |declaration: &str, construction: &str| {
-        compile_with_syntax(
+        compile(
             &format!(
                 "{declaration}\ntype Evidence {{id: SemanticTypeId, descriptor: TypeDescriptor, schema: TypeSchema, value: Flag}}\nartifact(Evidence {{id: type_id(type_evidence(type_tag<Flag>())), descriptor: type_evidence(type_tag<Flag>()), schema: type_schema(type_tag<Flag>()), value: {construction}}})\n"
             ),
-            Path::new("."),
-            SyntaxMode::New,
-        )
+            Path::new("."))
         .unwrap()
     };
     assert_eq!(
         identity("type Flag = Off | On(Int)", "Flag.Off"),
         identity("type Flag = Off(Unit) | On(Int)", "Flag.Off(nil)")
-    );
-}
-
-#[test]
-fn lisp_construct_states_its_payload_including_nil() {
-    let artifact = compile_with_syntax(
-        "(type Flag (adt [Yes Unit] [No Unit]))\n(artifact (construct Flag Yes nil))\n",
-        Path::new("."),
-        SyntaxMode::Lisp,
-    )
-    .unwrap();
-    assert_eq!(
-        artifact,
-        serde_json::json!({"constructor": "Yes", "value": null})
     );
 }
 
@@ -1424,7 +1323,7 @@ fn overload_workspace(name: &str) -> std::path::PathBuf {
 
 fn overload_result(root: &Path, source: &str) -> Result<serde_json::Value, String> {
     fs::write(root.join("main.mag"), source).unwrap();
-    compile_file_with_syntax(root, "main.mag", SyntaxMode::New).map_err(|error| error.to_string())
+    compile_file(root, "main.mag").map_err(|error| error.to_string())
 }
 
 #[test]
@@ -1800,7 +1699,7 @@ fn a_call_that_leaves_a_type_argument_undetermined_is_rejected() {
 
 #[test]
 fn a_multiline_list_compiles_with_or_without_a_trailing_comma() {
-    let compile = |source: &str| compile_with_syntax(source, Path::new("."), SyntaxMode::New);
+    let compile = |source: &str| compile(source, Path::new("."));
     let expected = serde_json::json!(["a", "b"]);
     for source in [
         "let xs = [\"a\", \"b\"]\nartifact(xs)\n",
@@ -1823,7 +1722,7 @@ fn a_multiline_list_compiles_with_or_without_a_trailing_comma() {
 
 #[test]
 fn nested_ascribed_lambdas_take_their_types_from_the_ascriptions_after_them() {
-    let artifact = compile_with_syntax(
+    let artifact = compile(
         r#"
 type Box<T> { value: T }
 let wrap<T>: fn(T) -> Box<T> = |value| => Box<T> { value: value }
@@ -1838,9 +1737,7 @@ artifact {
   called: ((|box| => box.value.value.value): fn(Box<Box<Box<Int>>>) -> Int)(wrap(wrap(wrap(3)))),
 }
 "#,
-        Path::new("."),
-        SyntaxMode::New,
-    )
+        Path::new("."))
     .unwrap();
 
     assert_eq!(
@@ -1866,7 +1763,7 @@ fn a_failed_look_at_an_ascription_leaves_the_error_at_the_lambda() {
         ),
     ] {
         let source = format!("let f = (|value| => value): {ascription}\nartifact(1)\n");
-        let error = compile_with_syntax(&source, Path::new("."), SyntaxMode::New).unwrap_err();
+        let error = compile(&source, Path::new(".")).unwrap_err();
         let mag::error::MagError::Syntax(diagnostic) = error else {
             panic!("{ascription}: expected a syntax error, got {error:?}");
         };
@@ -1877,10 +1774,9 @@ fn a_failed_look_at_an_ascription_leaves_the_error_at_the_lambda() {
 
 #[test]
 fn a_look_that_split_closers_and_failed_leaves_them_for_the_real_type() {
-    let error = compile_with_syntax(
+    let error = compile(
         "let f: fn(Int) -> Int = (|x| => x): fn(List<List<Int>> Int) -> Int\nartifact(1)\n",
         Path::new("."),
-        SyntaxMode::New,
     )
     .unwrap_err();
     let mag::error::MagError::Syntax(diagnostic) = error else {
@@ -1913,7 +1809,7 @@ artifact {
 "#;
     let compile = |source: &str| {
         fs::write(root.join("main.mag"), source).unwrap();
-        compile_file_with_syntax(&root, "main.mag", SyntaxMode::New)
+        compile_file(&root, "main.mag")
     };
     let artifact = compile(source).unwrap();
     for name in ["top", "inside", "own"] {

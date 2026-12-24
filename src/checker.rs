@@ -108,31 +108,17 @@ pub(crate) fn compile_resolved_function(
     })
 }
 
-fn direct_let(item: &BlockItem) -> Result<Option<(&str, &Expr)>, MagError> {
+fn direct_let(item: &BlockItem) -> Option<(&str, &Expr)> {
     match item {
-        BlockItem::Let { name, value } => Ok(Some((name, value))),
-        BlockItem::Expr(_) => Ok(None),
-        BlockItem::Invalid(error) => Err(error.clone().into_mag_error()),
+        BlockItem::Let { name, value } => Some((name, value)),
+        BlockItem::Expr(_) => None,
     }
 }
 
-fn block_expr(item: &BlockItem) -> Result<Option<&Expr>, MagError> {
+fn block_expr(item: &BlockItem) -> Option<&Expr> {
     match item {
-        BlockItem::Expr(expression) => Ok(Some(expression)),
-        BlockItem::Let { .. } => Ok(None),
-        BlockItem::Invalid(error) => Err(error.clone().into_mag_error()),
-    }
-}
-
-fn is_fn(expr: &Expr) -> bool {
-    matches!(expr, Expr::Function(_))
-}
-
-fn function_type_params(expression: &Expr) -> Result<Vec<String>, MagError> {
-    match expression {
-        Expr::Function(function) => Ok(function.type_params.clone()),
-        Expr::Invalid(error) => Err(error.clone().into_mag_error()),
-        _ => Ok(vec![]),
+        BlockItem::Expr(expression) => Some(expression),
+        BlockItem::Let { .. } => None,
     }
 }
 
@@ -156,22 +142,16 @@ fn function_parameter_names(expression: &Expr) -> Option<Vec<String>> {
 fn infer_fn_signature(
     env: &Env,
     outer: &[CheckedScope],
-    expression: &Expr,
+    function: &Function,
 ) -> Result<MagType, MagError> {
-    infer_fn_signature_scoped(env, &local_type_variables(outer), expression)
+    infer_fn_signature_scoped(env, &local_type_variables(outer), function)
 }
 
 fn infer_fn_signature_scoped(
     env: &Env,
     scoped_type_vars: &HashSet<String>,
-    expression: &Expr,
+    function: &Function,
 ) -> Result<MagType, MagError> {
-    let Expr::Function(function) = expression else {
-        return match expression {
-            Expr::Invalid(error) => Err(error.clone().into_mag_error()),
-            _ => Err(MagError::Type("typed fn signature required".into())),
-        };
-    };
     let mut vars = scoped_type_vars.clone();
     vars.extend(function.type_params.iter().cloned());
     let params = function
@@ -276,7 +256,7 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
         Expr::Bool(_) => Ok(MagType::Bool),
         Expr::Int(_) => Ok(MagType::Int),
         Expr::Float(_) => Ok(MagType::Float),
-        Expr::Str(_) | Expr::Keyword(_) => Ok(MagType::String),
+        Expr::Str(_) => Ok(MagType::String),
         Expr::Name(name) => match local_candidates(locals, name).as_slice() {
             [candidate] => Ok(candidate.ty.clone()),
             candidates if !candidates.is_empty() => {
@@ -410,13 +390,12 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
                 env, target, &vars,
             )?)))
         }
-        Expr::Function(_) => infer_fn_signature(env, locals, expr),
+        Expr::Function(function) => infer_fn_signature(env, locals, function),
         Expr::Call {
             callee,
             type_args,
             args,
         } => infer_call(env, locals, callee, type_args.as_deref(), args),
-        Expr::Invalid(error) => Err(error.clone().into_mag_error()),
     }
 }
 
@@ -647,21 +626,6 @@ enum ConstructorPayload<'a> {
     /// No argument list: `Owner.Constructor`, the spelling of a constructor
     /// declared without a payload.
     Bare,
-    /// The payload value itself, with no argument sugar (the Lisp
-    /// `construct` form).
-    Whole(&'a Expr),
-    /// A record literal given as the whole payload; it is used as written,
-    /// without ascription.
-    Record(&'a [(String, Expr)]),
-}
-
-impl<'a> ConstructorPayload<'a> {
-    fn normalized(self) -> Self {
-        match self {
-            Self::Whole(Expr::Fields(fields)) => Self::Record(fields),
-            other => other,
-        }
-    }
 }
 
 impl<'a> From<&'a ConstructorArguments> for ConstructorPayload<'a> {
@@ -669,7 +633,6 @@ impl<'a> From<&'a ConstructorArguments> for ConstructorPayload<'a> {
         match arguments {
             ConstructorArguments::Positional(values) => Self::Positional(values),
             ConstructorArguments::Named(fields) => Self::Named(fields),
-            ConstructorArguments::Payload(payload) => Self::Whole(payload),
             ConstructorArguments::Bare => Self::Bare,
         }
     }
@@ -938,12 +901,7 @@ fn payload_arity_error(
 }
 
 /// The fields a construction fills, each paired with its declared type.
-struct ConstructorFields<'a> {
-    values: Vec<(String, &'a Expr, MagType)>,
-    /// Whether the record is built from sugar and takes the payload's identity
-    /// by ascription, or is a record literal passed as the whole payload.
-    ascribed: bool,
-}
+type ConstructorFields<'a> = Vec<(String, &'a Expr, MagType)>;
 
 /// Field names of a constructor declared with an inline record payload
 /// (`C {a: A, b: B}`), in declared order. Such a payload type is private to
@@ -974,10 +932,9 @@ fn constructor_fields<'a>(
     payload_type: &MagType,
     arguments: ConstructorPayload<'a>,
 ) -> Result<Option<ConstructorFields<'a>>, MagError> {
-    let (fields, ascribed) = match arguments {
-        ConstructorPayload::Named(fields) => (fields, true),
-        ConstructorPayload::Record(fields) => (fields, false),
-        ConstructorPayload::Bare | ConstructorPayload::Whole(_) => return Ok(None),
+    let fields = match arguments {
+        ConstructorPayload::Named(fields) => fields,
+        ConstructorPayload::Bare => return Ok(None),
         ConstructorPayload::Positional(values) => {
             let Some(order) = inline_field_order(env, constructor, payload_type) else {
                 return Ok(None);
@@ -994,7 +951,7 @@ fn constructor_fields<'a>(
             }
             let types = named_field_types(env, payload_type).unwrap_or_default();
             // Positional arguments fill the fields in declared order.
-            let values = order
+            return order
                 .into_iter()
                 .zip(values)
                 .map(|(name, value)| {
@@ -1006,11 +963,8 @@ fn constructor_fields<'a>(
                     })?;
                     Ok((name, value, ty))
                 })
-                .collect::<Result<Vec<_>, MagError>>()?;
-            return Ok(Some(ConstructorFields {
-                values,
-                ascribed: true,
-            }));
+                .collect::<Result<Vec<_>, MagError>>()
+                .map(Some);
         }
     };
     let expected_fields = named_field_types(env, payload_type).ok_or_else(|| {
@@ -1026,13 +980,12 @@ fn constructor_fields<'a>(
             "constructor fields must exactly match {payload_type}"
         )));
     }
-    Ok(Some(ConstructorFields {
-        values: fields
+    Ok(Some(
+        fields
             .iter()
             .map(|(name, value)| (name.clone(), value, expected_fields[name].clone()))
             .collect(),
-        ascribed,
-    }))
+    ))
 }
 
 fn infer_construct(
@@ -1047,9 +1000,8 @@ fn infer_construct(
     let (constructor, payload_type) = (resolved.id, resolved.payload);
     let bindable = owner.bindable();
     let mut substitution = HashMap::new();
-    let arguments = arguments.normalized();
     if let Some(fields) = constructor_fields(env, &constructor, &payload_type, arguments)? {
-        for (name, value, declared) in &fields.values {
+        for (name, value, declared) in &fields {
             let actual = infer(env, locals, value)?;
             unify_payload(env, &actual, declared, &mut substitution, &bindable)
                 .map_err(|error| field_error(&constructor, name, error))?;
@@ -1057,12 +1009,11 @@ fn infer_construct(
         return Ok(owner.resolved(&substitution));
     }
     match arguments {
-        ConstructorPayload::Named(_) | ConstructorPayload::Record(_) => {}
-        ConstructorPayload::Bare => {}
+        ConstructorPayload::Named(_) | ConstructorPayload::Bare => {}
         ConstructorPayload::Positional([]) => {
             return Err(payload_arity_error(&constructor, &payload_type, 0));
         }
-        ConstructorPayload::Positional([value]) | ConstructorPayload::Whole(value) => {
+        ConstructorPayload::Positional([value]) => {
             unify_payload(
                 env,
                 &infer(env, locals, value)?,
@@ -1426,7 +1377,7 @@ fn infer_builtin(
             compatible(env, &key_type, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             let key = match &args[1] {
-                Expr::Str(s) | Expr::Keyword(s) => Some(s.as_str()),
+                Expr::Str(s) => Some(s.as_str()),
                 _ => None,
             };
             field_type(env, &target, key)
@@ -1442,7 +1393,7 @@ fn infer_builtin(
             compatible(env, &key_type, &MagType::String, &mut HashMap::new())
                 .map_err(MagError::Type)?;
             let key = match &args[1] {
-                Expr::Str(s) | Expr::Keyword(s) => Some(s.as_str()),
+                Expr::Str(s) => Some(s.as_str()),
                 _ => None,
             };
             let expected = field_type(env, &target, key)
@@ -1998,7 +1949,6 @@ pub(crate) const BUILTIN_NAMES: &[&str] = &[
     "type_evidence",
     "read",
     "read_json",
-    "require",
     "artifact",
     "type_schema",
     "type_constructor",
@@ -2185,7 +2135,6 @@ fn builtin_overload_types(name: &str, candidate: Option<&MagType>) -> Vec<MagTyp
             function(vec![MagType::String, var("fallback")], MagType::String),
         ],
         "read_json" => vec![function(vec![MagType::String], MagType::JsonValue)],
-        "require" => vec![function(vec![MagType::String], MagType::Unit)],
         "artifact" => vec![function(vec![var("value")], MagType::Artifact)],
         "or" => vec![function(vec![var("value"), var("value")], var("value"))],
         "keys" => vec![function(vec![var("named")], list(MagType::String))],
@@ -2407,7 +2356,6 @@ fn collect_called_bindings(expression: &CheckedExpr, calls: &mut Vec<(BindingId,
         | CheckedExprKind::Int(_)
         | CheckedExprKind::Float(_)
         | CheckedExprKind::Bool(_)
-        | CheckedExprKind::Keyword(_)
         | CheckedExprKind::BindingRef(_)
         | CheckedExprKind::TypeTag(_) => {}
     }
@@ -2547,15 +2495,10 @@ fn compile_block_in(
     expressions: &[BlockItem],
     result_expected: Option<&MagType>,
 ) -> Result<CheckedBlock, MagError> {
-    let mut declarations = Vec::new();
-    for expression in expressions {
-        if let Some(declaration) = direct_let(expression)? {
-            declarations.push(declaration);
-        }
-    }
-    let allocated = declarations
+    let allocated = expressions
         .iter()
-        .map(|(name, initializer)| (*name, *initializer, env.allocate_binding_id(name, None)))
+        .filter_map(direct_let)
+        .map(|(name, initializer)| (name, initializer, env.allocate_binding_id(name, None)))
         .collect::<Vec<_>>();
     let declared_names = allocated
         .iter()
@@ -2566,8 +2509,8 @@ fn compile_block_in(
     let scoped_type_vars = visible_type_variables(outer);
     let mut pending = Vec::new();
     for (name, initializer, id) in &allocated {
-        if is_fn(initializer) {
-            let ty = infer_fn_signature_scoped(env, &scoped_type_vars, initializer)?;
+        if let Expr::Function(function) = initializer {
+            let ty = infer_fn_signature_scoped(env, &scoped_type_vars, function)?;
             insert_checked_candidate(
                 env,
                 outer,
@@ -2576,7 +2519,7 @@ fn compile_block_in(
                 CheckedCandidate {
                     id: *id,
                     ty,
-                    generic_binders: function_type_params(initializer)?,
+                    generic_binders: function.type_params.clone(),
                     parameter_names: function_parameter_names(initializer),
                     contributes_type_vars: false,
                 },
@@ -2682,7 +2625,7 @@ fn compile_block_in(
         .rposition(|item| matches!(item, BlockItem::Expr(_)));
     let mut checked_expressions = Vec::new();
     for (index, item) in expressions.iter().enumerate() {
-        if let Some(expression) = block_expr(item)? {
+        if let Some(expression) = block_expr(item) {
             let expected = (Some(index) == last_expression)
                 .then_some(result_expected)
                 .flatten();
@@ -2819,7 +2762,6 @@ fn compile_expr(
         Expr::Int(value) => checked(MagType::Int, CheckedExprKind::Int(*value)),
         Expr::Float(value) => checked(MagType::Float, CheckedExprKind::Float(*value)),
         Expr::Str(value) => checked(MagType::String, CheckedExprKind::Str(value.clone())),
-        Expr::Keyword(value) => checked(MagType::String, CheckedExprKind::Keyword(value.clone())),
         Expr::Name(name) => {
             let names_value = |path: &str| {
                 all_candidates(env, scopes, path)
@@ -2872,7 +2814,6 @@ fn compile_expr(
             type_args,
             args,
         } => compile_call(env, scopes, callee, type_args.as_deref(), args, expected)?,
-        Expr::Invalid(error) => return Err(error.clone().into_mag_error()),
     };
     if let Some(expected) = expected {
         compatible_static(env, &value.ty, expected, &mut HashMap::new()).map_err(MagError::Type)?;
@@ -2946,7 +2887,6 @@ fn resolve_checked_types(expression: &mut CheckedExpr, substitution: &HashMap<St
         | CheckedExprKind::Int(_)
         | CheckedExprKind::Float(_)
         | CheckedExprKind::Bool(_)
-        | CheckedExprKind::Keyword(_)
         | CheckedExprKind::BindingRef(_)
         | CheckedExprKind::Function(_) => {}
     }
@@ -3283,13 +3223,12 @@ fn compile_construct(
         Plain,
         Ascribed,
     }
-    let arguments = arguments.normalized();
     let fields = constructor_fields(env, &constructor, &payload_type, arguments)?;
     let (mut payload, shape) = match (fields, arguments) {
         (Some(fields), _) => {
             let mut names = HashSet::new();
-            let mut checked_fields = Vec::with_capacity(fields.values.len());
-            for (name, _, _) in &fields.values {
+            let mut checked_fields = Vec::with_capacity(fields.len());
+            for (name, _, _) in &fields {
                 if !names.insert(name) {
                     return Err(MagError::Type(format!("duplicate named field {name}")));
                 }
@@ -3297,7 +3236,7 @@ fn compile_construct(
             // Like the arguments of a call, the fields of one construction
             // are solved together: a field whose type is still undetermined
             // waits for the constraints of the others.
-            let mut waiting = fields.values.iter().collect::<Vec<_>>();
+            let mut waiting = fields.iter().collect::<Vec<_>>();
             loop {
                 let mut still_waiting = Vec::new();
                 let mut first_error = None;
@@ -3331,20 +3270,15 @@ fn compile_construct(
                     Some(_) => {}
                 }
             }
-            let shape = if fields.ascribed {
-                Shape::Ascribed
-            } else {
-                Shape::Plain
-            };
             (
                 checked(
                     payload_type.clone(),
                     CheckedExprKind::Fields(checked_fields),
                 ),
-                shape,
+                Shape::Ascribed,
             )
         }
-        (None, ConstructorPayload::Named(_) | ConstructorPayload::Record(_)) => {
+        (None, ConstructorPayload::Named(_)) => {
             return Err(MagError::Type(format!(
                 "constructor {}.{} does not take named fields",
                 constructor.owner, constructor.name
@@ -3356,7 +3290,7 @@ fn compile_construct(
         (None, ConstructorPayload::Positional([])) => {
             return Err(payload_arity_error(&constructor, &payload_type, 0));
         }
-        (None, ConstructorPayload::Positional([value]) | ConstructorPayload::Whole(value)) => {
+        (None, ConstructorPayload::Positional([value])) => {
             let value_expected = substitute_fully(&payload_type, &substitution);
             let value = compile_expr(env, scopes, value, Some(&value_expected))?;
             unify_payload(env, &value.ty, &payload_type, &mut substitution, &bindable)?;
@@ -3648,9 +3582,8 @@ impl ResolvedConstructor {
     /// argument list; every other constructor is applied to its payload.
     fn check_spelling(&self, arguments: ConstructorPayload<'_>) -> Result<(), MagError> {
         match (self.payloadless, arguments) {
-            (true, ConstructorPayload::Bare | ConstructorPayload::Whole(_))
-            | (false, ConstructorPayload::Positional(_) | ConstructorPayload::Named(_))
-            | (false, ConstructorPayload::Whole(_) | ConstructorPayload::Record(_)) => Ok(()),
+            (true, ConstructorPayload::Bare)
+            | (false, ConstructorPayload::Positional(_) | ConstructorPayload::Named(_)) => Ok(()),
             (true, _) => Err(MagError::Type(format!(
                 "constructor {}.{} has no payload and takes no argument list; write {}",
                 self.id.owner,
@@ -4627,7 +4560,7 @@ fn compile_builtin_call(
         }
         let key = compile_expr(env, scopes, &expressions[1], Some(&MagType::String))?;
         let key_name = match &expressions[1] {
-            Expr::Str(key) | Expr::Keyword(key) => Some(key.as_str()),
+            Expr::Str(key) => Some(key.as_str()),
             _ => None,
         };
         let output = field_type(env, &target.ty, key_name)
@@ -4845,22 +4778,9 @@ struct ParsedFunction {
 fn parse_function(
     env: &Env,
     scopes: &[CheckedScope],
-    name: Option<&str>,
     function: &Function,
 ) -> Result<ParsedFunction, MagError> {
     let mut vars = visible_type_variables(scopes);
-    // A type variable is known by its name alone, so a reused name would make
-    // two variables one type. The `.mag` parser rejects it first, with places.
-    if let Some(reused) = function
-        .type_params
-        .iter()
-        .find(|name| vars.contains(*name))
-    {
-        return Err(MagError::Type(format!(
-            "type parameter {reused} of {} reuses the name of a type parameter of a function around it; rename one of them",
-            name.unwrap_or("a function"),
-        )));
-    }
     vars.extend(function.type_params.iter().cloned());
     Ok(ParsedFunction {
         type_params: function.type_params.clone(),
@@ -4887,7 +4807,7 @@ fn compile_function(
     expected: Option<&MagType>,
     binding_id: Option<BindingId>,
 ) -> Result<CheckedExpr, MagError> {
-    let function = parse_function(env, scopes, name, authored)?;
+    let function = parse_function(env, scopes, authored)?;
     let signature = MagType::Function(
         function.params.iter().map(|(_, ty)| ty.clone()).collect(),
         Box::new(function.result.clone()),
@@ -5093,7 +5013,6 @@ pub(crate) fn resolve_type(
                 _ => Ok(MagType::Named(declaration.name, arguments)),
             }
         }
-        Type::Invalid(message) => Err(MagError::Type(message.clone())),
     }
 }
 
@@ -5362,7 +5281,7 @@ pub(crate) fn value_type(value: &Value) -> Option<MagType> {
         Value::Bool(_) => Some(MagType::Bool),
         Value::Int(_) => Some(MagType::Int),
         Value::Float(_) => Some(MagType::Float),
-        Value::Str(_) | Value::Keyword(_) | Value::Symbol(_) => Some(MagType::String),
+        Value::Str(_) => Some(MagType::String),
         Value::List(v) if v.is_empty() => Some(MagType::EmptyList),
         Value::List(v) => Some(MagType::List(Box::new(v.first().and_then(value_type)?))),
         Value::Product(v) => Some(MagType::Product(

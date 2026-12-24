@@ -70,8 +70,6 @@ pub struct SyntaxDiagnostic {
     pub code: &'static str,
     pub stage: &'static str,
     pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub syntax: Option<String>,
     pub source_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -111,7 +109,6 @@ impl SyntaxDiagnostic {
             code,
             stage,
             message,
-            syntax: None,
             source_name: source.name.clone(),
             path: source.path.clone(),
             source: source.text.clone(),

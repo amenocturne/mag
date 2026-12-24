@@ -1,9 +1,6 @@
 use std::path::PathBuf;
 
-use mag::{
-    compile_file_with_inputs_and_module_roots_and_options_and_syntax,
-    compile_with_inputs_and_module_roots_and_options_and_syntax, CompilerOptions, SyntaxMode,
-};
+use mag::{compile_file_with_inputs_and_module_roots, compile_with_inputs_and_module_roots};
 
 fn book_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples")
@@ -22,15 +19,8 @@ fn mag_book_examples_compile() {
     let module_root = root.join("../lib");
     let roots = [root.clone(), module_root];
     for entry in examples {
-        compile_file_with_inputs_and_module_roots_and_options_and_syntax(
-            &root,
-            entry,
-            serde_json::json!({}),
-            &roots,
-            CompilerOptions::default(),
-            SyntaxMode::New,
-        )
-        .unwrap_or_else(|error| panic!("MAG Book example {entry} failed: {error}"));
+        compile_file_with_inputs_and_module_roots(&root, entry, serde_json::json!({}), &roots)
+            .unwrap_or_else(|error| panic!("MAG Book example {entry} failed: {error}"));
     }
 }
 
@@ -44,13 +34,11 @@ fn mag_in_five_minutes_program_compiles() {
         .unwrap();
 
     let module_root = crate_root.join("lib");
-    let artifact = compile_with_inputs_and_module_roots_and_options_and_syntax(
+    let artifact = compile_with_inputs_and_module_roots(
         source,
         &crate_root,
         serde_json::json!({}),
         &[crate_root.clone(), module_root],
-        CompilerOptions::default(),
-        SyntaxMode::New,
     )
     .unwrap_or_else(|error| panic!("MAG in Five Minutes failed: {error}"));
     let documented: serde_json::Value = serde_json::from_str(
@@ -118,13 +106,11 @@ fn core_book_fences_match_compiler() {
             let Some(source) = entry_source(chapter, source) else {
                 continue;
             };
-            let result = compile_with_inputs_and_module_roots_and_options_and_syntax(
+            let result = compile_with_inputs_and_module_roots(
                 &source,
                 &source_dir,
                 serde_json::json!({}),
                 &roots,
-                CompilerOptions::default(),
-                SyntaxMode::New,
             );
             checked += 1;
             if let Err(error) = result {

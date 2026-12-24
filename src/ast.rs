@@ -21,7 +21,6 @@ pub enum CheckedExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
-    Keyword(String),
     BindingRef(BindingId),
     Vector(Vec<CheckedExpr>),
     Fields(Vec<(String, CheckedExpr)>),
@@ -106,51 +105,6 @@ pub struct ScopeFrame {
 
 pub type Scope = FrameId;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
-    Symbol(String),
-    Keyword(String),
-    Str(String),
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Nil,
-    List(Vec<Expr>),
-    Vector(Vec<Expr>),
-    Map(Vec<(Expr, Expr)>),
-}
-
-impl Expr {
-    pub fn as_symbol(&self) -> Option<&str> {
-        if let Self::Symbol(s) = self {
-            Some(s)
-        } else {
-            None
-        }
-    }
-    pub fn as_keyword(&self) -> Option<&str> {
-        if let Self::Keyword(s) = self {
-            Some(s)
-        } else {
-            None
-        }
-    }
-    pub fn as_str(&self) -> Option<&str> {
-        if let Self::Str(s) = self {
-            Some(s)
-        } else {
-            None
-        }
-    }
-    pub fn as_list(&self) -> Option<&[Expr]> {
-        if let Self::List(v) = self {
-            Some(v)
-        } else {
-            None
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct FnValue {
     pub name: Option<String>,
@@ -223,8 +177,6 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Bool(bool),
-    Keyword(String),
-    Symbol(String),
     List(Arc<Vec<Value>>),
     /// A checked ordered product. Unlike a List, every position retains its
     /// own trusted type and constructor evidence.
@@ -268,8 +220,6 @@ impl Value {
             Self::Int(_) => "int",
             Self::Float(_) => "float",
             Self::Bool(_) => "bool",
-            Self::Keyword(_) => "keyword",
-            Self::Symbol(_) => "symbol",
             Self::List(_) => "list",
             Self::Product(_) => "product",
             Self::Fields(_) => "named-fields",

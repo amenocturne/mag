@@ -37,17 +37,24 @@ struct Fixity {
     span: ByteSpan,
 }
 
-pub(crate) fn compile_source(
+/// Which profile phases a source counts towards.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SourceRole {
+    Entry,
+    Module,
+}
+
+pub(crate) fn parse_source(
     source: &SourceSnapshot,
     profiler: Option<&crate::profile::CompileProfiler>,
-    role: crate::frontend::SourceRole,
+    role: SourceRole,
 ) -> Result<authored::Module, MagError> {
     let (lex, parse) = match role {
-        crate::frontend::SourceRole::Entry => (
+        SourceRole::Entry => (
             crate::profile::Phase::EntryLex,
             crate::profile::Phase::EntryParse,
         ),
-        crate::frontend::SourceRole::Module => (
+        SourceRole::Module => (
             crate::profile::Phase::ModuleLex,
             crate::profile::Phase::ModuleParse,
         ),
@@ -735,9 +742,6 @@ impl<'a> Parser<'a> {
         let mut value = self.parse_postfix(expected)?;
         if self.eat_punct(':') {
             let target = self.parse_type()?;
-            if matches!(value, authored::Expr::Invalid(_)) {
-                return Ok(value);
-            }
             if let authored::Expr::Function(_) = value {
                 // Reparse is unnecessary: lambdas without annotations are diagnosed while parsed,
                 // so inline ascriptions pass their type through a small lookahead in parse_postfix.
@@ -2085,10 +2089,9 @@ fn scan_fixities(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frontend::SourceRole;
 
     fn parse(text: &str) -> Result<authored::Module, MagError> {
-        compile_source(
+        parse_source(
             &SourceSnapshot::named("surface.mag", text),
             None,
             SourceRole::Entry,
@@ -2455,6 +2458,30 @@ let c = On(1)
         assert!(
             matches!(&module.forms[1], authored::Form::Block(authored::BlockItem::Let { value: authored::Expr::Float(value), .. }) if *value == -2.5)
         );
+    }
+
+    #[test]
+    fn string_failures_point_at_the_string_or_the_escape() {
+        for (literal, message, span) in [
+            (
+                r#""x\q""#,
+                r"unsupported string escape \q",
+                ByteSpan::new(2, 4),
+            ),
+            ("\"λ", "unterminated string", ByteSpan::new(0, 3)),
+            (
+                r#""""never closed"#,
+                "unterminated raw string",
+                ByteSpan::new(0, 15),
+            ),
+        ] {
+            let source = SourceSnapshot::named("surface.mag", literal);
+            let MagError::Syntax(diagnostic) = Lexer::new(&source).tokenize().unwrap_err() else {
+                panic!("expected syntax diagnostic for {literal:?}")
+            };
+            assert_eq!(diagnostic.message, message);
+            assert_eq!(diagnostic.span, span, "{literal}");
+        }
     }
 
     #[test]
