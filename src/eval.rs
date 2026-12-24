@@ -486,9 +486,9 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             param_types: function
                 .params
                 .iter()
-                .map(|parameter| parameter.ty.clone())
+                .map(|parameter| runtime_type_outside(env, &parameter.ty, &function.type_params))
                 .collect(),
-            return_type: function.result.clone(),
+            return_type: runtime_type_outside(env, &function.result, &function.type_params),
             checked: function.clone(),
             closure: env.snapshot(),
         }))),
@@ -513,28 +513,33 @@ fn with_collection_type(env: &Env, value: Value, ty: &MagType) -> Value {
 }
 
 fn runtime_type(env: &Env, ty: &MagType) -> MagType {
+    runtime_type_outside(env, ty, &[])
+}
+
+/// A type in the signature of a function value. The type parameters of the
+/// functions around it are known once the value exists; `own` are known only in
+/// a call.
+fn runtime_type_outside(env: &Env, ty: &MagType, own: &[String]) -> MagType {
+    let runtime_type = |ty: &MagType| runtime_type_outside(env, ty, own);
     match ty {
+        MagType::Var(name) if own.contains(name) => ty.clone(),
         MagType::Var(name) => match env.lookup(name) {
             Ok(Value::Type(ty)) => ty,
             _ => ty.clone(),
         },
-        MagType::Named(name, args) => MagType::Named(
-            name.clone(),
-            args.iter().map(|ty| runtime_type(env, ty)).collect(),
-        ),
-        MagType::TypeTag(ty) => MagType::TypeTag(Box::new(runtime_type(env, ty))),
-        MagType::List(ty) => MagType::List(Box::new(runtime_type(env, ty))),
-        MagType::Set(ty) => MagType::Set(Box::new(runtime_type(env, ty))),
-        MagType::Map(key, value) => MagType::Map(
-            Box::new(runtime_type(env, key)),
-            Box::new(runtime_type(env, value)),
-        ),
-        MagType::Product(types) => {
-            MagType::Product(types.iter().map(|ty| runtime_type(env, ty)).collect())
+        MagType::Named(name, args) => {
+            MagType::Named(name.clone(), args.iter().map(runtime_type).collect())
         }
+        MagType::TypeTag(ty) => MagType::TypeTag(Box::new(runtime_type(ty))),
+        MagType::List(ty) => MagType::List(Box::new(runtime_type(ty))),
+        MagType::Set(ty) => MagType::Set(Box::new(runtime_type(ty))),
+        MagType::Map(key, value) => {
+            MagType::Map(Box::new(runtime_type(key)), Box::new(runtime_type(value)))
+        }
+        MagType::Product(types) => MagType::Product(types.iter().map(runtime_type).collect()),
         MagType::Function(params, result) => MagType::Function(
-            params.iter().map(|ty| runtime_type(env, ty)).collect(),
-            Box::new(runtime_type(env, result)),
+            params.iter().map(runtime_type).collect(),
+            Box::new(runtime_type(result)),
         ),
         other => other.clone(),
     }

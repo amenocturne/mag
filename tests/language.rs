@@ -3205,3 +3205,22 @@ artifact {
         json!({"arms": [1], "elements": [[], [1]], "pairs": [[[], 1], [[2], 2]]})
     );
 }
+
+#[test]
+fn a_builtin_calls_a_lambda_at_the_types_of_the_generic_function_around_it() {
+    let root = workspace("builtin-callback-in-generic-function");
+    let artifact = compile(
+        r#"
+type Maybe<T> = None | Some(T)
+let with<B>: fn(B) -> List<(Int, Maybe<B>)> = |extra| => map(|n| => (n, Maybe.Some(extra)), [1])
+let present<B>: fn(List<B>) -> List<Maybe<B>> = |values| => map(|value| => Maybe.Some(value), values)
+artifact {
+  with: (=)(with("a"), [(1, Maybe<String>.Some("a"))]),
+  present: (=)(present([[1], []]), [Maybe<List<Int>>.Some([1]), Maybe<List<Int>>.Some([])]),
+}
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!({"with": true, "present": true}));
+}
