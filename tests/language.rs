@@ -3500,3 +3500,37 @@ artifact {
         })
     );
 }
+
+#[test]
+fn an_input_without_sources_is_not_covered() {
+    let root = workspace("uncovered-input");
+    let artifact = compile(
+        r#"
+let pair = type_evidence(type_tag<(Int, String)>())
+let int = type_evidence(type_tag<Int>())
+let string = type_evidence(type_tag<String>())
+artifact {
+  nothing: (descriptor_input_covered_by(pair, []), descriptor_input_covered_by(int, [])),
+  half: descriptor_input_covered_by(pair, [int]),
+  whole: (descriptor_input_covered_by(pair, [pair]), descriptor_input_covered_by(pair, [int, string])),
+}
+"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"nothing": [false, false], "half": false, "whole": [true, true]})
+    );
+
+    let error = compile(
+        "artifact(descriptor_input_assignments(type_evidence(type_tag<(Int, String)>()), []))",
+        &root,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("incoming edge types do not completely cover the input"),
+        "{error}"
+    );
+}

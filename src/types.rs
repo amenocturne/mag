@@ -333,13 +333,15 @@ impl ConcreteType {
         &self,
         sources: &[Self],
     ) -> Result<Vec<Option<usize>>, InputAssignmentError> {
+        if sources.is_empty() {
+            return Err(InputAssignmentError::IncompleteCoverage);
+        }
         let Self::Product { items } = self else {
-            return (!sources.is_empty()
-                && sources
-                    .iter()
-                    .all(|source| self.accepts_edge_source(source)))
-            .then(|| vec![None; sources.len()])
-            .ok_or(InputAssignmentError::IncompleteCoverage);
+            return sources
+                .iter()
+                .all(|source| self.accepts_edge_source(source))
+                .then(|| vec![None; sources.len()])
+                .ok_or(InputAssignmentError::IncompleteCoverage);
         };
 
         let mut result = vec![None; sources.len()];
@@ -787,6 +789,7 @@ mod tests {
         assert!(pair.input_is_covered_by(&[text.clone(), text.clone()]));
         assert!(!pair.input_is_covered_by(std::slice::from_ref(&text)));
         assert!(!pair.input_is_covered_by(&[text, int]));
+        assert!(!pair.input_is_covered_by(&[]));
     }
 
     #[test]
