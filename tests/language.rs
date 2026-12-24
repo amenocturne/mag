@@ -2966,6 +2966,11 @@ fn a_mistake_in_a_lambda_body_is_not_blamed_on_the_context() {
         ("artifact(each(|n| => concat(n, \"a\"), numbers))", "expected String, got Int"),
         ("artifact(filter(|n| => n, numbers))", "filter callback must return Bool"),
         ("artifact(map(|n| => missing(n), numbers))", "unresolved symbol: missing"),
+        // The first lambda has no type only because the second one has a mistake.
+        (
+            "let then<A, B, C>: fn(fn(B) -> C, fn(A) -> B, A) -> C = |g, f, a| => g(f(a))\nartifact(then(|b| => b, |a| => missing(a), 1))",
+            "unresolved symbol: missing",
+        ),
         (
             "let f: fn(List<Int>) -> List<String> = |xs| => each(|x| => x, xs)\nartifact(f(numbers))",
             "function returns (List Int), declared (List String)",

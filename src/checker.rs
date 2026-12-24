@@ -4495,11 +4495,7 @@ fn compile_overloaded_call(
         let compiled = match (started, failure) {
             (Some(args), None) => site.finish(args).or_else(|failure| {
                 // The lambdas already had the expected result type.
-                let needs_context = failure
-                    .located
-                    .as_ref()
-                    .is_some_and(|diagnostic| diagnostic.code == LAMBDA_CONTEXT_CODE);
-                let seed = (needs_context || !site.takes_lambda())
+                let seed = (failure.needs_context() || !site.takes_lambda())
                     .then(|| site.seed())
                     .flatten();
                 match seed {
@@ -4663,6 +4659,15 @@ struct CallArgumentFailure {
     /// The error, when it knows its place in the source.
     located: Option<Box<SyntaxDiagnostic>>,
     error: String,
+}
+
+impl CallArgumentFailure {
+    /// Whether the context doesn't say the type of a lambda.
+    fn needs_context(&self) -> bool {
+        self.located
+            .as_ref()
+            .is_some_and(|diagnostic| diagnostic.code == LAMBDA_CONTEXT_CODE)
+    }
 }
 
 type CompiledCallArgs = (Vec<CheckedExpr>, HashMap<String, MagType>);
@@ -4912,7 +4917,12 @@ impl CallSite<'_> {
             substitution,
             waiting,
         } = call;
-        if let Some((_, _, failure)) = waiting.into_iter().next() {
+        // A lambda that still lacks a type may only be waiting for an argument
+        // with a mistake in it.
+        if let Some((_, _, failure)) = waiting
+            .into_iter()
+            .min_by_key(|(_, _, failure)| failure.needs_context())
+        {
             return Err(failure);
         }
         let failure = |index: usize, expected, actual, error| {
