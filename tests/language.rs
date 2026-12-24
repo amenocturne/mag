@@ -3075,3 +3075,41 @@ artifact {list: list, pair: pair, field: Report {values: build([], |n| => [n])}}
         json!({"list": [1], "pair": [[1], 1], "field": {"values": [1]}})
     );
 }
+
+#[test]
+fn a_lambda_behind_branches_or_a_block_is_treated_like_a_lambda() {
+    let root = workspace("lambda-behind-branches");
+    let declarations = r#"
+newtype Id = Int
+newtype Step = (Int) -> Int
+let over: fn(fn(Int) -> Int) -> Int = |f| => f(1)
+let over: fn(fn(String) -> Int) -> Int = |f| => f("a")
+let my_fold<S, T>: fn(fn(S, T) -> S, S, List<T>) -> S = |step, state, items| => fold(step, state, items)
+"#;
+    for argument in [
+        "if true then |n| => int_mul(n, 2) else |n| => n",
+        "{ |n| => int_mul(n, 2) }",
+    ] {
+        let error = compile(&format!("{declarations}artifact(over({argument}))"), &root)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("this lambda does not say which over is called"),
+            "{argument}: {error}"
+        );
+    }
+
+    let artifact = compile(
+        &format!(
+            r#"{declarations}
+let step = (if true then |n| => int_mul(n, 2) else |n| => n): Step
+let from_id = ({{ |id| => (id: Int) }}): fn(Id) -> Int
+let ids = (my_fold(|out, id| => concat(out, [id]), [], [(1: Id)])): List<Id>
+artifact {{step: (step: fn(Int) -> Int)(3), from_id: from_id((4: Id)), ids: ids}}
+"#
+        ),
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!({"step": 6, "from_id": 4, "ids": [1]}));
+}

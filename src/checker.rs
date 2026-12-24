@@ -3980,7 +3980,9 @@ fn compile_ascribe(
     let source_expected = match source {
         Expr::Fields(_) => Some(&target),
         Expr::Name(name) if all_candidates(env, scopes, name).len() != 1 => Some(&target),
-        Expr::Lambda(_) => Some(underlying.as_ref().unwrap_or(&target)),
+        source if resulting_lambda(source).is_some() => {
+            Some(underlying.as_ref().unwrap_or(&target))
+        }
         _ => None,
     };
     let mut value = match source {
@@ -4023,7 +4025,12 @@ fn compile_ascribe(
             type_args,
             args,
         } if contains_newtype(env, &target) => {
-            compile_call(env, scopes, callee, type_args.as_deref(), args, None)?
+            let call =
+                |expected| compile_call(env, scopes, callee, type_args.as_deref(), args, expected);
+            match call(None) {
+                Err(error) if needs_context(&error) => call(Some(&target))?,
+                value => value?,
+            }
         }
         Expr::Call {
             callee,
@@ -4672,6 +4679,32 @@ struct CallSite<'a> {
     holes: Vec<InferredTypeArgumentHole>,
 }
 
+/// The lambda an expression results in: itself, the last one of a block, or one
+/// of those that every branch ends with. All of them take their types from the
+/// context of the expression.
+fn resulting_lambda(expression: &Expr) -> Option<&Lambda> {
+    match expression {
+        Expr::Lambda(lambda) => Some(lambda),
+        Expr::Call { callee, args, .. } if args.is_empty() => match callee.as_ref() {
+            Expr::Lambda(block) if block.params.is_empty() => {
+                resulting_lambda(block.body.last().and_then(block_expr)?)
+            }
+            _ => None,
+        },
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => resulting_lambda(then_branch).filter(|_| resulting_lambda(else_branch).is_some()),
+        Expr::Match { arms, .. } => {
+            let mut lambdas = arms.iter().map(|arm| resulting_lambda(&arm.body));
+            let first = lambdas.next()??;
+            lambdas.all(|lambda| lambda.is_some()).then_some(first)
+        }
+        _ => None,
+    }
+}
+
 /// The arguments of a call checked so far, and what they say about its type
 /// arguments.
 struct CallArgs {
@@ -4696,7 +4729,7 @@ impl CallSite<'_> {
     fn takes_lambda(&self) -> bool {
         self.expressions
             .iter()
-            .any(|expression| matches!(expression, Expr::Lambda(_)))
+            .any(|expression| resulting_lambda(expression).is_some())
     }
 
     /// Adds what the expected result type says about the type arguments. Leaves
@@ -4857,7 +4890,7 @@ impl CallSite<'_> {
             waiting: Vec::new(),
         };
         let mut order = (0..self.params.len())
-            .filter(|index| !matches!(self.expressions[*index], Expr::Lambda(_)))
+            .filter(|index| resulting_lambda(&self.expressions[*index]).is_none())
             .collect::<Vec<_>>();
         order.sort_by_key(|index| contains_union(&self.params[*index]));
         self.check_all(order.into_iter(), &mut call)?;
@@ -4870,7 +4903,7 @@ impl CallSite<'_> {
         if self.takes_lambda() {
             self.expect_result(&mut call.substitution);
             let lambdas = (0..self.params.len())
-                .filter(|index| matches!(self.expressions[*index], Expr::Lambda(_)));
+                .filter(|index| resulting_lambda(&self.expressions[*index]).is_some());
             self.check_all(lambdas, &mut call)?;
         }
         let CallArgs {
@@ -4949,11 +4982,9 @@ impl CallAttempt<'_> {
                 .iter()
                 .all(|(_, _, failure)| self.site.may_fit_later(failure, &substitution))
             && arguments
-                .filter_map(|(expression, parameter)| match expression {
-                    Expr::Lambda(lambda) => {
-                        Some((lambda, substitute_fully(parameter, &substitution)))
-                    }
-                    _ => None,
+                .filter_map(|(expression, parameter)| {
+                    let lambda = resulting_lambda(expression)?;
+                    Some((lambda, substitute_fully(parameter, &substitution)))
                 })
                 .all(|(lambda, parameter)| match parameter {
                     MagType::Function(params, _) => params.len() == lambda.params.len(),
@@ -4971,10 +5002,7 @@ fn choose_before_lambdas(
     expressions: &[Expr],
     attempts: &mut Vec<CallAttempt<'_>>,
 ) -> Result<(), MagError> {
-    let lambda = expressions.iter().find_map(|expression| match expression {
-        Expr::Lambda(lambda) => Some(lambda),
-        _ => None,
-    });
+    let lambda = expressions.iter().find_map(resulting_lambda);
     let Some(lambda) = lambda.filter(|_| attempts.len() > 1) else {
         return Ok(());
     };
@@ -5300,7 +5328,7 @@ fn compile_fold_builtin(
         // type its callback takes.
         let state = match expected {
             Some(expected) if !leaves_type_open(expected) => Some(expected.clone()),
-            _ if matches!(expressions[0], Expr::Lambda(_)) => None,
+            _ if resulting_lambda(&expressions[0]).is_some() => None,
             _ => match compile_expr(env, scopes, &expressions[0], None)?.ty {
                 MagType::Function(params, _) => params.into_iter().next(),
                 _ => None,
