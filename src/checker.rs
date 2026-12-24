@@ -261,7 +261,22 @@ pub fn check_resolved_call(
     Ok((result.as_ref().clone(), substitution))
 }
 
-fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, MagError> {
+/// Why inference has no type for an expression. It reads the types an expression
+/// states and visits no function body.
+enum InferError {
+    /// The type depends on a lambda, which gets its type from its context and its
+    /// body, so the expression has to be checked instead.
+    NeedsChecking,
+    Failed(MagError),
+}
+
+impl From<MagError> for InferError {
+    fn from(error: MagError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, InferError> {
     match expr {
         Expr::Unit => Ok(MagType::Unit),
         Expr::Bool(_) => Ok(MagType::Bool),
@@ -284,7 +299,8 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
                             .map(|candidate| candidate.ty.to_string())
                             .collect::<Vec<_>>()
                             .join(", ")
-                    ))),
+                    ))
+                    .into()),
                 }
             }
             _ => {
@@ -303,7 +319,7 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
                         infer_construct(env, locals, owner, name.last(), ConstructorPayload::Bare)
                     }
                     Some(DottedReference::Field(access)) => infer(env, locals, &access),
-                    None => Err(MagError::Unresolved(name.to_string())),
+                    None => Err(MagError::Unresolved(name.to_string()).into()),
                 }
             }
         },
@@ -316,7 +332,8 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
         )),
         Expr::Fields(_) => Err(MagError::Type(
             "standalone record values are unsupported; use a named type or Map".into(),
-        )),
+        )
+        .into()),
         Expr::If {
             condition,
             then_branch,
@@ -337,11 +354,11 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
             if right == MagType::Never {
                 return Ok(left);
             }
-            common_shape(env, &left, &right).map_err(|_| {
+            Ok(common_shape(env, &left, &right).map_err(|_| {
                 MagError::Type(format!(
                     "if branches must return one compatible type, got {left} and {right}"
                 ))
-            })
+            })?)
         }
         Expr::Construct {
             owner,
@@ -374,12 +391,14 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
                         [] => {
                             return Err(MagError::Type(format!(
                                 "no overload {name} matches {target}"
-                            )))
+                            ))
+                            .into())
                         }
                         _ => {
                             return Err(MagError::Type(format!(
                                 "ambiguous overload {name} for {target}"
-                            )))
+                            ))
+                            .into())
                         }
                     }
                 }
@@ -393,15 +412,17 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
         // An annotation is the binding's type. Its value is checked against
         // that type by the checking pass, which can use it as the expected type;
         // inferring the value here, without one, would reject what it accepts.
-        Expr::Annotate { target, .. } => resolve_type(env, target, &local_type_variables(locals)),
+        Expr::Annotate { target, .. } => {
+            Ok(resolve_type(env, target, &local_type_variables(locals))?)
+        }
         Expr::TypeTag(target) => {
             let vars = local_type_variables(locals);
             Ok(MagType::TypeTag(Box::new(resolve_type(
                 env, target, &vars,
             )?)))
         }
-        Expr::Function(function) => infer_fn_signature(env, locals, function),
-        Expr::Lambda(_) => Err(MagError::Type(NEEDS_CHECKING.into())),
+        Expr::Function(function) => Ok(infer_fn_signature(env, locals, function)?),
+        Expr::Lambda(_) => Err(InferError::NeedsChecking),
         Expr::Call {
             callee,
             type_args,
@@ -410,16 +431,7 @@ fn infer(env: &Env, locals: &[CheckedScope], expr: &Expr) -> Result<MagType, Mag
     }
 }
 
-/// Inference reads the types an expression states and visits no function body.
-/// The type of a lambda comes from its context and its body, so an expression
-/// that depends on one is typed by checking it instead.
-const NEEDS_CHECKING: &str = "the type of a lambda is known only once it is checked";
-
-fn needs_checking(error: &MagError) -> bool {
-    matches!(error, MagError::Type(message) if message == NEEDS_CHECKING)
-}
-
-fn infer_list(env: &Env, locals: &[CheckedScope], items: &[Expr]) -> Result<MagType, MagError> {
+fn infer_list(env: &Env, locals: &[CheckedScope], items: &[Expr]) -> Result<MagType, InferError> {
     if items.is_empty() {
         return Ok(MagType::EmptyList);
     }
@@ -496,7 +508,7 @@ fn infer_call(
     callee: &Expr,
     explicit_type_args: Option<&[TypeArgument]>,
     args: &[Expr],
-) -> Result<MagType, MagError> {
+) -> Result<MagType, InferError> {
     if let Expr::Name(name) = callee {
         let env_candidates = env.lookup_candidates(name);
         let builtin = env_candidates
@@ -542,7 +554,8 @@ fn infer_call(
             {
                 return Err(MagError::Type(format!(
                     "{name} is not a generic function and does not accept explicit type arguments"
-                )));
+                ))
+                .into());
             }
             let argument_types = args
                 .iter()
@@ -609,10 +622,8 @@ fn infer_call(
                 [] if builtin && explicit_type_args.is_none() => {
                     infer_builtin(env, name, args, |index| infer(env, locals, &args[index]))
                 }
-                [] => Err(MagError::Type(format!("no overload {name} matches call"))),
-                _ => Err(MagError::Type(format!(
-                    "ambiguous overload {name} for call"
-                ))),
+                [] => Err(MagError::Type(format!("no overload {name} matches call")).into()),
+                _ => Err(MagError::Type(format!("ambiguous overload {name} for call")).into()),
             };
         } else if builtin && explicit_type_args.is_none() {
             return infer_builtin(env, name, args, |index| infer(env, locals, &args[index]));
@@ -636,18 +647,20 @@ fn infer_call(
     if explicit_type_args.is_some() {
         return Err(MagError::Type(
             "explicit type arguments require an immediate call to a named generic function".into(),
-        ));
+        )
+        .into());
     }
     let callable = infer(env, locals, callee)?;
     let MagType::Function(params, result) = callable else {
-        return Err(MagError::Type(format!("cannot call {callable}")));
+        return Err(MagError::Type(format!("cannot call {callable}")).into());
     };
     if params.len() != args.len() {
         return Err(MagError::Type(format!(
             "call expects {} arguments, got {}",
             params.len(),
             args.len()
-        )));
+        ))
+        .into());
     }
     let argument_types = args
         .iter()
@@ -1053,7 +1066,7 @@ fn infer_construct(
     owner: ConstructionOwner,
     constructor: &str,
     arguments: ConstructorPayload<'_>,
-) -> Result<MagType, MagError> {
+) -> Result<MagType, InferError> {
     let resolved = constructor_payload(env, &owner.ty, constructor)?;
     resolved.check_spelling(arguments)?;
     let (constructor, payload_type) = (resolved.id, resolved.payload);
@@ -1070,7 +1083,7 @@ fn infer_construct(
     match arguments {
         ConstructorPayload::Named(_) | ConstructorPayload::Bare => {}
         ConstructorPayload::Positional([]) => {
-            return Err(payload_arity_error(&constructor, &payload_type, 0));
+            return Err(payload_arity_error(&constructor, &payload_type, 0).into());
         }
         ConstructorPayload::Positional([value]) => {
             unify_payload(
@@ -1083,11 +1096,7 @@ fn infer_construct(
         }
         ConstructorPayload::Positional(values) => {
             if !matches!(payload_type, MagType::Product(_)) {
-                return Err(payload_arity_error(
-                    &constructor,
-                    &payload_type,
-                    values.len(),
-                ));
+                return Err(payload_arity_error(&constructor, &payload_type, values.len()).into());
             }
             let actual = MagType::Product(
                 values
@@ -1108,7 +1117,7 @@ fn infer_match(
     locals: &[CheckedScope],
     value: &Expr,
     arms: &[crate::authored::MatchArm],
-) -> Result<MagType, MagError> {
+) -> Result<MagType, InferError> {
     let owner = infer(env, locals, value)?;
     let constructors = adt_constructors(env, &owner)?;
     let mut seen = HashSet::new();
@@ -1126,10 +1135,7 @@ fn infer_match(
         check_pattern_spelling(&declared, arm.binding.as_deref())?;
         let (constructor, payload_type) = (declared.id, declared.payload);
         if !seen.insert(constructor.clone()) {
-            return Err(MagError::Type(format!(
-                "duplicate match arm for {}",
-                arm.pattern
-            )));
+            return Err(MagError::Type(format!("duplicate match arm for {}", arm.pattern)).into());
         }
         let mut arm_locals = locals.to_vec();
         if let Some(binding) = &arm.binding {
@@ -1139,7 +1145,8 @@ fn infer_match(
             {
                 return Err(MagError::Type(format!(
                     "duplicate visible overload {binding}: {payload_type}"
-                )));
+                ))
+                .into());
             }
             arm_locals.push(Arc::new(HashMap::from([(
                 binding.clone(),
@@ -1283,12 +1290,12 @@ fn validate_equality_requirements(
 }
 
 /// The result type of a builtin call, from the types of its arguments.
-fn infer_builtin(
+fn infer_builtin<E: From<MagError>>(
     env: &Env,
     name: &str,
     args: &[Expr],
-    argument: impl Fn(usize) -> Result<MagType, MagError>,
-) -> Result<MagType, MagError> {
+    argument: impl Fn(usize) -> Result<MagType, E>,
+) -> Result<MagType, E> {
     let exact = |expected| {
         if args.len() == expected {
             Ok(())
@@ -1305,14 +1312,16 @@ fn infer_builtin(
                 return Err(MagError::Type(format!(
                     "__map_empty expects 1-2 arguments, got {}",
                     args.len()
-                )));
+                ))
+                .into());
             }
             let key = match argument(0)? {
                 MagType::TypeTag(key) => *key,
                 actual => {
                     return Err(MagError::Type(format!(
                         "__map_empty expects TypeTag keys, got {actual}"
-                    )))
+                    ))
+                    .into())
                 }
             };
             require_equality_admissible(env, &key)?;
@@ -1322,7 +1331,8 @@ fn infer_builtin(
                     actual => {
                         return Err(MagError::Type(format!(
                             "__map_empty expects TypeTag values, got {actual}"
-                        )))
+                        ))
+                        .into())
                     }
                 }
             } else {
@@ -1340,7 +1350,7 @@ fn infer_builtin(
             )?;
             let target = argument(0)?;
             let MagType::Map(key, value) = target else {
-                return Err(MagError::Type(format!("{name} expects Map, got {target}")));
+                return Err(MagError::Type(format!("{name} expects Map, got {target}")).into());
             };
             require_equality_admissible(env, &key)?;
             let actual_key = argument(1)?;
@@ -1366,9 +1376,9 @@ fn infer_builtin(
             let right = argument(1)?;
             compatible(env, &right, &left, &mut HashMap::new()).map_err(MagError::Type)?;
             let MagType::Map(key, value) = left else {
-                return Err(MagError::Type(format!(
-                    "__map_union_left expects Map, got {left}"
-                )));
+                return Err(
+                    MagError::Type(format!("__map_union_left expects Map, got {left}")).into(),
+                );
             };
             require_equality_admissible(env, &key)?;
             Ok(MagType::Map(key, value))
@@ -1380,9 +1390,9 @@ fn infer_builtin(
                     require_equality_admissible(env, &key)?;
                     Ok(MagType::Int)
                 }
-                actual => Err(MagError::Type(format!(
-                    "__map_count expects Map, got {actual}"
-                ))),
+                actual => {
+                    Err(MagError::Type(format!("__map_count expects Map, got {actual}")).into())
+                }
             }
         }
         "__set_empty" => {
@@ -1392,7 +1402,8 @@ fn infer_builtin(
                 actual => {
                     return Err(MagError::Type(format!(
                         "__set_empty expects TypeTag, got {actual}"
-                    )))
+                    ))
+                    .into())
                 }
             };
             require_equality_admissible(env, &item)?;
@@ -1402,7 +1413,7 @@ fn infer_builtin(
             exact(2)?;
             let target = argument(0)?;
             let MagType::Set(item) = target else {
-                return Err(MagError::Type(format!("{name} expects Set, got {target}")));
+                return Err(MagError::Type(format!("{name} expects Set, got {target}")).into());
             };
             require_equality_admissible(env, &item)?;
             let actual = argument(1)?;
@@ -1420,18 +1431,16 @@ fn infer_builtin(
                     require_equality_admissible(env, &item)?;
                     Ok(MagType::Int)
                 }
-                actual => Err(MagError::Type(format!(
-                    "__set_count expects Set, got {actual}"
-                ))),
+                actual => {
+                    Err(MagError::Type(format!("__set_count expects Set, got {actual}")).into())
+                }
             }
         }
         "get" => {
             exact(2)?;
             let target = argument(0)?;
             if matches!(target, MagType::HostInputs | MagType::Map(_, _)) {
-                return Err(MagError::Type(format!(
-                    "get expects a record, got {target}"
-                )));
+                return Err(MagError::Type(format!("get expects a record, got {target}")).into());
             }
             let key_type = argument(1)?;
             compatible(env, &key_type, &MagType::String, &mut HashMap::new())
@@ -1440,14 +1449,14 @@ fn infer_builtin(
                 Expr::Str(s) => Some(s.as_str()),
                 _ => None,
             };
-            field_type(env, &target, key)
-                .ok_or_else(|| MagError::Type(format!("cannot get {:?} from {target}", key)))
+            Ok(field_type(env, &target, key)
+                .ok_or_else(|| MagError::Type(format!("cannot get {:?} from {target}", key)))?)
         }
         "assoc" => {
             exact(3)?;
             let target = argument(0)?;
             if matches!(target, MagType::Map(_, _)) {
-                return Err(MagError::Type("assoc expects a record".into()));
+                return Err(MagError::Type("assoc expects a record".into()).into());
             }
             let key_type = argument(1)?;
             compatible(env, &key_type, &MagType::String, &mut HashMap::new())
@@ -1470,9 +1479,7 @@ fn infer_builtin(
             {
                 Ok(MagType::Int)
             } else {
-                Err(MagError::Type(format!(
-                    "count expects a collection, got {actual}"
-                )))
+                Err(MagError::Type(format!("count expects a collection, got {actual}")).into())
             }
         }
         "=" => {
@@ -1510,9 +1517,9 @@ fn infer_builtin(
             compatible(env, &key, &MagType::String, &mut HashMap::new()).map_err(MagError::Type)?;
             match argument(1)? {
                 MagType::TypeTag(expected) => Ok(*expected),
-                actual => Err(MagError::Type(format!(
-                    "host_input expects TypeTag, got {actual}"
-                ))),
+                actual => {
+                    Err(MagError::Type(format!("host_input expects TypeTag, got {actual}")).into())
+                }
             }
         }
         "type_evidence" => {
@@ -1521,16 +1528,17 @@ fn infer_builtin(
                 MagType::TypeTag(_) => Ok(MagType::TypeDescriptor),
                 actual => Err(MagError::Type(format!(
                     "type_evidence expects TypeTag, got {actual}"
-                ))),
+                ))
+                .into()),
             }
         }
         "type_schema" => {
             exact(1)?;
             match argument(0)? {
                 MagType::TypeTag(_) => Ok(MagType::TypeSchema),
-                actual => Err(MagError::Type(format!(
-                    "type_schema expects TypeTag, got {actual}"
-                ))),
+                actual => {
+                    Err(MagError::Type(format!("type_schema expects TypeTag, got {actual}")).into())
+                }
             }
         }
         "type_constructor" => {
@@ -1620,7 +1628,8 @@ fn infer_builtin(
                 _ => {
                     return Err(MagError::Type(
                         "value_type_id expects TypeTag or TypeDescriptor evidence".into(),
-                    ))
+                    )
+                    .into())
                 }
             }
             Ok(MagType::SemanticTypeId)
@@ -1661,7 +1670,8 @@ fn infer_builtin(
                 MagType::Function(_, _) => Ok(MagType::String),
                 actual => Err(MagError::Type(format!(
                     "function_name expects a function, got {actual}"
-                ))),
+                ))
+                .into()),
             }
         }
         "conforms" => {
@@ -1786,7 +1796,8 @@ fn infer_builtin(
                 return Err(MagError::Type(format!(
                     "read expects 1-2 arguments, got {}",
                     args.len()
-                )));
+                ))
+                .into());
             }
             let path = argument(0)?;
             compatible(env, &path, &MagType::String, &mut HashMap::new())
@@ -1837,9 +1848,9 @@ fn infer_builtin(
             compatible(env, &index, &MagType::Int, &mut HashMap::new()).map_err(MagError::Type)?;
             match collection {
                 MagType::List(_) => Ok(collection),
-                actual => Err(MagError::Type(format!(
-                    "remove_at expects List, got {actual}"
-                ))),
+                actual => {
+                    Err(MagError::Type(format!("remove_at expects List, got {actual}")).into())
+                }
             }
         }
         "keys" => {
@@ -1850,16 +1861,14 @@ fn infer_builtin(
             if named_field_types(env, &actual).is_some() || actual == MagType::JsonValue {
                 Ok(MagType::List(Box::new(MagType::String)))
             } else {
-                Err(MagError::Type(format!(
-                    "keys expects a named value, got {actual}"
-                )))
+                Err(MagError::Type(format!("keys expects a named value, got {actual}")).into())
             }
         }
         "first" => {
             exact(1)?;
             match argument(0)? {
                 MagType::List(item) => Ok(*item),
-                actual => Err(MagError::Type(format!("first expects List, got {actual}"))),
+                actual => Err(MagError::Type(format!("first expects List, got {actual}")).into()),
             }
         }
         "map" | "filter" | "flat_map" | "sort_by" | "group_by" => {
@@ -1868,16 +1877,14 @@ fn infer_builtin(
             let collection = argument(1)?;
             let item = match collection {
                 MagType::List(t) => *t,
-                _ => return Err(MagError::Type(format!("{name} expects List"))),
+                _ => return Err(MagError::Type(format!("{name} expects List")).into()),
             };
             let (params, result) = match fun {
                 MagType::Function(p, r) => (p, r),
-                _ => return Err(MagError::Type(format!("{name} expects function"))),
+                _ => return Err(MagError::Type(format!("{name} expects function")).into()),
             };
             if params.len() != 1 {
-                return Err(MagError::Type(format!(
-                    "{name} callback expects 1 parameter"
-                )));
+                return Err(MagError::Type(format!("{name} callback expects 1 parameter")).into());
             }
             compatible(env, &item, &params[0], &mut HashMap::new()).map_err(MagError::Type)?;
             if name == "filter" {
@@ -1900,7 +1907,8 @@ fn infer_builtin(
                     MagType::List(_) => Ok(*result),
                     actual => Err(MagError::Type(format!(
                         "flat_map callback must return List, got {actual}"
-                    ))),
+                    ))
+                    .into()),
                 }
             } else {
                 Ok(MagType::List(result))
@@ -1912,16 +1920,16 @@ fn infer_builtin(
             let collection = argument(1)?;
             let item = match collection {
                 MagType::List(t) => *t,
-                _ => return Err(MagError::Type("indexed_map expects List".into())),
+                _ => return Err(MagError::Type("indexed_map expects List".into()).into()),
             };
             let (params, result) = match fun {
                 MagType::Function(p, r) => (p, r),
-                _ => return Err(MagError::Type("indexed_map expects function".into())),
+                _ => return Err(MagError::Type("indexed_map expects function".into()).into()),
             };
             if params.len() != 2 {
-                return Err(MagError::Type(
-                    "indexed_map callback expects 2 parameters".into(),
-                ));
+                return Err(
+                    MagError::Type("indexed_map callback expects 2 parameters".into()).into(),
+                );
             }
             compatible(env, &MagType::Int, &params[0], &mut HashMap::new())
                 .map_err(MagError::Type)?;
@@ -1935,21 +1943,21 @@ fn infer_builtin(
             let collection = argument(2)?;
             let item = match collection {
                 MagType::List(t) => *t,
-                _ => return Err(MagError::Type("fold expects List".into())),
+                _ => return Err(MagError::Type("fold expects List".into()).into()),
             };
             let (params, result) = match fun {
                 MagType::Function(p, r) => (p, r),
-                _ => return Err(MagError::Type("fold expects function".into())),
+                _ => return Err(MagError::Type("fold expects function".into()).into()),
             };
             if params.len() != 2 {
-                return Err(MagError::Type("fold callback expects 2 parameters".into()));
+                return Err(MagError::Type("fold callback expects 2 parameters".into()).into());
             }
             compatible(env, &init, &params[0], &mut HashMap::new()).map_err(MagError::Type)?;
             compatible(env, &item, &params[1], &mut HashMap::new()).map_err(MagError::Type)?;
             compatible(env, &result, &params[0], &mut HashMap::new()).map_err(MagError::Type)?;
             Ok(*result)
         }
-        _ => Err(MagError::Type(format!("no type rule for builtin {name}"))),
+        _ => Err(MagError::Type(format!("no type rule for builtin {name}")).into()),
     }
 }
 
@@ -2621,13 +2629,15 @@ fn compile_block_in(
                     insert_strict_candidate(env, outer, &mut current, name, initializer, id, ty)?;
                     progressed = true;
                 }
-                Err(MagError::Unresolved(symbol)) if declared_names.contains(symbol.as_str()) => {
-                    next.push((name, initializer, id));
-                }
-                Err(error) if needs_checking(&error) => {
+                Err(InferError::NeedsChecking) => {
                     lambda_dependent.push((name, initializer, id));
                 }
-                Err(error) => return Err(error),
+                Err(InferError::Failed(MagError::Unresolved(symbol)))
+                    if declared_names.contains(symbol.as_str()) =>
+                {
+                    next.push((name, initializer, id));
+                }
+                Err(InferError::Failed(error)) => return Err(error),
             }
         }
         if !progressed {
