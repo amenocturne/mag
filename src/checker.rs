@@ -4823,16 +4823,23 @@ impl CallSite<'_> {
     }
 
     /// Whether an argument that waits for more type arguments can fit at all. One
-    /// whose type is known may be of another type than its parameter whatever
-    /// the type arguments are: `1` is no `List<A>`.
+    /// that has a type without them may be of another type than its parameter
+    /// whatever they are: `1` is no `List<A>`. `types` keeps what the candidates
+    /// of a call have asked for.
     fn may_fit_later(
         &self,
-        failure: &CallArgumentFailure,
+        index: usize,
         substitution: &HashMap<String, MagType>,
+        types: &mut HashMap<usize, Option<MagType>>,
     ) -> bool {
-        let (env, _) = self.context;
-        let parameter = substitute_fully(&self.params[failure.index], substitution);
-        failure.actual.as_ref().is_none_or(|actual| {
+        let (env, scopes) = self.context;
+        let parameter = substitute_fully(&self.params[index], substitution);
+        let actual = types.entry(index).or_insert_with(|| {
+            compile_expr(env, scopes, &self.expressions[index], None)
+                .ok()
+                .map(|argument| argument.ty)
+        });
+        actual.as_ref().is_none_or(|actual| {
             compatible_with_bindable(
                 env,
                 actual,
@@ -4980,7 +4987,7 @@ struct CallAttempt<'a> {
 
 impl CallAttempt<'_> {
     /// Whether everything known before the lambdas are checked fits.
-    fn may_match(&self) -> bool {
+    fn may_match(&self, types: &mut HashMap<usize, Option<MagType>>) -> bool {
         let Some(call) = &self.started else {
             return false;
         };
@@ -4990,7 +4997,7 @@ impl CallAttempt<'_> {
             && call
                 .waiting
                 .iter()
-                .all(|(_, _, failure)| self.site.may_fit_later(failure, &substitution))
+                .all(|(index, _, _)| self.site.may_fit_later(*index, &substitution, types))
             && arguments
                 .filter_map(|(expression, parameter)| {
                     let lambda = resulting_lambda(expression)?;
@@ -5018,24 +5025,24 @@ fn choose_before_lambdas(
     };
     let is_generic =
         |attempt: &CallAttempt<'_>| !attempt.origin.candidate.generic_binders.is_empty();
-    let fitting = attempts
+    let mut types = HashMap::new();
+    let fits = attempts
         .iter()
-        .filter(|attempt| attempt.may_match())
+        .map(|attempt| attempt.may_match(&mut types))
         .collect::<Vec<_>>();
-    if fitting.len() < 2 {
+    let fitting = || {
+        let attempts = attempts.iter().zip(&fits);
+        attempts.filter_map(|(attempt, fits)| fits.then_some(attempt))
+    };
+    if fitting().count() < 2 {
         return Ok(());
     }
-    if fitting
-        .iter()
-        .filter(|attempt| !is_generic(attempt))
-        .count()
-        == 1
-    {
-        attempts.retain(|attempt| !(is_generic(attempt) && attempt.may_match()));
+    if fitting().filter(|attempt| !is_generic(attempt)).count() == 1 {
+        let mut fits = fits.into_iter();
+        attempts.retain(|attempt| !(fits.next().unwrap_or(false) && is_generic(attempt)));
         return Ok(());
     }
-    let signatures = fitting
-        .iter()
+    let signatures = fitting()
         .map(|attempt| written_type(&attempt.origin.candidate.ty))
         .collect::<Vec<_>>();
     let unknown = vec!["_".to_owned(); lambda.params.len()];

@@ -2996,12 +2996,15 @@ type Box<T> {value: T}
 type Bag<T> {values: List<T>}
 let over<A, B>: fn(fn(A) -> B, Box<A>) -> B = |f, box| => f(box.value)
 let over<A, B>: fn(fn(A) -> B, Bag<A>) -> List<B> = |f, bag| => map(f, bag.values)
+let each<A, B>: fn(Box<A>, fn(A) -> B) -> Box<B> = |box, f| => Box<B> {value: f(box.value)}
+let each<A, B>: fn(List<A>, fn(A) -> B) -> List<B> = |values, f| => map(f, values)
 let bind<A, B>: fn(A, fn(A) -> B) -> B = |value, f| => f(value)
 let bind<A, B>: fn(List<A>, fn(A) -> List<B>) -> List<B> = |values, f| => flat_map(f, values)
 artifact {
   box: over(|n| => str(n), Box<Int> {value: 1}),
   bag: over(|n| => str(n), Bag<Int> {values: [1, 2]}),
   bind: bind(1, |n| => str(n)),
+  chain: each(each([1, 2], |n| => int_mul(n, 2)), |n| => str(n)),
 }
         "#,
         &root,
@@ -3009,7 +3012,7 @@ artifact {
     .unwrap();
     assert_eq!(
         artifact,
-        json!({"box": "1", "bag": ["1", "2"], "bind": "1"})
+        json!({"box": "1", "bag": ["1", "2"], "bind": "1", "chain": ["2", "4"]})
     );
 }
 
