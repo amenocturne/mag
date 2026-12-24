@@ -155,7 +155,7 @@ fn entry_source<'a>(chapter: &str, source: &'a str) -> Option<std::borrow::Cow<'
             "let numbers = [1, 2, 3]" => "artifact((joined, size, head, shortened))",
             line if line.starts_with("let rendered = map(")
                 || line.starts_with("type IndexedValue ")
-                || line.starts_with("let copied = fold(") =>
+                || line.starts_with("let copied: ") =>
             {
                 return None
             }
@@ -184,7 +184,15 @@ fn entry_source<'a>(chapter: &str, source: &'a str) -> Option<std::borrow::Cow<'
         {
             return None
         }
-        ("04. Functions and Composition.md", line) if line.starts_with("(|value|") => return None,
+        ("04. Functions and Composition.md", "let numbers = [1, 2, 3]") => {
+            "artifact((labels, doubled))"
+        }
+        ("04. Functions and Composition.md", line) if line.starts_with("type Rule {") => {
+            "artifact((rule.name, scaled(2)(3)))"
+        }
+        ("04. Functions and Composition.md", line) if line.starts_with("let shout = ") => {
+            "artifact(shout(\"hello\"))"
+        }
         ("04. Functions and Composition.md", line)
             if line.starts_with("type Label {") || line.starts_with("type Entry<") =>
         {
