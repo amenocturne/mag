@@ -532,8 +532,20 @@ impl Env {
             .collect()
     }
 
-    /// What a name means in the innermost scope that declares it. A type gives way to
-    /// other values, and functions to the only value that is no function.
+    /// What a type parameter stands for in the innermost call that has it.
+    pub fn type_argument(&self, name: &str) -> Option<MagType> {
+        let state = self.state();
+        self.scopes.iter().rev().find_map(|scope| {
+            let values = state.frames.get(scope)?.ready_values(name)?;
+            values.into_iter().find_map(|value| match value {
+                Value::Type(ty) => Some(ty.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    /// The value of a name in the innermost scope that declares it. Functions give way to
+    /// the only value that is no function.
     pub fn lookup(&self, name: &str) -> Result<Value, MagError> {
         let state = self.state();
         let mut candidates = self
@@ -542,12 +554,7 @@ impl Env {
             .rev()
             .find_map(|scope| state.frames.get(scope)?.ready_values(name))
             .ok_or_else(|| MagError::Unresolved(name.into()))?;
-        if candidates
-            .iter()
-            .any(|value| !matches!(value, Value::Type(_)))
-        {
-            candidates.retain(|value| !matches!(value, Value::Type(_)));
-        }
+        candidates.retain(|value| !value.is_type());
         crate::checker::prefer_only(&mut candidates, |value| {
             !matches!(value, Value::Fn(_) | Value::BuiltinFn(_))
         });

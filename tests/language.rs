@@ -3458,3 +3458,63 @@ artifact {
         "{error}"
     );
 }
+
+#[test]
+fn the_name_of_a_type_is_no_value() {
+    let root = workspace("type-is-no-value");
+    let declarations = "type Foo {x: Int}\ntype Pick = One | Two\n";
+    for (program, name) in [
+        ("artifact {result: int_gt(Int, 1)}", "Int"),
+        ("artifact {result: str(Int)}", "Int"),
+        ("artifact {result: [Int, String]}", "Int"),
+        ("let copy = Foo\nartifact {result: 1}", "Foo"),
+        ("let copy: Foo = Foo\nartifact {result: 1}", "Foo"),
+        ("let copy = Foo {x: Int}\nartifact {result: 1}", "Int"),
+        (
+            "let of_foo: fn(Foo) -> Int = |foo| => foo.x\nartifact {result: of_foo(Foo)}",
+            "Foo",
+        ),
+        (
+            "let either = if true then 1 else Int\nartifact {result: 1}",
+            "Int",
+        ),
+        ("artifact {result: map(|x| => Pick, [1])}", "Pick"),
+        ("artifact {result: type_evidence(Foo)}", "Foo"),
+        ("artifact {result: Map}", "Map"),
+        ("artifact {result: Foo(1)}", "Foo"),
+        (
+            "let same<T>: fn(T) -> T = |x| => T\nartifact {result: same(1)}",
+            "T",
+        ),
+    ] {
+        let error = compile(&format!("{declarations}{program}"), &root).unwrap_err();
+        let expected = format!("{name} is a type, but a value is expected here");
+        assert!(error.to_string().contains(&expected), "{program}: {error}");
+    }
+}
+
+#[test]
+fn a_value_and_a_type_of_one_name_do_not_meet() {
+    let root = workspace("value-beside-type");
+    for (program, expected) in [
+        ("type Foo {x: Int}\nlet copy = Foo\nlet Foo = 5\nartifact {result: copy}", json!(5)),
+        ("type Foo {x: Int}\nlet Foo: Foo = Foo {x: 1}\nartifact {result: Foo.x}", json!(1)),
+        ("let Int = 5\nlet next: Int = Int\nartifact {result: next}", json!(5)),
+        // The parameter `T` has the type `T`, whose name the body still means.
+        (
+            "let tag<T>: fn(T) -> TypeTag<T> = |T| => type_tag<T>()\nlet same = descriptor_accepts(type_evidence(tag(1)), type_evidence(type_tag<Int>()))\nartifact {result: same}",
+            json!(true),
+        ),
+    ] {
+        assert_eq!(compile(program, &root).unwrap()["result"], expected, "{program}");
+    }
+    for program in [
+        "let Foo = 5\nlet x: Foo = 1\nartifact {result: x}",
+        "let Foo = 5\nlet x: List<Foo> = []\nartifact {result: x}",
+        "let Foo = 5\nlet x: Foo<Int> = 1\nartifact {result: x}",
+        "let Foo = 5\nlet x = type_tag<Foo>()\nartifact {result: 1}",
+    ] {
+        let error = compile(program, &root).unwrap_err().to_string();
+        assert_eq!(error, "type error: Foo is not a type", "{program}");
+    }
+}

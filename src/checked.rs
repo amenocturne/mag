@@ -286,6 +286,12 @@ impl Value {
             _ => None,
         }
     }
+
+    /// Whether this is what a name of a type stands for. No expression has such a value.
+    pub fn is_type(&self) -> bool {
+        matches!(self, Self::Type(_) | Self::TypeDecl(_))
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Unit => "unit",

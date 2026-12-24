@@ -74,14 +74,17 @@ pub(crate) fn resolve_type(
             constructor,
             arguments,
         } => {
-            let declaration = match env.lookup(constructor)? {
-                Value::TypeDecl(declaration) => declaration,
-                _ => {
-                    return Err(MagError::Type(format!(
-                        "{constructor} is not a declared type"
-                    )))
+            let candidates = env.lookup_candidates(constructor);
+            let declaration = candidates.iter().find_map(|value| match value {
+                Value::TypeDecl(declaration) => Some(declaration),
+                _ => None,
+            });
+            let declaration = declaration.ok_or_else(|| {
+                if candidates.is_empty() {
+                    return MagError::Unresolved(constructor.to_string());
                 }
-            };
+                MagError::Type(format!("{constructor} is not a declared type"))
+            })?;
             if declaration.params.len() != arguments.len() {
                 return Err(MagError::Type(format!(
                     "{} expects {} type arguments, got {}",

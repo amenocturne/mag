@@ -73,7 +73,7 @@ pub(super) fn infer_name(
     }
     let names_value = |path: &str| {
         !local_candidates(locals, path).is_empty()
-            || env.lookup_candidates(path).iter().any(is_no_type)
+            || !env.lookup_candidates(path).iter().all(Value::is_type)
     };
     match dotted_reference(env, &mentioned_type_variables(locals), name, names_value) {
         Some(DottedReference::Constructor(owner)) => {
@@ -85,13 +85,21 @@ pub(super) fn infer_name(
                 .iter()
                 .try_fold(ty, |ty, field| record_field(env, &ty, field, None))?)
         }
-        None => Err(MagError::Unresolved(name.to_string()).into()),
+        None => Err(InferError::Unbound {
+            name: name.to_string(),
+            error: no_value(env, locals, name),
+        }),
     }
 }
 
-/// Whether a value is not the declaration of a type.
-pub(super) fn is_no_type(value: &Value) -> bool {
-    !matches!(value, Value::Type(_) | Value::TypeDecl(_))
+/// The error for a name that no value has.
+fn no_value(env: &Env, scopes: &[CheckedScope], name: &str) -> MagError {
+    if visible_type_variables(scopes).contains(name)
+        || env.lookup_candidates(name).iter().any(Value::is_type)
+    {
+        return MagError::Type(format!("{name} is a type, but a value is expected here"));
+    }
+    MagError::Unresolved(name.into())
 }
 
 /// Of the values of one name, an ascription takes the one that fits its type.
@@ -159,13 +167,6 @@ pub(super) fn dotted_reference<'a>(
             fields: &segments[split..],
         })
     })
-}
-
-/// Whether a visible candidate is a value rather than a type declaration. An
-/// inline record payload is declared as a type named like its constructor.
-pub(super) fn is_value_candidate(env: &Env, candidate: &CheckedCandidate) -> bool {
-    env.ready_binding(candidate.id)
-        .map_or(true, |value| is_no_type(&value))
 }
 
 /// One of the bindings that a name can mean.
@@ -268,6 +269,8 @@ pub(super) fn insert_checked_candidate(
     Ok(())
 }
 
+/// The values of a name outside of the block that is being checked. A type has the name
+/// too, but it is no value and its binding has no type.
 fn env_candidates(env: &Env, name: &str) -> Vec<CheckedCandidate> {
     env.lookup_candidate_ids(name)
         .into_iter()
@@ -373,7 +376,7 @@ pub(super) fn compile_symbol(
             ty.clone(),
             CheckedExprKind::BindingRef(candidate.id),
         )),
-        [] if candidates.is_empty() => Err(MagError::Unresolved(name.into())),
+        [] if candidates.is_empty() => Err(no_value(env, scopes, name)),
         [] => Err(MagError::Type(format!(
             "no overload {name} matches {}",
             expected

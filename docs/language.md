@@ -74,6 +74,9 @@ Artifact serialization is deterministic but does not make collection order obser
 
 ## Checked type evidence
 
+The name of a type is not a value, so `str(Int)` is a type error, and a
+value may have the name of a type.
+
 `type_tag<T>()` produces a checked `TypeTag<T>` witness. `type_evidence(tag)`
 returns its opaque `TypeDescriptor`, `type_id(descriptor)` its semantic identity,
 and `type_schema(tag)` its validation schema. These low-level APIs retain their

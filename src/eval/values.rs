@@ -14,8 +14,6 @@ pub(super) fn value_string(v: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Float(n) => n.to_string(),
         Value::Bool(n) => n.to_string(),
-        Value::Type(t) => t.to_string(),
-        Value::TypeDecl(d) => d.name.clone(),
         Value::TypeTag(t) => t.to_mag_type().to_string(),
         _ => format!("<{:?}>", v.type_name()),
     }

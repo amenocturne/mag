@@ -336,10 +336,7 @@ fn runtime_type_outside(env: &Env, ty: &MagType, own: &[String]) -> MagType {
         if own.iter().any(|parameter| parameter == name) {
             return None;
         }
-        match env.lookup(name) {
-            Ok(Value::Type(ty)) => Some(ty),
-            _ => None,
-        }
+        env.type_argument(name)
     })
 }
 

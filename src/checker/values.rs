@@ -29,8 +29,6 @@ pub(crate) fn value_type(value: &Value) -> Option<MagType> {
             f.param_types.clone(),
             Box::new(f.return_type.clone()),
         )),
-        Value::Type(t) => Some(t.clone()),
-        Value::TypeDecl(d) => Some(MagType::Named(d.name.clone(), vec![])),
         Value::TypeTag(ty) => Some(MagType::TypeTag(Box::new(ty.to_mag_type()))),
         Value::TypeDescriptor(_) => Some(MagType::TypeDescriptor),
         Value::TypeSchema(_) => Some(MagType::TypeSchema),
@@ -41,7 +39,7 @@ pub(crate) fn value_type(value: &Value) -> Option<MagType> {
         Value::Artifact(_) => Some(MagType::Artifact),
         Value::Adt { owner, .. } => Some(owner.clone()),
         Value::Typed(_, ty) => Some(ty.clone()),
-        Value::BuiltinFn(_) => None,
+        Value::BuiltinFn(_) | Value::Type(_) | Value::TypeDecl(_) => None,
     }
 }
 
@@ -50,9 +48,6 @@ pub(crate) fn canonical_value_type(value: &Value) -> Option<String> {
         if matches!(function.as_ref(), Value::Fn(_)) {
             return canonical_value_type(function);
         }
-    }
-    if let Value::Type(ty) = value {
-        return Some(format!("Type<{ty}>"));
     }
     if let Value::Fn(function) = value {
         let substitutions = function

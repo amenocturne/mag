@@ -13,9 +13,8 @@ use crate::types::{ConcreteType, MagType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// Runs a builtin on evaluated arguments. The checker has made sure of their number,
-/// and of their types except for one thing: it takes the name of a type for a value
-/// of that type, as in `strip_margin(String)`.
+/// Runs a builtin on evaluated arguments. The checker has made sure of their number
+/// and types.
 pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, MagError> {
     env.profile_counters(|counters| profile_builtin(counters, name, args));
     let get = |entries: &[(Value, Value)], key: &Value| {

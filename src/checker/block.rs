@@ -198,10 +198,13 @@ fn infer_binding_types(
                     progressed = true;
                 }
                 Err(InferError::NeedsChecking) => lambda_dependent.push(item),
-                Err(InferError::Failed(MagError::Unresolved(symbol))) if is_peer(&symbol) => {
-                    next.push(item);
+                Err(InferError::Unbound { name, .. }) if is_peer(&name) => next.push(item),
+                Err(InferError::Failed(MagError::Unresolved(name))) if is_peer(&name) => {
+                    return Err(MagError::Type(format!("{name} is not a type")));
                 }
-                Err(InferError::Failed(error)) => return Err(error),
+                Err(InferError::Unbound { error, .. } | InferError::Failed(error)) => {
+                    return Err(error)
+                }
             }
         }
         pending = next;

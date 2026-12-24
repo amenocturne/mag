@@ -48,8 +48,7 @@ use function::{compile_function, compile_lambda, function_signature};
 use lists::{compile_tuple, compile_vector, infer_list};
 use names::{
     all_candidates, check_ascribed_overload, compile_symbol, dotted_reference, infer_name,
-    is_value_candidate, mentioned_type_variables, visible_type_variables, CheckedScope,
-    DottedReference,
+    mentioned_type_variables, visible_type_variables, CheckedScope, DottedReference,
 };
 pub(crate) use names::{ambiguous_overload, prefer_only};
 pub(crate) use records::named_field_types;
@@ -68,6 +67,11 @@ enum InferError {
     /// body, or on the type arguments of a use of a generic function that nothing
     /// states, so the expression has to be checked instead.
     NeedsChecking,
+    /// No value has this name yet. A binding of the same block may still get it.
+    Unbound {
+        name: String,
+        error: MagError,
+    },
     Failed(MagError),
 }
 
@@ -187,11 +191,7 @@ fn compile_expr(
         Expr::Float(value) => checked(MagType::Float, CheckedExprKind::Float(*value)),
         Expr::Str(value) => checked(MagType::String, CheckedExprKind::Str(value.clone())),
         Expr::Name(name) => {
-            let names_value = |path: &str| {
-                all_candidates(env, scopes, path)
-                    .iter()
-                    .any(|candidate| is_value_candidate(env, candidate))
-            };
+            let names_value = |path: &str| !all_candidates(env, scopes, path).is_empty();
             match dotted_reference(env, &visible_type_variables(scopes), name, names_value) {
                 Some(DottedReference::Constructor(owner)) => compile_construct(
                     env,

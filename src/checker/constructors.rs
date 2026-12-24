@@ -123,9 +123,7 @@ fn resolve_construction_owner(
     if let Type::Name(name) = authored {
         if !vars.contains(name.as_str()) {
             let candidates = env.lookup_candidates(name);
-            let mut types = candidates
-                .iter()
-                .filter(|value| matches!(value, Value::Type(_) | Value::TypeDecl(_)));
+            let mut types = candidates.iter().filter(|value| value.is_type());
             if let (Some(Value::TypeDecl(declaration)), None) = (types.next(), types.next()) {
                 if !declaration.params.is_empty() {
                     let open = declaration

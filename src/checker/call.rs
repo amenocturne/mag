@@ -10,8 +10,8 @@ use super::constructors::{
 use super::equality::validate_equality_requirements;
 use super::function::compile_lambda_call;
 use super::names::{
-    all_candidates, is_function, is_no_type, is_value_candidate, local_candidates,
-    mentioned_type_variables, prefer_only, visible_type_variables, CheckedScope,
+    all_candidates, is_function, local_candidates, mentioned_type_variables, prefer_only,
+    visible_type_variables, CheckedScope,
 };
 use super::overload::compile_overloaded_call;
 use super::resolve::resolve_type;
@@ -152,8 +152,8 @@ pub(super) fn infer_call(
         if is_builtin {
             return builtin();
         }
-        let names_value =
-            !local_candidates(locals, name).is_empty() || env_candidates.iter().any(is_no_type);
+        let names_value = !local_candidates(locals, name).is_empty()
+            || !env_candidates.iter().all(Value::is_type);
         if explicit_type_args.is_none() && !names_value {
             if let Some(owner) = constructor_owner(env, &mentioned_type_variables(locals), name) {
                 let arguments = WrittenArguments::Positional(args);
@@ -292,10 +292,7 @@ pub(super) fn compile_call(
         let candidates = all_candidates(env, scopes, name);
         // A constructor is not a module-scope symbol, so a dotted path that
         // names no value is looked up in the scope of its owner type.
-        let names_value = candidates
-            .iter()
-            .any(|candidate| is_value_candidate(env, candidate));
-        if !names_value && explicit_type_args.is_none() {
+        if candidates.is_empty() && explicit_type_args.is_none() {
             if let Some(owner) = constructor_owner(env, &visible_type_variables(scopes), name) {
                 return compile_construct(
                     env,

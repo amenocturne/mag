@@ -18,6 +18,8 @@ impl MemoArg {
         if matches!(
             value,
             Value::Artifact(_)
+                | Value::Type(_)
+                | Value::TypeDecl(_)
                 | Value::TypeDescriptor(_)
                 | Value::TypeSchema(_)
                 | Value::SemanticTypeId(_)
@@ -47,9 +49,7 @@ impl PartialEq for MemoArg {
             (Value::Fields(left), Value::Fields(right)) => Arc::ptr_eq(left, right),
             (Value::Map(left), Value::Map(right)) => Arc::ptr_eq(left, right),
             (Value::Fn(left), Value::Fn(right)) => Arc::ptr_eq(left, right),
-            (Value::Type(left), Value::Type(right)) => left == right,
             (Value::TypeTag(left), Value::TypeTag(right)) => left == right,
-            (Value::TypeDecl(left), Value::TypeDecl(right)) => left == right,
             (
                 Value::Adt {
                     owner: left_owner,
@@ -91,9 +91,7 @@ impl Hash for MemoArg {
             Value::Fields(value) => Arc::as_ptr(value).hash(state),
             Value::Map(value) => Arc::as_ptr(value).hash(state),
             Value::Fn(value) => Arc::as_ptr(value).hash(state),
-            Value::Type(value) => value.hash(state),
             Value::TypeTag(value) => value.hash(state),
-            Value::TypeDecl(value) => value.hash(state),
             Value::Adt {
                 owner,
                 constructor,
@@ -108,6 +106,8 @@ impl Hash for MemoArg {
                 ty.hash(state);
             }
             Value::Artifact(_)
+            | Value::Type(_)
+            | Value::TypeDecl(_)
             | Value::TypeDescriptor(_)
             | Value::TypeSchema(_)
             | Value::SemanticTypeId(_)
