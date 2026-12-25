@@ -141,6 +141,19 @@ pub(super) fn validate_equality_requirements(
     Ok(())
 }
 
+/// Whether an expression has a function in it whose type parameters must support
+/// equality. Most have none, and then there is nothing to check.
+fn requires_equality(env: &Env, expression: &CheckedExpr) -> bool {
+    match &expression.kind {
+        CheckedExprKind::BindingRef(id) => return !binding_requirements(env, *id).is_empty(),
+        CheckedExprKind::Function(function) if !function.equality_params.is_empty() => return true,
+        _ => {}
+    }
+    let mut requires = false;
+    expression.for_each_part(&mut |part| requires = requires || requires_equality(env, part));
+    requires
+}
+
 // A function's constraints must survive value transport (records, conditionals,
 // returned callbacks), not only a direct call through its original name.
 pub(super) fn check_equality_specialization(
@@ -149,18 +162,7 @@ pub(super) fn check_equality_specialization(
     expected: &MagType,
     outer: &HashMap<String, MagType>,
 ) -> Result<(), MagError> {
-    // Most expressions are of these kinds, and ask for nothing.
-    let asks_nothing = match &expression.kind {
-        CheckedExprKind::BindingRef(id) => binding_requirements(env, *id).is_empty(),
-        CheckedExprKind::Unit
-        | CheckedExprKind::Str(_)
-        | CheckedExprKind::Int(_)
-        | CheckedExprKind::Float(_)
-        | CheckedExprKind::Bool(_)
-        | CheckedExprKind::TypeTag(_) => true,
-        _ => false,
-    };
-    if asks_nothing {
+    if !requires_equality(env, expression) {
         return Ok(());
     }
     let mut substitutions = outer.clone();
@@ -249,12 +251,7 @@ pub(super) fn check_equality_specialization(
                 check_equality_specialization(env, &arm.body, &resolved, &substitutions)?;
             }
         }
-        CheckedExprKind::Unit
-        | CheckedExprKind::Str(_)
-        | CheckedExprKind::Int(_)
-        | CheckedExprKind::Float(_)
-        | CheckedExprKind::Bool(_)
-        | CheckedExprKind::TypeTag(_) => {}
+        _ => {}
     }
     Ok(())
 }
