@@ -39,7 +39,7 @@ pub enum CheckedExprKind {
     },
     Construct {
         owner: MagType,
-        constructor: ConstructorDeclarationId,
+        constructor: Arc<ConstructorDeclarationId>,
         payload: Box<CheckedExpr>,
     },
     Match {
@@ -271,11 +271,11 @@ pub enum Value {
     HostInputs(Arc<serde_json::Value>),
     Artifact(Arc<serde_json::Value>),
     Adt {
-        owner: MagType,
-        constructor: ConstructorDeclarationId,
+        owner: Arc<MagType>,
+        constructor: Arc<ConstructorDeclarationId>,
         payload: Arc<Value>,
     },
-    Typed(Arc<Value>, MagType),
+    Typed(Arc<Value>, Arc<MagType>),
 }
 
 impl Value {

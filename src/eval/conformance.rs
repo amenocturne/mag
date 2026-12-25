@@ -76,7 +76,7 @@ pub(super) fn checked_typed_value(env: &Env, value: Value, ty: MagType) -> Resul
     }
 
     validate_value(env, &value, &ty)?;
-    Ok(Value::Typed(Arc::new(value), ty))
+    Ok(Value::Typed(Arc::new(value), Arc::new(ty)))
 }
 
 pub(super) fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError> {
@@ -93,7 +93,7 @@ pub(super) fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(
             .or_default() += 1;
     });
     if let Value::Typed(_, evidence) = value {
-        if evidence == ty {
+        if **evidence == *ty {
             return Ok(());
         }
         if let (Ok(expected), Ok(actual)) = (
@@ -158,7 +158,7 @@ pub(super) fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(
                 }
                 TypeDeclBody::Adt(_) => matches!(
                     value,
-                    Value::Adt { owner, .. } if owner == ty
+                    Value::Adt { owner, .. } if **owner == *ty
                 ),
                 TypeDeclBody::Native => false,
             }

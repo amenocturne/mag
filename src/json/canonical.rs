@@ -68,7 +68,7 @@ impl Text {
                 self.raw("}");
             }
             // How a map is written depends on its type.
-            Value::Typed(value, ty) if !matches!(ty, MagType::Map(_, _)) => {
+            Value::Typed(value, ty) if !matches!(**ty, MagType::Map(_, _)) => {
                 self.value(env, value)?;
             }
             other => self.json(&canonicalize_json(value_to_json(env, other)?)),

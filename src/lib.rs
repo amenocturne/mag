@@ -183,7 +183,7 @@ fn compile_entry(
 fn extract_artifact(value: Value, source: &str) -> Result<serde_json::Value, MagError> {
     match value {
         Value::Artifact(artifact) => Ok(Arc::unwrap_or_clone(artifact)),
-        Value::Typed(inner, types::MagType::Artifact) => {
+        Value::Typed(inner, ty) if *ty == types::MagType::Artifact => {
             extract_artifact(Arc::unwrap_or_clone(inner), source)
         }
         other => Err(MagError::Eval(format!(

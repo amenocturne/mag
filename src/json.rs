@@ -82,7 +82,7 @@ pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Valu
         ),
         Value::Artifact(v) => Ok(v.as_ref().clone()),
         Value::Typed(value, ty) => {
-            if let MagType::Map(key, _) = ty {
+            if let MagType::Map(key, _) = &**ty {
                 let mut unwrapped = value.as_ref();
                 while let Value::Typed(inner, _) = unwrapped {
                     unwrapped = inner;
@@ -613,7 +613,7 @@ pub(crate) fn decode_typed_value(
                             .collect(),
                         ty,
                     )?),
-                    ty.clone(),
+                    Arc::new(ty.clone()),
                 ),
                 TypeDeclBody::TransparentAlias(body) | TypeDeclBody::Alias(body) => Value::Typed(
                     std::sync::Arc::new(decode_typed_value(
@@ -621,7 +621,7 @@ pub(crate) fn decode_typed_value(
                         value,
                         &body.substitute(&substitution),
                     )?),
-                    ty.clone(),
+                    Arc::new(ty.clone()),
                 ),
                 TypeDeclBody::Adt(constructors) => {
                     let object = value
@@ -649,8 +649,8 @@ pub(crate) fn decode_typed_value(
                         })?;
                     let payload_type = constructor.payload.substitute(&substitution);
                     Value::Adt {
-                        owner: ty.clone(),
-                        constructor: constructor.id.clone(),
+                        owner: Arc::new(ty.clone()),
+                        constructor: Arc::new(constructor.id.clone()),
                         payload: std::sync::Arc::new(decode_typed_value(
                             env,
                             object
@@ -781,7 +781,7 @@ pub(crate) fn decode_typed_value(
         }
     };
     Ok(if matches!(ty, MagType::Map(_, _) | MagType::Set(_)) {
-        Value::Typed(Arc::new(decoded), ty.clone())
+        Value::Typed(Arc::new(decoded), Arc::new(ty.clone()))
     } else {
         decoded
     })

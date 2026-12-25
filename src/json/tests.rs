@@ -353,15 +353,15 @@ fn canonical_text_is_the_json_of_a_value_with_sorted_keys() {
         }),
         ("text".into(), Value::Str("\"é\\\n\u{1}".into())),
         ("typed".into(), {
-            Value::Typed(Arc::new(Value::Map(Arc::default())), map_type)
+            Value::Typed(Arc::new(Value::Map(Arc::default())), Arc::new(map_type))
         }),
         ("variant".into(), {
             Value::Adt {
-                owner: MagType::Unit,
-                constructor: crate::checked::ConstructorDeclarationId {
+                owner: Arc::new(MagType::Unit),
+                constructor: Arc::new(crate::checked::ConstructorDeclarationId {
                     owner: "main.Choice".into(),
                     name: "One".into(),
-                },
+                }),
                 payload: Arc::new(Value::Bool(true)),
             }
         }),

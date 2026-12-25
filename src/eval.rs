@@ -231,7 +231,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             constructor,
             payload,
         } => Ok(Value::Adt {
-            owner: runtime_type(env, owner),
+            owner: Arc::new(runtime_type(env, owner)),
             constructor: constructor.clone(),
             payload: Arc::new(eval_checked_expr(env, payload)?),
         }),
@@ -247,7 +247,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             };
             let arm = arms
                 .iter()
-                .find(|arm| &arm.constructor == constructor)
+                .find(|arm| arm.constructor == **constructor)
                 .ok_or_else(|| {
                     MagError::Type(format!(
                         "match has no arm for selected constructor {}",
@@ -327,7 +327,7 @@ fn with_checked_type(env: &Env, value: Value, ty: &MagType) -> Value {
     }
     let ty = runtime_type(env, ty);
     if keeps(&ty) {
-        Value::Typed(Arc::new(value), ty)
+        Value::Typed(Arc::new(value), Arc::new(ty))
     } else {
         value
     }

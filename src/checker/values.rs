@@ -37,8 +37,8 @@ pub(crate) fn value_type(value: &Value) -> Option<MagType> {
         Value::JsonValue(_) => Some(MagType::JsonValue),
         Value::HostInputs(_) => Some(MagType::HostInputs),
         Value::Artifact(_) => Some(MagType::Artifact),
-        Value::Adt { owner, .. } => Some(owner.clone()),
-        Value::Typed(_, ty) => Some(ty.clone()),
+        Value::Adt { owner, .. } => Some(owner.as_ref().clone()),
+        Value::Typed(_, ty) => Some(ty.as_ref().clone()),
         Value::BuiltinFn(_) | Value::Type(_) | Value::TypeDecl(_) => None,
     }
 }

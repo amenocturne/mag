@@ -18,6 +18,7 @@ use crate::env::Env;
 use crate::error::MagError;
 use crate::types::MagType;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// The arguments of a construction as the program writes them, in either spelling:
 /// an explicit construction, or a dotted call that means a constructor.
@@ -483,7 +484,7 @@ pub(super) fn compile_construct(
         owner.clone(),
         CheckedExprKind::Construct {
             owner,
-            constructor: constructor.id,
+            constructor: Arc::new(constructor.id),
             payload: Box::new(payload),
         },
     ))
