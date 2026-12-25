@@ -164,6 +164,9 @@ fn entry_source<'a>(chapter: &str, source: &'a str) -> Option<std::borrow::Cow<'
             _ => return Some(source.into()),
         },
         ("03. Types.md", "type Flag = Off | On(Int)") => "artifact((off, on))",
+        ("03. Types.md", "type Timeout = Unlimited | Seconds(Int) | Minutes(Int)") => {
+            "artifact((limited(Timeout.Unlimited), limited(Timeout.Minutes(5))))"
+        }
         ("03. Types.md", "type Option<T> = Some(T) | None") => {
             "artifact((render_option(answer), inferred, absent))"
         }

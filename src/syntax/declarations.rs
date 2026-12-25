@@ -2,7 +2,7 @@
 
 use super::cursor::Closer;
 use super::lexer::{Token, TokenKind};
-use super::{Parser, TypeParameter};
+use super::{Parser, TypeParameter, ANYTHING_ELSE};
 use crate::authored;
 use crate::diagnostic::ByteSpan;
 use crate::error::MagError;
@@ -115,7 +115,14 @@ impl<'a> Parser<'a> {
         loop {
             self.eat_operator("|");
             self.newlines();
+            let start = self.peek().span;
             let constructor = self.expect_name()?;
+            if constructor == ANYTHING_ELSE {
+                return Err(self.parse_error(
+                    "a constructor cannot be called _; in a match, case _ is for all constructors without a case of their own",
+                    start,
+                ));
+            }
             let mut payloadless = false;
             let payload = if self.eat_punct('(') {
                 let items = self.parse_type_list()?;

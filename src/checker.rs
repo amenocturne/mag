@@ -28,7 +28,7 @@ mod values;
 mod variables;
 
 use crate::authored::{Expr, Type};
-use crate::checked::{CheckedExpr, CheckedExprKind};
+use crate::checked::{CheckedExpr, CheckedExprKind, CheckedPattern};
 use crate::env::Env;
 use crate::error::MagError;
 use crate::types::MagType;
@@ -298,7 +298,9 @@ fn resolve_checked_types(expression: &mut CheckedExpr, substitution: &HashMap<St
         CheckedExprKind::Match { value, arms } => {
             resolve_checked_types(value, substitution);
             for arm in arms {
-                arm.binding.ty = substitute_fully(&arm.binding.ty, substitution);
+                if let CheckedPattern::Constructor { binding, .. } = &mut arm.pattern {
+                    binding.ty = substitute_fully(&binding.ty, substitution);
+                }
                 resolve_checked_types(&mut arm.body, substitution);
             }
         }

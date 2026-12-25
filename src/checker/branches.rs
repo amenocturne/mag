@@ -9,10 +9,10 @@ use super::names::{
 use super::resolve::resolve_type;
 use super::variables::leaves_type_open;
 use super::{checked, compile_expr, infer, InferError};
-use crate::authored::{Expr, MatchArm, Type};
+use crate::authored::{Expr, MatchArm, NamePath, Pattern, Type};
 use crate::checked::{
-    BindingId, CheckedExpr, CheckedExprKind, CheckedMatchArm, CheckedParam, ConstructorDecl,
-    ConstructorDeclarationId,
+    BindingId, CheckedExpr, CheckedExprKind, CheckedMatchArm, CheckedParam, CheckedPattern,
+    ConstructorDecl, ConstructorDeclarationId,
 };
 use crate::env::Env;
 use crate::error::MagError;
@@ -43,9 +43,15 @@ pub(super) fn infer_match(
     let mut patterns = Patterns::new(env, &owner)?;
     let mut result = None;
     for arm in arms {
-        let payload_type = patterns.constructor(env, &vars, arm)?.payload;
         let mut arm_locals = locals.to_vec();
-        if let Some(binding) = &arm.binding {
+        let binding = arm.pattern.binding();
+        let payload_type = match &arm.pattern {
+            Pattern::Constructor { name, .. } => {
+                Some(patterns.constructor(env, &vars, name, binding)?.payload)
+            }
+            Pattern::AnythingElse => None,
+        };
+        if let Some((binding, payload_type)) = binding.zip(payload_type) {
             if local_candidates(locals, binding)
                 .iter()
                 .any(|candidate| candidate.ty == payload_type)
@@ -55,7 +61,7 @@ pub(super) fn infer_match(
             // Inference reads types only; the checking pass allocates the binding.
             let candidate = CheckedCandidate::value(BindingId(u64::MAX), payload_type);
             arm_locals.push(Arc::new(ScopeNames {
-                bindings: HashMap::from([(binding.clone(), vec![candidate])]),
+                bindings: HashMap::from([(binding.to_owned(), vec![candidate])]),
                 type_params: vec![],
             }));
         }
@@ -67,7 +73,7 @@ pub(super) fn infer_match(
             _ => ty,
         });
     }
-    patterns.check_exhaustive()?;
+    patterns.check_coverage(arms)?;
     Ok(result.unwrap_or(MagType::Unit))
 }
 
@@ -84,19 +90,28 @@ pub(super) fn compile_match(
     let mut arms = Vec::with_capacity(arm_expressions.len());
     let mut result = expected.cloned();
     for arm in arm_expressions {
-        let constructor = patterns.constructor(env, &vars, arm)?;
-        // A pattern without a binding still receives the (Unit) payload at
-        // evaluation; its slot has no name the arm could refer to.
-        let name = arm.binding.clone().unwrap_or_default();
-        let ty = constructor.payload;
-        let id = env.allocate_binding_id(&name, Some(ty.clone()));
-        let mut arm_scope = CheckedScope::default();
-        if arm.binding.is_some() {
-            let candidate = CheckedCandidate::value(id, ty.clone());
-            insert_checked_candidate(env, scopes, &mut arm_scope, &name, candidate)?;
-        }
         let mut arm_scopes = scopes.to_vec();
-        arm_scopes.push(arm_scope);
+        let pattern = match &arm.pattern {
+            Pattern::Constructor { name, binding } => {
+                let constructor = patterns.constructor(env, &vars, name, binding.as_deref())?;
+                // A pattern without a binding still receives the (Unit) payload at
+                // evaluation; its slot has no name the arm could refer to.
+                let name = binding.clone().unwrap_or_default();
+                let ty = constructor.payload;
+                let id = env.allocate_binding_id(&name, Some(ty.clone()));
+                let mut arm_scope = CheckedScope::default();
+                if binding.is_some() {
+                    let candidate = CheckedCandidate::value(id, ty.clone());
+                    insert_checked_candidate(env, scopes, &mut arm_scope, &name, candidate)?;
+                }
+                arm_scopes.push(arm_scope);
+                CheckedPattern::Constructor {
+                    id: constructor.id,
+                    binding: CheckedParam { id, name, ty },
+                }
+            }
+            Pattern::AnythingElse => CheckedPattern::AnythingElse,
+        };
         let arm_expected = result.as_ref().filter(|ty| **ty != MagType::Never);
         let body = match compile_expr(env, &arm_scopes, &arm.body, arm_expected) {
             // The arms before may say less than this one: `[]`, then `[1]`.
@@ -114,12 +129,11 @@ pub(super) fn compile_match(
             _ => body.ty.clone(),
         });
         arms.push(CheckedMatchArm {
-            constructor: constructor.id,
-            binding: CheckedParam { id, name, ty },
+            pattern,
             body: Box::new(body),
         });
     }
-    patterns.check_exhaustive()?;
+    patterns.check_coverage(arm_expressions)?;
     let result = result.unwrap_or(MagType::Unit);
     for arm in &mut arms {
         settle(env, &mut arm.body, &result);
@@ -150,14 +164,15 @@ impl<'a> Patterns<'a> {
         })
     }
 
-    /// The constructor that an arm matches.
+    /// The constructor that a pattern names.
     fn constructor(
         &mut self,
         env: &Env,
         vars: &HashSet<String>,
-        arm: &MatchArm,
+        pattern: &NamePath,
+        binding: Option<&str>,
     ) -> Result<ConstructorDecl, MagError> {
-        let (pattern, owner) = (&arm.pattern, self.owner);
+        let owner = self.owner;
         if let Some(pattern_owner) = pattern.owner() {
             let pattern_owner = resolve_type(env, &Type::Name(pattern_owner), vars)?;
             if !same_declaration(owner, &pattern_owner) {
@@ -167,27 +182,33 @@ impl<'a> Patterns<'a> {
             }
         }
         let constructor = member(&self.constructors, owner, pattern.last())?;
-        check_pattern_spelling(constructor, arm.binding.as_deref())?;
+        check_pattern_spelling(constructor, binding)?;
         if !self.seen.insert(constructor.id.clone()) {
             return Err(MagError::Type(format!("duplicate match arm for {pattern}")));
         }
         Ok(constructor.clone())
     }
 
-    fn check_exhaustive(&self) -> Result<(), MagError> {
+    /// Whether the arms take every constructor, and `case _` takes at least one.
+    fn check_coverage(&self, arms: &[MatchArm]) -> Result<(), MagError> {
+        // The parser makes sure that no case follows it.
+        let anything_else = arms.iter().any(|arm| arm.pattern == Pattern::AnythingElse);
         let missing = self
             .constructors
             .iter()
             .filter(|constructor| !self.seen.contains(&constructor.id))
             .map(|constructor| constructor.id.name.as_str())
             .collect::<Vec<_>>();
-        if missing.is_empty() {
-            Ok(())
-        } else {
-            Err(MagError::Type(format!(
+        match (anything_else, missing.is_empty()) {
+            (false, false) => Err(MagError::Type(format!(
                 "non-exhaustive match; missing {}",
                 missing.join(", ")
-            )))
+            ))),
+            (true, true) => Err(MagError::Type(format!(
+                "case _ can never be chosen, because every constructor of {} has a case of its own; remove it",
+                self.owner
+            ))),
+            _ => Ok(()),
         }
     }
 }

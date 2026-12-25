@@ -219,10 +219,29 @@ pub enum TypeArgument {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
-    pub pattern: NamePath,
-    /// The payload binding; absent for `case Constructor =>`.
-    pub binding: Option<String>,
+    pub pattern: Pattern,
     pub body: Box<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Constructor {
+        name: NamePath,
+        /// The payload binding; absent for `case Constructor =>`.
+        binding: Option<String>,
+    },
+    /// `case _ =>`: all constructors without a case of their own.
+    AnythingElse,
+}
+
+impl Pattern {
+    /// The name that the payload has in the body of the case.
+    pub fn binding(&self) -> Option<&str> {
+        match self {
+            Self::Constructor { binding, .. } => binding.as_deref(),
+            Self::AnythingElse => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

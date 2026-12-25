@@ -13,7 +13,7 @@ mod values;
 
 use crate::authored::{Form, Module, TypeDeclaration, TypeDeclarationBody};
 use crate::checked::{
-    BindingId, CheckedBlock, CheckedExpr, CheckedExprKind, ConstructorDecl,
+    BindingId, CheckedBlock, CheckedExpr, CheckedExprKind, CheckedPattern, ConstructorDecl,
     ConstructorDeclarationId, FieldTypes, FnValue, TypeDecl, TypeDeclBody, Value,
 };
 use crate::checker;
@@ -247,16 +247,22 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             };
             let arm = arms
                 .iter()
-                .find(|arm| arm.constructor == **constructor)
+                .find(|arm| match &arm.pattern {
+                    CheckedPattern::Constructor { id, .. } => *id == **constructor,
+                    CheckedPattern::AnythingElse => true,
+                })
                 .ok_or_else(|| {
                     MagError::Type(format!(
                         "match has no arm for selected constructor {}",
                         constructor.name
                     ))
                 })?;
+            let CheckedPattern::Constructor { binding, .. } = &arm.pattern else {
+                return eval_checked_expr(env, &arm.body);
+            };
             let payload = payload.as_ref().clone();
             env.push_scope();
-            env.define_ready(arm.binding.id, payload);
+            env.define_ready(binding.id, payload);
             let result = eval_checked_expr(env, &arm.body);
             env.pop_scope();
             result

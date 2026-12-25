@@ -61,9 +61,17 @@ pub enum CheckedExprKind {
 
 #[derive(Debug, Clone)]
 pub struct CheckedMatchArm {
-    pub constructor: ConstructorDeclarationId,
-    pub binding: CheckedParam,
+    pub pattern: CheckedPattern,
     pub body: Box<CheckedExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedPattern {
+    Constructor {
+        id: ConstructorDeclarationId,
+        binding: CheckedParam,
+    },
+    AnythingElse,
 }
 
 #[derive(Debug, Clone)]

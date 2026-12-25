@@ -68,6 +68,9 @@ struct Parser<'a> {
     allow_brace_construct: bool,
 }
 
+/// The pattern that stands for all constructors without a case of their own.
+const ANYTHING_ELSE: &str = "_";
+
 /// A type parameter where a binding declares it.
 struct TypeParameter {
     name: String,

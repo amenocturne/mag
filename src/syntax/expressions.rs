@@ -3,7 +3,7 @@
 use super::cursor::Closer;
 use super::declarations::scan_lets;
 use super::lexer::TokenKind;
-use super::Parser;
+use super::{Parser, ANYTHING_ELSE};
 use crate::authored;
 use crate::diagnostic::ByteSpan;
 use crate::error::MagError;
@@ -376,36 +376,25 @@ impl<'a> Parser<'a> {
         self.newlines();
         let mut arms = Vec::new();
         while !self.eat_punct('}') {
+            let start = self.peek().span;
             self.expect_word("case")?;
-            // A bare pattern names a constructor of the scrutinee's type, which
-            // lives in that type's scope; only a qualifying owner is a
-            // module-scope name that import aliases may rewrite.
-            let pattern = if self.peek_n(1).kind == TokenKind::Punct('.') {
-                self.expect_name_path()?
-            } else {
-                authored::NamePath::single(self.expect_name()?)
-            };
-            let binding = if self.eat_punct('(') {
-                if self.at_punct(')') {
-                    return Err(self.here(
-                        "a case binds its payload as Constructor(name); a constructor without a payload is matched as the bare name",
-                    ));
-                }
-                let binding = self.expect_name()?;
-                self.expect_punct(')')?;
-                Some(binding)
-            } else {
-                None
-            };
+            let is_anything_else =
+                |arm: &authored::MatchArm| arm.pattern == authored::Pattern::AnythingElse;
+            if arms.last().is_some_and(is_anything_else) {
+                return Err(self.parse_error(
+                    "case _ takes everything that is left, so it has to be the last case",
+                    start,
+                ));
+            }
+            let pattern = self.parse_pattern()?;
             self.expect_fat_arrow()?;
-            self.bound_names.push(binding.iter().cloned().collect());
+            let bound = pattern.binding().map(str::to_owned);
+            self.bound_names.push(bound.into_iter().collect());
             let body = self.parse_expr(expected);
             self.bound_names.pop();
-            let body = body?;
             arms.push(authored::MatchArm {
                 pattern,
-                binding,
-                body: Box::new(body),
+                body: Box::new(body?),
             });
             if self.eat_punct(',') {
                 self.newlines();
@@ -420,6 +409,40 @@ impl<'a> Parser<'a> {
             value: Box::new(value),
             arms,
         })
+    }
+
+    fn parse_pattern(&mut self) -> Result<authored::Pattern, MagError> {
+        // A bare pattern names a constructor of the scrutinee's type, which
+        // lives in that type's scope; only a qualifying owner is a
+        // module-scope name that import aliases may rewrite.
+        let start = self.peek().span;
+        let name = if self.peek_n(1).kind == TokenKind::Punct('.') {
+            self.expect_name_path()?
+        } else {
+            authored::NamePath::single(self.expect_name()?)
+        };
+        if name.last() == ANYTHING_ELSE {
+            if name.owner().is_some() || self.at_punct('(') {
+                return Err(self.parse_error(
+                    "case _ is for all constructors without a case of their own, so it names no type and binds no payload; write case _ =>",
+                    start,
+                ));
+            }
+            return Ok(authored::Pattern::AnythingElse);
+        }
+        let binding = if self.eat_punct('(') {
+            if self.at_punct(')') {
+                return Err(self.here(
+                    "a case binds its payload as Constructor(name); a constructor without a payload is matched as the bare name",
+                ));
+            }
+            let binding = self.expect_name()?;
+            self.expect_punct(')')?;
+            Some(binding)
+        } else {
+            None
+        };
+        Ok(authored::Pattern::Constructor { name, binding })
     }
 
     fn parse_type_tag(&mut self) -> Result<authored::Expr, MagError> {

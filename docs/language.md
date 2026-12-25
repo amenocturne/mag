@@ -51,7 +51,20 @@ let describe: fn(Decision) -> String = |decision| => match decision {
 }
 ```
 
-A case has the shape `case Constructor(binding) => expression`, or `case Constructor => expression` for an alternative without a payload; each form is rejected for the other kind of constructor. A pattern always names a constructor of the scrutinee's type, so there is no catch-all pattern and a misspelled name is an error. Missing, repeated, foreign, or non-nominal cases are rejected while checking. Evaluation selects the case from constructor evidence retained by MAG, never from a user-authored string field. Generic ADT instantiations retain their owner and constructor identities during exhaustiveness checking. Type parameter names must be unique within one parameter list.
+A case has the shape `case Constructor(binding) => expression`, or `case Constructor => expression` for an alternative without a payload; each form is rejected for the other kind of constructor. The name has to be that of a constructor of the scrutinee's type, so a misspelled one is an error and never a binding.
+
+The last case may be `case _ => expression`, for anything else. It takes all constructors without a case of their own and binds nothing:
+
+```mag
+let is_failure: fn(Decision) -> Bool = |decision| => match decision {
+  case Failure(_) => true,
+  case _ => false,
+}
+```
+
+A case after it is an error, and so is `case _` when every constructor already has a case, because it could never be chosen. A constructor cannot be called `_`. A `match` with `case _` stays valid when its type gets another constructor; leave it out where that constructor should make somebody think.
+
+Without `case _`, every constructor needs a case. Missing, repeated, foreign, or non-nominal cases are rejected while checking. Evaluation selects the case from constructor evidence retained by MAG, never from a user-authored string field. Generic ADT instantiations retain their owner and constructor identities during exhaustiveness checking. Type parameter names must be unique within one parameter list.
 
 Ordinary strings interpret `\n`, `\t`, `\\`, and `\"`. Triple-quoted strings are raw and may span lines; quotes, `$`, and backslashes inside them have no special meaning. <code>strip_margin</code> follows Scala's margin convention, removing leading whitespace through `|` while preserving line breaks:
 

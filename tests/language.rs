@@ -298,6 +298,96 @@ let value = First.Same(1)
 }
 
 #[test]
+fn an_anything_else_case_takes_the_constructors_without_a_case_of_their_own() {
+    let root = workspace("anything-else");
+    let artifact = compile(
+        r#"
+type Option<T> = Some(T) | None
+type Step = Unit | Wait(Int) | Read(String) | Stop
+let waits: fn(Step) -> Bool = |step| => match step { case Wait(_) => true, case _ => false }
+let named: fn(Step) -> String = |step| => match step {
+  case Step.Stop => "stop"
+  case Step.Read(path) => path
+  case _ => "other"
+}
+let steps = [Step.Unit, Step.Wait(1), Step.Read("a"), Step.Stop]
+let listed<T>: fn(Option<T>) -> List<T> = |option| => match option { case Some(it) => [it], case _ => [] }
+let whatever = map(|step| => match step { case _ => 1 }, steps)
+// A name around the match is still there, and _ is no name for the value.
+let nested = match Option.Some(Step.Stop) {
+  case Some(step) => match step { case Wait(count) => count, case _ => count(named(step)) }
+  case _ => 0
+}
+artifact((map(waits, steps), map(named, steps), listed(Option.Some(1)), listed(Option<Int>.None), whatever, nested))
+        "#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!([
+            [false, true, false, false],
+            ["other", "other", "a", "stop"],
+            [1],
+            [],
+            [1, 1, 1, 1],
+            4
+        ])
+    );
+}
+
+#[test]
+fn an_anything_else_case_is_last_binds_nothing_and_has_something_to_take() {
+    let root = workspace("anything-else-errors");
+    for (cases, expected) in [
+        (
+            "case A => 1, case _ => 2, case B(x) => x",
+            "case _ takes everything that is left, so it has to be the last case",
+        ),
+        (
+            "case A => 1, case _ => 2, case _ => 3",
+            "case _ takes everything that is left, so it has to be the last case",
+        ),
+        (
+            "case A => 1, case B(x) => x, case C => 3, case _ => 4",
+            "case _ can never be chosen, because every constructor of <program>.Letter has a case of its own; remove it",
+        ),
+        ("case A => 1, case _(x) => x", "write case _ =>"),
+        ("case A => 1, case _() => 2", "write case _ =>"),
+        ("case A => 1, case Letter._ => 2", "write case _ =>"),
+        // The others are as strict as without it.
+        (
+            "case D => 1, case _ => 2",
+            "constructor D is not a member of <program>.Letter; available constructors: A, B, C",
+        ),
+        ("case A => 1, case A => 2, case _ => 3", "duplicate match arm for A"),
+        ("case B => 1, case _ => 2", "write case B(name) =>"),
+        ("case A => 1, case _ => \"no\"", "expected Int, got String"),
+        ("case A => 1, case C => 3", "non-exhaustive match; missing B"),
+        ("case A => 1, case _ => _", "unresolved symbol: _"),
+    ] {
+        let source = format!(
+            "type Letter = A | B(Int) | C\nlet value: fn(Letter) -> Int = |letter| => match letter {{ {cases} }}\nartifact(value(Letter.A))"
+        );
+        let error = compile(&source, &root).unwrap_err().to_string();
+        assert!(error.contains(expected), "{cases}: {error}");
+    }
+    for (source, expected) in [
+        (
+            "artifact(match 1 { case _ => 2 })",
+            "match expects an ADT value, got Int",
+        ),
+        (
+            "type Letter = A | _\nartifact(1)",
+            "a constructor cannot be called _",
+        ),
+    ] {
+        let error = compile(source, &root).unwrap_err().to_string();
+        assert!(error.contains(expected), "{source}: {error}");
+    }
+}
+
+#[test]
 fn integer_builtins_are_registered_typed_and_evaluated() {
     let root = workspace("integer-builtins");
     let artifact = compile(

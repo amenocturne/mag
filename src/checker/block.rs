@@ -377,7 +377,7 @@ fn names_any<'a>(expr: &'a Expr, names: &HashSet<&str>, bound: &mut Vec<&'a str>
             names_any(value, names, bound)
                 || arms.iter().any(|arm| {
                     let outside = bound.len();
-                    bound.extend(arm.binding.as_deref());
+                    bound.extend(arm.pattern.binding());
                     let found = names_any(&arm.body, names, bound);
                     bound.truncate(outside);
                     found
