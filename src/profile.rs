@@ -53,7 +53,6 @@ pub struct OperationCounters {
     pub runtime_value_validation_visits: u64,
     /// Validation visits partitioned by generic nominal type or function boundary.
     pub runtime_validation_visits_by_boundary: BTreeMap<String, u64>,
-    pub canonicalization_recursive_visits: u64,
     pub canonicalization_serialized_bytes: u64,
     pub descriptor_assignment_sources_examined: u64,
     pub descriptor_assignment_target_product_occurrences: u64,

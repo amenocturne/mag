@@ -1,7 +1,10 @@
+mod canonical;
+
 use crate::checked::{FieldTypes, TypeDeclBody, Value};
 use crate::env::Env;
 use crate::error::MagError;
 use crate::types::MagType;
+pub(crate) use canonical::canonical_text;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -125,7 +128,7 @@ fn map_to_json(
     }
 }
 
-pub(crate) fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
+fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.into_iter().map(canonicalize_json).collect())

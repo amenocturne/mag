@@ -234,7 +234,13 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             let to = text(to, "replace expects a String replacement")?;
             Ok(Value::Str(value.replace(from, to)))
         }
-        ("canonical", [value]) => canonical_text(env, value),
+        ("canonical", [value]) => {
+            let text = crate::json::canonical_text(env, value)?;
+            env.profile_counters(|counters| {
+                counters.canonicalization_serialized_bytes += text.len() as u64;
+            });
+            Ok(Value::Str(text))
+        }
         ("artifact", [value]) => Ok(Value::Artifact(crate::json::value_to_json(env, value)?)),
         ("fail", [value]) => {
             let diagnostic = crate::json::value_to_json(env, value)?;
@@ -547,16 +553,6 @@ fn keyed(
         .collect()
 }
 
-fn canonical_text(env: &Env, value: &Value) -> Result<Value, MagError> {
-    let json = crate::json::canonicalize_json(crate::json::value_to_json(env, value)?);
-    let text = crate::json::json_text(&json);
-    env.profile_counters(|counters| {
-        counters.canonicalization_recursive_visits += json_recursive_visits(&json);
-        counters.canonicalization_serialized_bytes += text.len() as u64;
-    });
-    Ok(Value::Str(text))
-}
-
 /// A file of the program, with `{{name}}` replaced by the fields of `values`.
 fn read_text(env: &Env, path: &str, values: Option<&Value>) -> Result<Value, MagError> {
     let full = resolve_workspace_path(env.source_dir(), path)?;
@@ -671,14 +667,6 @@ fn packed_path_strings(value: &Value, path: &[&str], expect_list: bool) -> Resul
     Ok(list(
         strings.into_iter().map(|text| Value::Str(text.to_owned())),
     ))
-}
-
-fn json_recursive_visits(value: &serde_json::Value) -> u64 {
-    1 + match value {
-        serde_json::Value::Array(items) => items.iter().map(json_recursive_visits).sum(),
-        serde_json::Value::Object(fields) => fields.values().map(json_recursive_visits).sum(),
-        _ => 0,
-    }
 }
 
 fn strip_margin(value: &str) -> String {

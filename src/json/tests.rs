@@ -277,3 +277,94 @@ fn native_collection_wire_and_schema_agree_recursively() {
             .ok
     );
 }
+
+#[test]
+fn canonical_text_is_the_json_of_a_value_with_sorted_keys() {
+    let env = Env::new();
+    let named = |name: &str, body| ConcreteType::Named {
+        name: name.into(),
+        arguments: vec![ConcreteType::Int, ConcreteType::JsonValue],
+        body,
+    };
+    let list = |item| ConcreteType::List {
+        item: Box::new(item),
+    };
+    let record = named(
+        "a \"quoted\" name",
+        ConcreteNamedBody::Fields {
+            fields: BTreeMap::from([
+                ("first".into(), ConcreteType::Bool),
+                ("second".into(), list(ConcreteType::Float)),
+            ]),
+        },
+    );
+    let alias = named(
+        "main.Alias",
+        ConcreteNamedBody::Alias {
+            ty: Box::new(ConcreteType::Map {
+                key: Box::new(ConcreteType::String),
+                value: Box::new(ConcreteType::Set {
+                    item: Box::new(ConcreteType::Unit),
+                }),
+            }),
+        },
+    );
+    let member = |name: &str, payload| crate::types::ConcreteConstructor {
+        name: name.into(),
+        payload,
+    };
+    let adt = ConcreteType::Adt {
+        name: "main.Choice".into(),
+        arguments: vec![],
+        constructors: vec![
+            member("One", record.clone()),
+            member(
+                "Two",
+                ConcreteType::Product {
+                    items: vec![record.clone(), alias],
+                },
+            ),
+        ],
+    };
+    let schema = crate::schema::TypeSchema::from_concrete(&record).unwrap();
+    let descriptor = Value::TypeDescriptor(adt.clone());
+    let map = Value::Map(Arc::new(vec![
+        (Value::Str("b".into()), Value::Unit),
+        (Value::Str("a".into()), descriptor.clone()),
+    ]));
+    let map_type = MagType::Map(Box::new(MagType::Int), Box::new(MagType::Unit));
+    let value = Value::Fields(Arc::new(BTreeMap::from([
+        ("empty".into(), Value::Fields(Arc::default())),
+        ("floats".into(), {
+            let items = vec![Value::Float(1.0), Value::Float(-0.0), Value::Int(-3)];
+            Value::List(Arc::new(items))
+        }),
+        ("json".into(), {
+            Value::JsonValue(serde_json::json!({"z": [{"y": 1, "x": 2}], "a": null}))
+        }),
+        ("map".into(), map.clone()),
+        ("nothing".into(), Value::List(Arc::default())),
+        ("packed".into(), Value::PackedValue(Arc::new(map))),
+        ("schema".into(), Value::TypeSchema(schema)),
+        ("set".into(), {
+            let items = vec![descriptor, Value::TypeTag(ConcreteType::Int)];
+            Value::Set(Arc::new(items))
+        }),
+        ("text".into(), Value::Str("\"é\\\n\u{1}".into())),
+        ("typed".into(), {
+            Value::Typed(Arc::new(Value::Map(Arc::default())), map_type)
+        }),
+        ("variant".into(), {
+            Value::Adt {
+                owner: MagType::Unit,
+                constructor: crate::checked::ConstructorDeclarationId {
+                    owner: "main.Choice".into(),
+                    name: "One".into(),
+                },
+                payload: Arc::new(Value::Bool(true)),
+            }
+        }),
+    ])));
+    let json = canonicalize_json(value_to_json(&env, &value).unwrap());
+    assert_eq!(canonical_text(&env, &value).unwrap(), json.to_string());
+}

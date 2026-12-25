@@ -340,7 +340,6 @@ fn named_calls_memoization_and_physical_collection_work_are_separate() {
         counters.builtin_copied_items_by_name.get("concat"),
         Some(&3)
     );
-    assert!(counters.canonicalization_recursive_visits > 0);
     assert!(counters.canonicalization_serialized_bytes > 0);
     fs::remove_dir_all(root).ok();
 }
