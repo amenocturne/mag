@@ -281,7 +281,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 }
                 _ => None,
             };
-            let resolved_signature = runtime_type(env, &callee.ty);
+            let resolved_signature = Arc::new(runtime_type(env, &callee.ty));
             let value = apply_with_signature(
                 env,
                 &function,

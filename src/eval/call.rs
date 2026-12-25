@@ -1,7 +1,7 @@
 //! Calls of functions.
 
 use super::builtins::builtin;
-use super::conformance::{checked_typed_value, validate_value};
+use super::conformance::{typed_value, validate_value};
 use super::eval_checked_block;
 use super::fuel;
 use super::values::raw;
@@ -26,7 +26,7 @@ pub(super) fn apply_with_signature(
     caller: &Env,
     f: &Value,
     args: &[Value],
-    resolved_signature: Option<&MagType>,
+    resolved_signature: Option<&Arc<MagType>>,
     type_bindings: &BTreeMap<String, MagType>,
 ) -> Result<Value, MagError> {
     caller.profile_counters(|counters| {
@@ -55,7 +55,7 @@ fn call_function(
     caller: &Env,
     function: &Arc<FnValue>,
     args: &[Value],
-    resolved_signature: Option<&MagType>,
+    resolved_signature: Option<&Arc<MagType>>,
     type_bindings: &BTreeMap<String, MagType>,
 ) -> Result<Value, MagError> {
     let _call_depth = fuel::enter_call()?;
@@ -75,6 +75,7 @@ fn call_function(
         None => checker::check_call(caller, function, args),
     }
     .map_err(|error| named("calling", error))?;
+    let type_bindings = Arc::new(type_bindings.into_iter().collect::<BTreeMap<_, _>>());
     let memo = MemoCall::new(function, resolved_signature, &type_bindings, args);
     if let Some(result) = memo.as_ref().and_then(|call| caller.memoized_call(call)) {
         return Ok(result);
@@ -93,7 +94,7 @@ fn call_function(
     let evaluated = eval_checked_block(&mut env, &checked.body).and_then(|value| {
         validate_value(caller, &value, &expected_return)
             .map_err(|error| named("returning from", error))?;
-        checked_typed_value(caller, value, expected_return)
+        Ok(typed_value(value, expected_return))
     });
     let evaluated = evaluated.map_err(|error| match (error, &checked.name) {
         (MagError::OpenType { variable, within }, Some(name))

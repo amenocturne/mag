@@ -76,7 +76,19 @@ pub(super) fn checked_typed_value(env: &Env, value: Value, ty: MagType) -> Resul
     }
 
     validate_value(env, &value, &ty)?;
-    Ok(Value::Typed(Arc::new(value), Arc::new(ty)))
+    Ok(typed_value(value, ty))
+}
+
+/// A value together with a type that it is known to have.
+pub(super) fn typed_value(value: Value, ty: MagType) -> Value {
+    if let (MagType::Product(components), Value::List(values) | Value::Product(values)) =
+        (&ty, raw(&value))
+    {
+        let positions = values.iter().cloned().zip(components.iter().cloned());
+        let positions = positions.map(|(position, component)| typed_value(position, component));
+        return Value::Product(Arc::new(positions.collect()));
+    }
+    Value::Typed(Arc::new(value), Arc::new(ty))
 }
 
 pub(super) fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(), MagError> {

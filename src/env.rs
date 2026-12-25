@@ -69,7 +69,7 @@ struct ScopeFrame {
     /// functions with ids.
     names: HashMap<String, Vec<BindingId>>,
     /// What the type parameters of a call stand for.
-    type_arguments: HashMap<String, MagType>,
+    type_arguments: Arc<BTreeMap<String, MagType>>,
     /// Ordered by id.
     slots: Vec<(BindingId, BindingSlot)>,
 }
@@ -495,7 +495,7 @@ impl Env {
         self.update_frame(|frame| frame.set_slot(id, BindingSlot::Ready(value)));
     }
 
-    pub fn define_type_arguments(&mut self, arguments: HashMap<String, MagType>) {
+    pub fn define_type_arguments(&mut self, arguments: Arc<BTreeMap<String, MagType>>) {
         // Errors show the ids of bindings, and each argument counts as one.
         self.state().next_binding_id += arguments.len() as u64;
         self.update_frame(|frame| frame.type_arguments = arguments);

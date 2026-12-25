@@ -3,7 +3,7 @@
 use super::FastHasher;
 use crate::checked::{FnValue, Value};
 use crate::types::MagType;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -124,8 +124,8 @@ impl Hash for MemoArg {
 #[derive(Debug, Clone)]
 pub(crate) struct MemoCall {
     pub(super) function: Arc<FnValue>,
-    resolved_signature: Option<MagType>,
-    type_bindings: BTreeMap<String, MagType>,
+    resolved_signature: Option<Arc<MagType>>,
+    type_bindings: Arc<BTreeMap<String, MagType>>,
     pub(super) args: Vec<MemoArg>,
     /// Of all of the above. An argument can be a long text.
     hash: u64,
@@ -135,18 +135,15 @@ impl MemoCall {
     /// `None` when an argument is of a kind that is not remembered.
     pub(crate) fn new(
         function: &Arc<FnValue>,
-        resolved_signature: Option<&MagType>,
-        type_bindings: &HashMap<String, MagType>,
+        resolved_signature: Option<&Arc<MagType>>,
+        type_bindings: &Arc<BTreeMap<String, MagType>>,
         args: &[Value],
     ) -> Option<Self> {
         let args = args.iter().map(MemoArg::new).collect::<Option<_>>()?;
-        let bindings = type_bindings.iter();
         let mut call = Self {
             function: function.clone(),
             resolved_signature: resolved_signature.cloned(),
-            type_bindings: bindings
-                .map(|(name, ty)| (name.clone(), ty.clone()))
-                .collect(),
+            type_bindings: type_bindings.clone(),
             args,
             hash: 0,
         };
