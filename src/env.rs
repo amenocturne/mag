@@ -99,7 +99,7 @@ struct CompilationState {
     frame_roots: HashMap<FrameId, usize>,
     module_sources: HashMap<String, Arc<ModuleSource>>,
     loaded: HashMap<String, BTreeMap<String, Vec<Value>>>,
-    semantic_types: HashMap<String, TypeDecl>,
+    semantic_types: HashMap<String, Arc<TypeDecl>>,
     loading: Vec<String>,
     file_reads: HashMap<PathBuf, Result<String, String>>,
     memoized_calls: HashMap<MemoCall, Value>,
@@ -266,16 +266,16 @@ impl Env {
             pending_import_collisions: Arc::default(),
         };
         for name in crate::checker::builtin_names() {
-            env.define(name, Value::BuiltinFn(name.into()));
+            env.define(name, Value::BuiltinFn(name));
         }
         for (name, params) in BUILTIN_GENERIC_TYPES {
             env.define(
                 name,
-                Value::TypeDecl(TypeDecl {
+                Value::TypeDecl(Arc::new(TypeDecl {
                     name: format!("core.{name}"),
                     params: params.iter().map(|&name| name.to_owned()).collect(),
                     body: crate::checked::TypeDeclBody::Native,
-                }),
+                })),
             );
         }
         for (name, ty) in BUILTIN_TYPES {
@@ -591,7 +591,7 @@ impl Env {
 
     /// A nominal declaration by its canonical name. The language allows one per
     /// compilation, so scopes play no part.
-    pub fn type_decl(&self, canonical: &str) -> Option<TypeDecl> {
+    pub fn type_decl(&self, canonical: &str) -> Option<Arc<TypeDecl>> {
         self.state().semantic_types.get(canonical).cloned()
     }
 

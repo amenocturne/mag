@@ -636,7 +636,7 @@ fn resolve(
                 )));
             }
             let substitution = decl.substitution(args);
-            let concrete = match decl.body {
+            let concrete = match &decl.body {
                 TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => ConcreteType::Named {
                     name: name.clone(),
                     arguments,
@@ -662,8 +662,9 @@ fn resolve(
                         ty: Box::new(resolve(env, &body.substitute(&substitution), resolving)?),
                     },
                 },
-                TypeDeclBody::Adt(mut constructors) => {
-                    constructors.sort_by(|left, right| left.id.name.cmp(&right.id.name));
+                TypeDeclBody::Adt(constructors) => {
+                    let mut constructors = constructors.iter().collect::<Vec<_>>();
+                    constructors.sort_by_key(|constructor| &constructor.id.name);
                     ConcreteType::Adt {
                         name: name.clone(),
                         arguments,
@@ -671,7 +672,7 @@ fn resolve(
                             .into_iter()
                             .map(|constructor| {
                                 Ok(ConcreteConstructor {
-                                    name: constructor.id.name,
+                                    name: constructor.id.name.clone(),
                                     payload: resolve(
                                         env,
                                         &constructor.payload.substitute(&substitution),

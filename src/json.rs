@@ -26,7 +26,7 @@ pub fn json_number_to_i64(number: &serde_json::Number) -> Option<i64> {
 pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Value, MagError> {
     match value {
         Value::Unit => Ok(serde_json::Value::Null),
-        Value::Str(v) => Ok(v.clone().into()),
+        Value::Str(v) => Ok(v.as_ref().into()),
         Value::Int(v) => Ok((*v).into()),
         Value::Float(v) if v.is_finite() => Ok(serde_json::json!(v)),
         Value::Float(v) => Err(MagError::Eval(format!(
@@ -35,14 +35,14 @@ pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Valu
         Value::Bool(v) => Ok((*v).into()),
         Value::TypeTag(ty) => concrete_type_to_json(ty),
         Value::TypeDescriptor(ty) => concrete_type_to_json(ty),
-        Value::TypeSchema(schema) => serde_json::to_value(schema)
+        Value::TypeSchema(schema) => serde_json::to_value(&**schema)
             .map_err(|e| MagError::Eval(format!("serialize type schema: {e}"))),
         Value::SemanticTypeId(id) => Ok(id.as_str().into()),
         Value::PackedValue(value) => Ok(serde_json::json!({
             "$mag": "packed-value",
             "value": value_to_json(env, value)?,
         })),
-        Value::JsonValue(value) => Ok(canonicalize_json(value.clone())),
+        Value::JsonValue(value) => Ok(canonicalize_json(value.as_ref().clone())),
         Value::HostInputs(_) => Err(MagError::Eval(
             "compiler host inputs cannot enter an artifact".into(),
         )),
@@ -77,7 +77,7 @@ pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Valu
             entries,
             !entries.is_empty() && entries.iter().all(|(key, _)| matches!(key, Value::Str(_))),
         ),
-        Value::Artifact(v) => Ok(v.clone()),
+        Value::Artifact(v) => Ok(v.as_ref().clone()),
         Value::Typed(value, ty) => {
             if let MagType::Map(key, _) = ty {
                 let mut unwrapped = value.as_ref();
@@ -551,12 +551,14 @@ pub(crate) fn project_json_value(value: &serde_json::Value) -> Value {
             .as_i64()
             .map(Value::Int)
             .or_else(|| value.as_f64().map(Value::Float))
-            .unwrap_or_else(|| Value::JsonValue(serde_json::Value::Number(value.clone()))),
-        serde_json::Value::String(value) => Value::Str(value.clone()),
+            .unwrap_or_else(|| {
+                Value::JsonValue(Arc::new(serde_json::Value::Number(value.clone())))
+            }),
+        serde_json::Value::String(value) => Value::Str(value.as_str().into()),
         serde_json::Value::Array(values) => {
             Value::List(Arc::new(values.iter().map(project_json_value).collect()))
         }
-        serde_json::Value::Object(_) => Value::JsonValue(value.clone()),
+        serde_json::Value::Object(_) => Value::JsonValue(Arc::new(value.clone())),
     }
 }
 
@@ -595,7 +597,7 @@ pub(crate) fn decode_typed_value(
                 .type_decl(name)
                 .ok_or_else(|| MagError::Type(format!("unknown nominal type {name}")))?;
             let substitution = decl.substitution(args);
-            match decl.body {
+            match &decl.body {
                 TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => Value::Typed(
                     std::sync::Arc::new(decode_field_values(
                         env,
@@ -633,7 +635,7 @@ pub(crate) fn decode_typed_value(
                         .and_then(serde_json::Value::as_str)
                         .ok_or_else(|| MagError::Type("ADT constructor must be a string".into()))?;
                     let constructor = constructors
-                        .into_iter()
+                        .iter()
                         .find(|constructor| constructor.id.name == constructor_name)
                         .ok_or_else(|| {
                             MagError::Type(format!(
@@ -643,7 +645,7 @@ pub(crate) fn decode_typed_value(
                     let payload_type = constructor.payload.substitute(&substitution);
                     Value::Adt {
                         owner: ty.clone(),
-                        constructor: constructor.id,
+                        constructor: constructor.id.clone(),
                         payload: std::sync::Arc::new(decode_typed_value(
                             env,
                             object
@@ -688,7 +690,7 @@ pub(crate) fn decode_typed_value(
                 .iter()
                 .map(|(key, entry)| {
                     Ok((
-                        Value::Str(key.clone()),
+                        Value::Str(key.as_str().into()),
                         decode_typed_value(env, entry, item)?,
                     ))
                 })
@@ -738,7 +740,7 @@ pub(crate) fn decode_typed_value(
                     .collect::<Result<_, _>>()?,
             ))
         }
-        MagType::JsonValue => Value::JsonValue(value.clone()),
+        MagType::JsonValue => Value::JsonValue(Arc::new(value.clone())),
         MagType::Float => Value::Float(
             value
                 .as_f64()
@@ -764,7 +766,7 @@ pub(crate) fn decode_typed_value(
         MagType::String => Value::Str(
             value
                 .as_str()
-                .map(str::to_owned)
+                .map(Into::into)
                 .ok_or_else(|| MagError::Type(format!("expected {ty}")))?,
         ),
         unsupported => {

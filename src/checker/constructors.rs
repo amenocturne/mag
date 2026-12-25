@@ -366,8 +366,8 @@ fn inline_field_order(
     {
         return None;
     }
-    match env.type_decl(name)?.body {
-        TypeDeclBody::Fields(fields) => Some(fields.declared_order),
+    match &env.type_decl(name)?.body {
+        TypeDeclBody::Fields(fields) => Some(fields.declared_order.clone()),
         _ => None,
     }
 }

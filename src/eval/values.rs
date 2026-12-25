@@ -10,7 +10,7 @@ pub(super) fn truthy(v: &Value) -> bool {
 pub(super) fn value_string(v: &Value) -> String {
     match raw(v) {
         Value::Unit => "()".into(),
-        Value::Str(s) => s.clone(),
+        Value::Str(s) => s.to_string(),
         Value::Int(n) => n.to_string(),
         Value::Float(n) => n.to_string(),
         Value::Bool(n) => n.to_string(),

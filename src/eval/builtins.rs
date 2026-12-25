@@ -132,7 +132,7 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             }
             let groups = groups
                 .into_iter()
-                .map(|(key, items)| (Value::Str(key), Value::List(Arc::new(items))));
+                .map(|(key, items)| (Value::Str(key.into()), Value::List(Arc::new(items))));
             Ok(Value::Map(Arc::new(groups.collect())))
         }
         ("sort_by", [function, items]) => {
@@ -170,7 +170,9 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             Ok(Value::List(Arc::new(items)))
         }
         ("concat", [left, right]) => match (raw(left), raw(right)) {
-            (Value::Str(left), Value::Str(right)) => Ok(Value::Str(format!("{left}{right}"))),
+            (Value::Str(left), Value::Str(right)) => {
+                Ok(Value::Str(format!("{left}{right}").into()))
+            }
             (Value::List(left), Value::List(right)) => {
                 Ok(list(left.iter().chain(right.iter()).cloned()))
             }
@@ -184,15 +186,18 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             Value::Str(text) => Ok(count(text.chars().count())),
             _ => Err(MagError::Eval("count expects a collection".into())),
         },
-        ("get", [value, key]) => match raw(value) {
-            Value::JsonValue(serde_json::Value::Object(fields)) => {
-                let value = fields.get(&value_string(key));
-                Ok(crate::json::project_json_value(
-                    value.unwrap_or(&serde_json::Value::Null),
-                ))
-            }
-            _ => Err(MagError::Eval("get expects a JSON object".into())),
-        },
+        ("get", [value, key]) => {
+            let fields = match raw(value) {
+                Value::JsonValue(json) => json.as_object(),
+                _ => None,
+            };
+            let fields =
+                fields.ok_or_else(|| MagError::Eval("get expects a JSON object".into()))?;
+            let value = fields.get(&value_string(key));
+            Ok(crate::json::project_json_value(
+                value.unwrap_or(&serde_json::Value::Null),
+            ))
+        }
         ("assoc", [record, key, value]) => {
             let Value::Fields(fields) = raw(record) else {
                 return Err(MagError::Eval("assoc expects a map".into()));
@@ -202,16 +207,19 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             fields.insert(key.trim_start_matches(':').into(), value.clone());
             Ok(Value::Fields(Arc::new(fields)))
         }
-        ("keys", [value]) => match raw(value) {
-            Value::Fields(fields) => Ok(list(fields.keys().cloned().map(Value::Str))),
-            Value::JsonValue(serde_json::Value::Object(fields)) => {
-                Ok(list(fields.keys().cloned().map(Value::Str)))
+        ("keys", [value]) => {
+            let written = |key: &String| Value::Str(key.as_str().into());
+            match raw(value) {
+                Value::Fields(fields) => Ok(list(fields.keys().map(written))),
+                Value::JsonValue(json) => {
+                    let fields = json.as_object().ok_or_else(|| {
+                        MagError::Eval("keys expects a JSON object, got another JSON value".into())
+                    })?;
+                    Ok(list(fields.keys().map(written)))
+                }
+                _ => Err(MagError::Eval("keys expects a map".into())),
             }
-            Value::JsonValue(_) => Err(MagError::Eval(
-                "keys expects a JSON object, got another JSON value".into(),
-            )),
-            _ => Err(MagError::Eval("keys expects a map".into())),
-        },
+        }
 
         ("=", [left, right]) => Ok(Value::Bool(equal(env, left, right))),
         ("not", [value]) => Ok(Value::Bool(!truthy(value))),
@@ -223,25 +231,30 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
                 .ok_or_else(|| MagError::Eval(format!("int_mul overflow: {left} * {right}")))
         }
         ("int_gt", [left, right]) => Ok(Value::Bool(int(name, left)? > int(name, right)?)),
-        ("str", _) => Ok(Value::Str(args.iter().map(value_string).collect())),
-        ("strip_margin", [value]) => Ok(Value::Str(strip_margin(text(
-            value,
-            "strip_margin expects a String",
-        )?))),
+        ("str", _) => Ok(Value::Str(
+            args.iter().map(value_string).collect::<String>().into(),
+        )),
+        ("strip_margin", [value]) => {
+            let value = text(value, "strip_margin expects a String")?;
+            Ok(Value::Str(strip_margin(value).into()))
+        }
         ("replace", [value, from, to]) => {
             let value = text(value, "replace expects a String")?;
             let from = text(from, "replace expects a String pattern")?;
             let to = text(to, "replace expects a String replacement")?;
-            Ok(Value::Str(value.replace(from, to)))
+            Ok(Value::Str(value.replace(from, to).into()))
         }
         ("canonical", [value]) => {
             let text = crate::json::canonical_text(env, value)?;
             env.profile_counters(|counters| {
                 counters.canonicalization_serialized_bytes += text.len() as u64;
             });
-            Ok(Value::Str(text))
+            Ok(Value::Str(text.into()))
         }
-        ("artifact", [value]) => Ok(Value::Artifact(crate::json::value_to_json(env, value)?)),
+        ("artifact", [value]) => {
+            let json = crate::json::value_to_json(env, value)?;
+            Ok(Value::Artifact(Arc::new(json)))
+        }
         ("fail", [value]) => {
             let diagnostic = crate::json::value_to_json(env, value)?;
             Err(MagError::Eval(format!("validation failed: {diagnostic}")))
@@ -250,7 +263,8 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             let Value::Fn(function) = raw(function) else {
                 return Err(expects(name, "a function"));
             };
-            function.checked.name.clone().map(Value::Str).ok_or_else(|| {
+            let name = function.checked.name.as_deref();
+            name.map(|name| Value::Str(name.into())).ok_or_else(|| {
                 MagError::Eval(
                     "function_name requires a function bound by let; anonymous closures have no authored identity"
                         .into(),
@@ -284,11 +298,12 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
                 return Ok(Value::TypeDescriptor(ty.clone()));
             }
             let schema = crate::schema::TypeSchema::reify(env, &ty.to_mag_type())?;
-            Ok(Value::TypeSchema(schema))
+            Ok(Value::TypeSchema(Arc::new(schema)))
         }
-        ("descriptor_schema", [ty]) => Ok(Value::TypeSchema(
-            crate::schema::TypeSchema::from_concrete(descriptor(name, ty)?)?,
-        )),
+        ("descriptor_schema", [ty]) => {
+            let schema = crate::schema::TypeSchema::from_concrete(descriptor(name, ty)?)?;
+            Ok(Value::TypeSchema(Arc::new(schema)))
+        }
         ("type_id", [ty]) => Ok(Value::SemanticTypeId(descriptor(name, ty)?.stable_id())),
         ("value_type_id", [_, ty]) => match raw(ty) {
             Value::TypeTag(ty) | Value::TypeDescriptor(ty) => {
@@ -301,27 +316,30 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
         ("value_type_evidence", [_, ty]) => {
             Ok(Value::TypeDescriptor(descriptor(name, ty)?.clone()))
         }
-        ("type_constructor", [ty]) => Ok(Value::Str(match descriptor(name, ty)? {
-            ConcreteType::Named { name, .. } | ConcreteType::Adt { name, .. } => name.clone(),
-            _ => String::new(),
+        ("type_constructor", [ty]) => Ok(Value::Str(match &**descriptor(name, ty)? {
+            ConcreteType::Named { name, .. } | ConcreteType::Adt { name, .. } => {
+                name.as_str().into()
+            }
+            _ => "".into(),
         })),
-        ("type_arguments", [ty]) => Ok(descriptors(match descriptor(name, ty)? {
+        ("type_arguments", [ty]) => Ok(descriptors(match &**descriptor(name, ty)? {
             ConcreteType::Named { arguments, .. } | ConcreteType::Adt { arguments, .. } => {
                 arguments.as_slice()
             }
             _ => &[],
         })),
         ("type_components", [ty]) => Ok(descriptors(descriptor(name, ty)?.parts())),
-        ("list_type", [ty]) => Ok(Value::TypeDescriptor(ConcreteType::List {
-            item: Box::new(descriptor(name, ty)?.clone()),
-        })),
+        ("list_type", [ty]) => {
+            let item = Box::new(descriptor(name, ty)?.as_ref().clone());
+            Ok(Value::TypeDescriptor(Arc::new(ConcreteType::List { item })))
+        }
         ("adt_constructor_payload", [ty, constructor]) => {
             let ty = descriptor(name, ty)?;
             let constructor = text(
                 constructor,
                 "adt_constructor_payload expects a constructor name",
             )?;
-            let ConcreteType::Adt { constructors, .. } = ty else {
+            let ConcreteType::Adt { constructors, .. } = &**ty else {
                 return Err(MagError::Type(
                     "adt_constructor_payload requires an ADT owner".into(),
                 ));
@@ -334,7 +352,7 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
                     "constructor {constructor} is not a member of this ADT"
                 ))
             })?;
-            Ok(Value::TypeDescriptor(member.payload.clone()))
+            Ok(Value::TypeDescriptor(Arc::new(member.payload.clone())))
         }
         ("conforms", [value, ty]) => {
             let ty = descriptor(name, ty)?.to_mag_type();
@@ -504,7 +522,7 @@ fn texts<'a>(value: &'a Value, error: &str) -> Result<Vec<&'a str>, MagError> {
     }
 }
 
-fn descriptor<'a>(name: &str, value: &'a Value) -> Result<&'a ConcreteType, MagError> {
+fn descriptor<'a>(name: &str, value: &'a Value) -> Result<&'a Arc<ConcreteType>, MagError> {
     match raw(value) {
         Value::TypeDescriptor(ty) => Ok(ty),
         _ => Err(expects(name, "a TypeDescriptor")),
@@ -515,7 +533,7 @@ fn descriptor_list(name: &str, value: &Value) -> Result<Vec<ConcreteType>, MagEr
     let types = match raw(value) {
         Value::List(items) => items
             .iter()
-            .map(|item| descriptor(name, item).ok().cloned())
+            .map(|item| Some(descriptor(name, item).ok()?.as_ref().clone()))
             .collect::<Option<_>>(),
         _ => None,
     };
@@ -527,7 +545,11 @@ pub(super) fn list(items: impl Iterator<Item = Value>) -> Value {
 }
 
 fn descriptors<'a>(types: impl IntoIterator<Item = &'a ConcreteType>) -> Value {
-    list(types.into_iter().cloned().map(Value::TypeDescriptor))
+    list(
+        types
+            .into_iter()
+            .map(|ty| Value::TypeDescriptor(Arc::new(ty.clone()))),
+    )
 }
 
 fn count(items: usize) -> Value {
@@ -567,7 +589,7 @@ fn read_text(env: &Env, path: &str, values: Option<&Value>) -> Result<Value, Mag
             text = text.replace(&format!("{{{{{name}}}}}"), &value_string(value));
         }
     }
-    Ok(Value::Str(text))
+    Ok(Value::Str(text.into()))
 }
 
 fn read_json(env: &Env, path: &str) -> Result<Value, MagError> {
@@ -581,9 +603,9 @@ fn read_json(env: &Env, path: &str) -> Result<Value, MagError> {
         &full,
         &source,
     );
-    let value = serde_json::from_str(&source)
+    let value: serde_json::Value = serde_json::from_str(&source)
         .map_err(|error| MagError::Eval(format!("cannot parse JSON {path}: {error}")))?;
-    Ok(Value::JsonValue(value))
+    Ok(Value::JsonValue(Arc::new(value)))
 }
 
 /// A value that the caller of the compiler passed in.
@@ -665,7 +687,7 @@ fn packed_path_strings(value: &Value, path: &[&str], expect_list: bool) -> Resul
         vec![text.ok_or_else(|| mismatch("String", raw(selected).type_name().into()))?]
     };
     Ok(list(
-        strings.into_iter().map(|text| Value::Str(text.to_owned())),
+        strings.into_iter().map(|text| Value::Str(text.into())),
     ))
 }
 

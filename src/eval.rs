@@ -123,14 +123,14 @@ fn eval_type_declaration(env: &mut Env, authored: &TypeDeclaration) -> Result<()
         body,
     };
     if let Some(existing) = env.type_decl(&declaration.name) {
-        if existing != declaration {
+        if *existing != declaration {
             return Err(MagError::Type(format!(
                 "conflicting semantic type declaration {}",
                 declaration.name
             )));
         }
     }
-    env.define(&authored.name, Value::TypeDecl(declaration));
+    env.define(&authored.name, Value::TypeDecl(Arc::new(declaration)));
     Ok(())
 }
 
@@ -306,10 +306,10 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             let value = eval_checked_expr(env, value)?;
             checked_typed_value(env, value, runtime_type(env, target))
         }
-        CheckedExprKind::TypeTag(ty) => Ok(Value::TypeTag(ConcreteType::resolve(
-            env,
-            &runtime_type(env, ty),
-        )?)),
+        CheckedExprKind::TypeTag(ty) => {
+            let ty = ConcreteType::resolve(env, &runtime_type(env, ty))?;
+            Ok(Value::TypeTag(Arc::new(ty)))
+        }
     }
 }
 

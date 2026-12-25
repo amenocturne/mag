@@ -9,6 +9,7 @@ use crate::error::MagError;
 use crate::profile::Phase;
 use crate::types::MagType;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 fn is_type_declaration(form: &Form) -> bool {
     matches!(form, Form::Type(_))
@@ -395,9 +396,9 @@ pub(super) fn eval_imports(env: &mut Env, module: &Module) -> Result<(), MagErro
 /// however it was reached; two different types are a collision.
 fn one_type<'a>(
     env: &Env,
-    types: &[&'a TypeDecl],
+    types: &[&'a Arc<TypeDecl>],
     collision: impl Fn(&str) -> MagError,
-) -> Result<&'a TypeDecl, MagError> {
+) -> Result<&'a Arc<TypeDecl>, MagError> {
     let identities = types
         .iter()
         .map(|declaration| checker::declared_type_identity(env, declaration))

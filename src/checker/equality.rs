@@ -83,7 +83,7 @@ fn equality_admissible_in(
                 .type_decl(name)
                 .ok_or_else(|| format!("unknown nominal type {name}"))?;
             let substitution = declaration.substitution(arguments);
-            let result = match declaration.body {
+            let result = match &declaration.body {
                 TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => {
                     fields.values().try_for_each(|field| {
                         equality_admissible_in(

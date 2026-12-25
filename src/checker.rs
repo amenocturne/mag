@@ -192,7 +192,10 @@ fn compile_expr(
         Expr::Bool(value) => checked(MagType::Bool, CheckedExprKind::Bool(*value)),
         Expr::Int(value) => checked(MagType::Int, CheckedExprKind::Int(*value)),
         Expr::Float(value) => checked(MagType::Float, CheckedExprKind::Float(*value)),
-        Expr::Str(value) => checked(MagType::String, CheckedExprKind::Str(value.clone())),
+        Expr::Str(value) => {
+            let value = value.as_str().into();
+            checked(MagType::String, CheckedExprKind::Str(value))
+        }
         Expr::Name(name) => {
             let names_value = |path: &str| !all_candidates(env, scopes, path).is_empty();
             match dotted_reference(env, &visible_type_variables(scopes), name, names_value) {

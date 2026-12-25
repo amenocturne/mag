@@ -56,7 +56,7 @@ pub(crate) fn named_field_types(env: &Env, ty: &MagType) -> Option<BTreeMap<Stri
         };
         let decl = env.type_decl(name)?;
         let substitutions = decl.substitution(args);
-        match decl.body {
+        match &decl.body {
             TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => Some(
                 fields
                     .iter()

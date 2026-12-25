@@ -167,7 +167,7 @@ pub(super) fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(
             value,
             Value::TypeTag(actual)
                 if ConcreteType::resolve(env, expected)
-                    .is_ok_and(|expected| actual == &expected)
+                    .is_ok_and(|expected| **actual == expected)
         ),
         MagType::Product(types) => match value {
             Value::List(values) | Value::Product(values) => {

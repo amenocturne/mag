@@ -70,7 +70,7 @@ pub(super) fn descriptor_table(env: &Env, types: &[ConcreteType]) -> Result<Valu
     });
     let entries = declarations
         .into_iter()
-        .map(|(id, ty)| (Value::Str(id), Value::TypeDescriptor(ty)));
+        .map(|(id, ty)| (Value::Str(id.into()), Value::TypeDescriptor(Arc::new(ty))));
     Ok(Value::Map(Arc::new(entries.collect())))
 }
 

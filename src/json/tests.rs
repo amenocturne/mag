@@ -5,11 +5,11 @@ fn env_with_fields(name: &str, fields: BTreeMap<String, MagType>) -> Env {
     let mut env = Env::new();
     env.define(
         name,
-        Value::TypeDecl(crate::checked::TypeDecl {
+        Value::TypeDecl(Arc::new(crate::checked::TypeDecl {
             name: format!("main.{name}"),
             params: vec![],
             body: TypeDeclBody::Fields(FieldTypes::sorted(fields)),
-        }),
+        })),
     );
     env
 }
@@ -81,8 +81,8 @@ fn json_values_are_canonicalized_recursively_at_artifact_serialization() {
     let env = Env::new();
     let first = serde_json::from_str(r#"{"z":{"b":2,"a":1},"a":0}"#).unwrap();
     let second = serde_json::from_str(r#"{"a":0,"z":{"a":1,"b":2}}"#).unwrap();
-    let first = value_to_json(&env, &Value::JsonValue(first)).unwrap();
-    let second = value_to_json(&env, &Value::JsonValue(second)).unwrap();
+    let first = value_to_json(&env, &Value::JsonValue(Arc::new(first))).unwrap();
+    let second = value_to_json(&env, &Value::JsonValue(Arc::new(second))).unwrap();
     assert_eq!(first, second);
     assert_eq!(first.to_string(), r#"{"a":0,"z":{"a":1,"b":2}}"#);
 }
@@ -327,7 +327,7 @@ fn canonical_text_is_the_json_of_a_value_with_sorted_keys() {
         ],
     };
     let schema = crate::schema::TypeSchema::from_concrete(&record).unwrap();
-    let descriptor = Value::TypeDescriptor(adt.clone());
+    let descriptor = Value::TypeDescriptor(Arc::new(adt));
     let map = Value::Map(Arc::new(vec![
         (Value::Str("b".into()), Value::Unit),
         (Value::Str("a".into()), descriptor.clone()),
@@ -340,14 +340,15 @@ fn canonical_text_is_the_json_of_a_value_with_sorted_keys() {
             Value::List(Arc::new(items))
         }),
         ("json".into(), {
-            Value::JsonValue(serde_json::json!({"z": [{"y": 1, "x": 2}], "a": null}))
+            let json = serde_json::json!({"z": [{"y": 1, "x": 2}], "a": null});
+            Value::JsonValue(Arc::new(json))
         }),
         ("map".into(), map.clone()),
         ("nothing".into(), Value::List(Arc::default())),
         ("packed".into(), Value::PackedValue(Arc::new(map))),
-        ("schema".into(), Value::TypeSchema(schema)),
+        ("schema".into(), Value::TypeSchema(Arc::new(schema))),
         ("set".into(), {
-            let items = vec![descriptor, Value::TypeTag(ConcreteType::Int)];
+            let items = vec![descriptor, Value::TypeTag(Arc::new(ConcreteType::Int))];
             Value::Set(Arc::new(items))
         }),
         ("text".into(), Value::Str("\"é\\\n\u{1}".into())),

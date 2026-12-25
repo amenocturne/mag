@@ -36,7 +36,7 @@ impl Text {
 
     fn value(&mut self, env: &Env, value: &Value) -> Result<(), MagError> {
         match value {
-            Value::Str(value) => self.json(value),
+            Value::Str(value) => self.json(&**value),
             Value::TypeTag(ty) | Value::TypeDescriptor(ty) => self.ty(ty),
             Value::List(items) | Value::Product(items) => {
                 self.raw("[");

@@ -1,7 +1,7 @@
 //! What the checker produces and the evaluator runs: checked code, type
 //! declarations and values. The syntax tree is in `authored.rs`.
 
-use crate::types::MagType;
+use crate::types::{ConcreteType, MagType};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ pub struct CheckedExpr {
 #[derive(Debug, Clone)]
 pub enum CheckedExprKind {
     Unit,
-    Str(String),
+    Str(Arc<str>),
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -247,7 +247,7 @@ pub struct TypeDecl {
 #[allow(clippy::enum_variant_names)] // `JsonValue` and `PackedValue` are types of the language
 pub enum Value {
     Unit,
-    Str(String),
+    Str(Arc<str>),
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -259,17 +259,17 @@ pub enum Value {
     Map(Arc<Vec<(Value, Value)>>),
     Set(Arc<Vec<Value>>),
     Fn(Arc<FnValue>),
-    BuiltinFn(String),
+    BuiltinFn(&'static str),
     Type(MagType),
-    TypeDecl(TypeDecl),
-    TypeTag(crate::types::ConcreteType),
-    TypeDescriptor(crate::types::ConcreteType),
-    TypeSchema(crate::schema::TypeSchema),
+    TypeDecl(Arc<TypeDecl>),
+    TypeTag(Arc<ConcreteType>),
+    TypeDescriptor(Arc<ConcreteType>),
+    TypeSchema(Arc<crate::schema::TypeSchema>),
     SemanticTypeId(crate::types::SemanticTypeId),
     PackedValue(Arc<Value>),
-    JsonValue(serde_json::Value),
+    JsonValue(Arc<serde_json::Value>),
     HostInputs(Arc<serde_json::Value>),
-    Artifact(serde_json::Value),
+    Artifact(Arc<serde_json::Value>),
     Adt {
         owner: MagType,
         constructor: ConstructorDeclarationId,

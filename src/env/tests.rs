@@ -1,9 +1,9 @@
 fn declaration(name: &str) -> super::Value {
-    super::Value::TypeDecl(super::TypeDecl {
+    super::Value::TypeDecl(std::sync::Arc::new(super::TypeDecl {
         name: name.into(),
         params: vec![],
         body: crate::checked::TypeDeclBody::Alias(MagType::Int),
-    })
+    }))
 }
 
 #[test]

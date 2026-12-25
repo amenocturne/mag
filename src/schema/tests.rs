@@ -553,11 +553,11 @@ fn recursive_types_are_rejected_before_schema_reification() {
     let mut env = Env::new();
     env.define(
         "main.Node",
-        crate::checked::Value::TypeDecl(crate::checked::TypeDecl {
+        crate::checked::Value::TypeDecl(std::sync::Arc::new(crate::checked::TypeDecl {
             name: "main.Node".into(),
             params: vec![],
             body: crate::checked::TypeDeclBody::Alias(MagType::Named("main.Node".into(), vec![])),
-        }),
+        })),
     );
     let error = TypeSchema::reify(&env, &MagType::Named("main.Node".into(), vec![]))
         .unwrap_err()

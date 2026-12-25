@@ -21,6 +21,7 @@ use error::MagError;
 use profile::{CompileProfiler, Phase};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Resource bounds applied during one compilation.
 /// These limits bound cost and failure; they do not alter successful values.
@@ -172,6 +173,8 @@ fn compile_entry(
     let phase = profiler.map(|profiler| profiler.start_phase(Phase::EntryEvaluate));
     let value = eval::eval_program(&mut env, &module)?;
     drop(phase);
+    // Nothing else holds the artifact then, so it is not copied.
+    drop(env);
 
     let _phase = profiler.map(|profiler| profiler.start_phase(Phase::ArtifactConversion));
     extract_artifact(value, "top-level program")
@@ -179,9 +182,9 @@ fn compile_entry(
 
 fn extract_artifact(value: Value, source: &str) -> Result<serde_json::Value, MagError> {
     match value {
-        Value::Artifact(artifact) => Ok(artifact),
+        Value::Artifact(artifact) => Ok(Arc::unwrap_or_clone(artifact)),
         Value::Typed(inner, types::MagType::Artifact) => {
-            extract_artifact(inner.as_ref().clone(), source)
+            extract_artifact(Arc::unwrap_or_clone(inner), source)
         }
         other => Err(MagError::Eval(format!(
             "{source} must return Artifact, got {}",

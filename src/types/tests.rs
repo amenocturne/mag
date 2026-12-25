@@ -10,11 +10,11 @@ fn env_with_types() -> Env {
     ] {
         env.define(
             local,
-            Value::TypeDecl(TypeDecl {
+            Value::TypeDecl(std::sync::Arc::new(TypeDecl {
                 name: format!("main.{local}"),
                 params: vec![],
                 body: TypeDeclBody::Fields(FieldTypes::sorted(fields)),
-            }),
+            })),
         );
     }
     env
