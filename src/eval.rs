@@ -316,12 +316,20 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
 /// A native map or set keeps the type it was checked at, which an empty one
 /// could not say itself. So does the record that `assoc` returns.
 fn with_checked_type(env: &Env, value: Value, ty: &MagType) -> Value {
-    match runtime_type(env, ty) {
-        ty @ (MagType::Map(_, _) | MagType::Set(_)) => Value::Typed(Arc::new(value), ty),
-        ty @ MagType::Named(_, _) if matches!(value, Value::Fields(_)) => {
-            Value::Typed(Arc::new(value), ty)
-        }
-        _ => value,
+    let is_record = matches!(value, Value::Fields(_));
+    let keeps = |ty: &MagType| match ty {
+        MagType::Map(_, _) | MagType::Set(_) => true,
+        MagType::Named(_, _) => is_record,
+        _ => false,
+    };
+    if !keeps(ty) && !matches!(ty, MagType::Var(_)) {
+        return value;
+    }
+    let ty = runtime_type(env, ty);
+    if keeps(&ty) {
+        Value::Typed(Arc::new(value), ty)
+    } else {
+        value
     }
 }
 

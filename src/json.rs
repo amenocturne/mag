@@ -38,10 +38,10 @@ pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Valu
         Value::TypeSchema(schema) => serde_json::to_value(&**schema)
             .map_err(|e| MagError::Eval(format!("serialize type schema: {e}"))),
         Value::SemanticTypeId(id) => Ok(id.as_str().into()),
-        Value::PackedValue(value) => Ok(serde_json::json!({
-            "$mag": "packed-value",
-            "value": value_to_json(env, value)?,
-        })),
+        Value::PackedValue(value) => Ok(json_object([
+            ("$mag", "packed-value".into()),
+            ("value", value_to_json(env, value)?),
+        ])),
         Value::JsonValue(value) => Ok(canonicalize_json(value.as_ref().clone())),
         Value::HostInputs(_) => Err(MagError::Eval(
             "compiler host inputs cannot enter an artifact".into(),
@@ -57,16 +57,19 @@ pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Valu
                 .map(|value| value_to_json(env, value))
                 .collect::<Result<Vec<_>, _>>()?;
             sort_canonical_json(&mut items);
-            Ok(serde_json::json!({"$mag": "set", "items": items}))
+            Ok(json_object([
+                ("$mag", "set".into()),
+                ("items", serde_json::Value::Array(items)),
+            ]))
         }
         Value::Adt {
             constructor,
             payload,
             ..
-        } => Ok(serde_json::json!({
-            "constructor": constructor.name,
-            "value": value_to_json(env, payload)?,
-        })),
+        } => Ok(json_object([
+            ("constructor", constructor.name.clone().into()),
+            ("value", value_to_json(env, payload)?),
+        ])),
         Value::Fields(v) => Ok(serde_json::Value::Object(
             v.iter()
                 .map(|(key, value)| Ok((key.clone(), value_to_json(env, value)?)))
@@ -117,14 +120,15 @@ fn map_to_json(
         let mut entries = entries
             .iter()
             .map(|(key, value)| {
-                Ok(serde_json::json!([
-                    value_to_json(env, key)?,
-                    value_to_json(env, value)?
-                ]))
+                let entry = vec![value_to_json(env, key)?, value_to_json(env, value)?];
+                Ok(serde_json::Value::Array(entry))
             })
             .collect::<Result<Vec<_>, MagError>>()?;
         sort_canonical_json(&mut entries);
-        Ok(serde_json::json!({"$mag":"map", "entries":entries}))
+        Ok(json_object([
+            ("$mag", "map".into()),
+            ("entries", serde_json::Value::Array(entries)),
+        ]))
     }
 }
 
@@ -152,7 +156,7 @@ pub(crate) fn json_text(value: &serde_json::Value) -> String {
 }
 
 fn sort_canonical_json(values: &mut [serde_json::Value]) {
-    values.sort_by_key(json_text);
+    values.sort_by_cached_key(json_text);
 }
 
 fn exact_envelope<'a>(
@@ -203,6 +207,7 @@ fn reject_duplicate_map_keys(env: &Env, entries: &[(Value, Value)]) -> Result<()
     Ok(())
 }
 
+/// An object of finished parts. `serde_json::json!` would copy each of them.
 pub(crate) fn json_object<const N: usize>(
     fields: [(&str, serde_json::Value); N],
 ) -> serde_json::Value {
