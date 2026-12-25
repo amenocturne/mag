@@ -104,21 +104,38 @@ record a constructor declares inline has a colon after the module, as in
 `<program>:Decision.Rejected`, so it is never the type `Rejected` of a module
 called `Decision`.
 
-Descriptor operations do not forge witnesses or cast values:
+`type_shape` of the module `core.type_shape` shows one layer of a type as an
+ordinary value to `match` on. The types inside that layer are
+`TypeDescriptor`s, so a program goes deeper by asking for their shape in turn:
 
-- `type_constructor(descriptor)` returns the qualified nominal owner name, or
-  an empty string for a non-nominal type.
-- `adt_constructor_payload(descriptor, name)` returns the payload descriptor for
-  a constructor owned by an ADT and rejects non-ADT owners or unknown names.
-- `type_arguments(descriptor)` returns the nominal owner's generic arguments,
-  or an empty list for a non-nominal type.
-- `type_components(descriptor)` returns immediate nested descriptors: nominal
-  arguments followed by record fields (name order), a newtype's underlying
-  type, or ADT payloads (constructor order); collection items, map key/value,
-  and product components retain their structural order. Primitives have none.
-- `list_type(descriptor)` constructs the descriptor of the ordinary native
-  `List` type. `descriptor_schema(descriptor)` derives its validation schema.
-  Neither operation converts a value.
+| Constructor of `TypeShape` | Holds |
+| --- | --- |
+| `Primitive(String)` | `Unit`, `Bool`, `Int`, `Float`, `String` or `JsonValue` |
+| `Record {name, arguments, fields}` | the fields as `TypeMember`s |
+| `Newtype {name, arguments, target}` | the type it is declared with |
+| `Sum {name, arguments, constructors}` | the constructors as `TypeMember`s, with their payloads |
+| `List(TypeDescriptor)`, `Set(TypeDescriptor)` | the type of the elements |
+| `Map {key, value}` | both types |
+| `Product(List<TypeDescriptor>)` | the types of the parts, in order |
+
+A `TypeMember` is a record of a `name` and a `type`. Fields and constructors
+come in the order of their names, because the order of a declaration is not a
+part of the type. A constructor without a payload has the payload `Unit`. The
+`name` of a type is its full name, such as `core.types.Option`, and `arguments`
+are the types it is applied to. A transparent alias has the shape of its target.
+
+```mag
+import core.type_shape.{type_shape}
+
+let is_pair: fn(TypeDescriptor) -> Bool = |of| => match type_shape(of) {
+  case Product(parts) => (=)(count(parts), 2),
+  case _ => false,
+}
+```
+
+Two more operations make something from a descriptor. `list_type(descriptor)`
+is the descriptor of the `List` of that type, and `descriptor_schema(descriptor)`
+its validation schema. Nothing makes a value of a type from its descriptor.
 
 `packed_path_strings(packed, path, list)` inspects a record path inside a
 compiler-packed value: the path must hold a String or, when `list` is true, a

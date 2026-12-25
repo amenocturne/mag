@@ -7,7 +7,7 @@ use super::messages::written_type;
 use super::names::CheckedScope;
 use super::records::{field_type, named_field_types};
 use super::resolve::resolve_type;
-use super::variables::{inference_variables, leaves_type_open};
+use super::variables::{inference_variables, leaves_type_open, substitute_fully};
 use super::{checked, compile_expr};
 use crate::authored::Expr;
 use crate::checked::{BindingId, CheckedExpr, CheckedExprKind, Value};
@@ -75,17 +75,13 @@ host_input: fn(String, TypeTag<T>) -> T
 type_evidence: fn(TypeTag<T>) -> TypeDescriptor
 type_schema: fn(TypeTag<T>) -> TypeSchema
 type_id: fn(TypeDescriptor) -> SemanticTypeId
-type_constructor: fn(TypeDescriptor) -> String
-type_arguments: fn(TypeDescriptor) -> List<TypeDescriptor>
-type_components: fn(TypeDescriptor) -> List<TypeDescriptor>
+__type_shape: fn(TypeDescriptor, fn(String, TypeDescriptor) -> T, fn(String) -> U, fn(String, List<TypeDescriptor>, List<T>) -> U, fn(String, List<TypeDescriptor>, TypeDescriptor) -> U, fn(String, List<TypeDescriptor>, List<T>) -> U, fn(TypeDescriptor) -> U, fn(TypeDescriptor) -> U, fn(TypeDescriptor, TypeDescriptor) -> U, fn(List<TypeDescriptor>) -> U) -> U
 list_type: fn(TypeDescriptor) -> TypeDescriptor
-adt_constructor_payload: fn(TypeDescriptor, String) -> TypeDescriptor
 value_type_id: fn(T, TypeTag<T>) -> SemanticTypeId
 value_type_id: fn(T, TypeDescriptor) -> SemanticTypeId
 value_type_evidence: fn(T, TypeDescriptor) -> TypeDescriptor
 conforms: fn(T, TypeDescriptor) -> Bool
 descriptor_schema: fn(TypeDescriptor) -> TypeSchema
-descriptor_accepts: fn(TypeDescriptor, TypeDescriptor) -> Bool
 descriptor_accepts_value: fn(TypeDescriptor, TypeDescriptor) -> Bool
 descriptor_input_covered_by: fn(TypeDescriptor, List<TypeDescriptor>) -> Bool
 descriptor_input_assignments: fn(TypeDescriptor, List<TypeDescriptor>) -> List<Int>
@@ -467,14 +463,16 @@ pub(super) fn infer_builtin<E: From<MagError>>(
                 return Err(MagError::Type(format!("no type rule for builtin {name}")).into());
             };
             exact(params.len())?;
+            let mut known = HashMap::new();
             for (index, parameter) in params.iter().enumerate() {
                 let actual = argument(index)?;
                 // A variable here takes a value of any type.
                 if !matches!(parameter, MagType::Var(_)) {
-                    fits(&actual, parameter)?;
+                    compatible_static(env, &actual, parameter, &mut known)
+                        .map_err(MagError::Type)?;
                 }
             }
-            Ok((**result).clone())
+            Ok(substitute_fully(result, &known))
         }
     }
 }
@@ -567,6 +565,7 @@ pub(super) fn compile_builtin_call(
             return compile_collection_builtin(env, scopes, name, id, expressions, expected);
         }
         ("fold", _) => return compile_fold_builtin(env, scopes, id, expressions, expected),
+        ("__type_shape", _) => return compile_type_shape_builtin(env, scopes, id, expressions),
         _ => {}
     }
     let mut args = Vec::<CheckedExpr>::with_capacity(expressions.len());
@@ -712,4 +711,32 @@ fn compile_fold_builtin(
     }
     let output = init.ty.clone();
     Ok(builtin_call(id, vec![callback, init, collection], output))
+}
+
+/// What the first function makes of a field or a constructor is what the ones after
+/// it take, so each argument is checked with the types that those before it say.
+fn compile_type_shape_builtin(
+    env: &Env,
+    scopes: &[CheckedScope],
+    id: BindingId,
+    expressions: &[Expr],
+) -> Result<CheckedExpr, MagError> {
+    let [MagType::Function(params, result)] = builtin_types("__type_shape") else {
+        unreachable!("__type_shape has one type, of a function")
+    };
+    if expressions.len() != params.len() {
+        return Err(MagError::Arity {
+            expected: params.len(),
+            got: expressions.len(),
+        });
+    }
+    let mut known = HashMap::new();
+    let mut args = Vec::with_capacity(params.len());
+    for (expression, parameter) in expressions.iter().zip(params) {
+        let parameter = substitute_fully(parameter, &known);
+        let argument = compile_expr(env, scopes, expression, Some(&parameter))?;
+        compatible_static(env, &argument.ty, &parameter, &mut known).map_err(MagError::Type)?;
+        args.push(argument);
+    }
+    Ok(builtin_call(id, args, substitute_fully(result, &known)))
 }

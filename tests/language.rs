@@ -201,29 +201,216 @@ artifact {text: type_evidence(type_tag<Result<String, Int>>()), bool: type_evide
     assert_eq!(artifact["schema"]["root"]["owner_id"], artifact["text_id"]);
 }
 
+/// Compiles a program that uses the core library.
+fn compile_with_core(source: &str) -> Result<Value, MagError> {
+    mag::compile(
+        CompileRequest {
+            source,
+            source_dir: Path::new("."),
+            inputs: json!({}),
+            module_roots: &[Path::new(env!("CARGO_MANIFEST_DIR")).join("lib")],
+            options: CompilerOptions::default(),
+        },
+        None,
+    )
+}
+
+const SHAPES: &str = r#"
+import core.type_shape.{TypeShape, type_shape}
+type Box<T> {value: T, count: Int}
+type Alias<T> = Box<T>
+newtype Label<T> = List<T>
+type Choice<T> = Text(T) | Pair {left: Int, right: T} | Nothing
+let evidence<T>: fn() -> TypeDescriptor = | | => type_evidence(type_tag<T>())
+let shape<T>: fn() -> TypeShape = | | => type_shape(evidence<T>())
+"#;
+
 #[test]
-fn type_descriptor_operations_preserve_nested_arguments_aliases_and_schemas() {
+fn a_type_shape_shows_one_layer_of_every_kind_of_type() {
+    let artifact = compile_with_core(&format!(
+        r#"{SHAPES}
+let part: fn(TypeDescriptor) -> TypeDescriptor = |it| => it
+artifact {{
+  primitives: [
+    shape<Unit>(), shape<Bool>(), shape<Int>(), shape<Float>(), shape<String>(), shape<JsonValue>(),
+  ],
+  record: shape<Box<Bool>>(),
+  alias: (=)(shape<Alias<Bool>>(), shape<Box<Bool>>()),
+  newtype_: shape<Label<Bool>>(),
+  sum: shape<Choice<Bool>>(),
+  list: shape<List<Bool>>(),
+  set: shape<Set<Bool>>(),
+  map: shape<Map<String, Bool>>(),
+  product: shape<(Bool, String, (Bool, Bool))>(),
+  a_map_is_no_pair: (=)(shape<Map<Bool, Bool>>(), shape<(Bool, Bool)>()),
+  // The parts are types like any other.
+  inner: match shape<Label<Box<Bool>>>() {{
+    case Newtype(outer) => match type_shape(outer.target) {{
+      case List(item) => type_shape(item),
+      case _ => fail("no list"),
+    }},
+    case _ => fail("no newtype"),
+  }},
+}}
+"#
+    ))
+    .unwrap();
+
+    let primitive = |name: &str| json!({"kind": "primitive", "name": name});
+    let (bool, int, string) = (primitive("Bool"), primitive("Int"), primitive("String"));
+    let shape = |kind: &str, value: Value| json!({"constructor": kind, "value": value});
+    let names = ["Unit", "Bool", "Int", "Float", "String", "JsonValue"];
+    assert_eq!(
+        artifact["primitives"],
+        json!(names.map(|name| shape("Primitive", json!(name))))
+    );
+    let record = shape(
+        "Record",
+        json!({
+            "name": "<program>.Box",
+            "arguments": [bool],
+            // By name, not as they are declared.
+            "fields": [{"name": "count", "type": int}, {"name": "value", "type": bool}],
+        }),
+    );
+    assert_eq!(artifact["record"], record);
+    assert_eq!(artifact["inner"], record);
+    assert_eq!(artifact["alias"], true);
+    assert_eq!(
+        artifact["newtype_"],
+        shape(
+            "Newtype",
+            json!({
+                "name": "<program>.Label",
+                "arguments": [bool],
+                "target": {"kind": "list", "item": bool},
+            })
+        )
+    );
+    let sum = &artifact["sum"];
+    assert_eq!(sum["constructor"], "Sum");
+    assert_eq!(sum["value"]["name"], "<program>.Choice");
+    assert_eq!(sum["value"]["arguments"], json!([bool]));
+    let constructors = sum["value"]["constructors"].as_array().unwrap();
+    assert_eq!(
+        constructors[0],
+        json!({"name": "Nothing", "type": primitive("Unit")})
+    );
+    assert_eq!(constructors[1]["name"], "Pair");
+    assert_eq!(constructors[1]["type"]["name"], "<program>:Choice.Pair");
+    assert_eq!(constructors[2], json!({"name": "Text", "type": bool}));
+    assert_eq!(artifact["list"], shape("List", bool.clone()));
+    assert_eq!(artifact["set"], shape("Set", bool.clone()));
+    assert_eq!(
+        artifact["map"],
+        shape("Map", json!({"key": string, "value": bool}))
+    );
+    assert_eq!(
+        artifact["product"],
+        shape(
+            "Product",
+            json!([bool, string, {"kind": "product", "items": [bool, bool]}])
+        )
+    );
+    assert_eq!(artifact["a_map_is_no_pair"], false);
+}
+
+#[test]
+fn a_library_can_print_and_search_types_by_their_shape() {
+    let artifact = compile_with_core(&format!(
+        r#"{SHAPES}
+import core.type_shape.{{TypeMember}}
+let joined: fn(List<String>) -> String = |texts| => fold(
+  |all, text| => if (=)(all, "") then text else str(all, ", ", text), "", texts,
+)
+let named: fn(String, List<TypeDescriptor>) -> String = |name, arguments| =>
+  if (=)(count(arguments), 0) then name else str(name, "<", joined(map(show, arguments)), ">")
+let show: fn(TypeDescriptor) -> String = |it| => match type_shape(it) {{
+  case Primitive(name) => name,
+  case Record(record) => named(record.name, record.arguments),
+  case Newtype(newtype_) => named(newtype_.name, newtype_.arguments),
+  case Sum(sum) => named(sum.name, sum.arguments),
+  case List(item) => named("List", [item]),
+  case Set(item) => named("Set", [item]),
+  case Map(entry) => named("Map", [entry.key, entry.value]),
+  case Product(parts) => str("(", joined(map(show, parts)), ")"),
+}}
+let types: fn(List<TypeMember>) -> List<TypeDescriptor> = |members| => map(|member| => member.type, members)
+let parts: fn(TypeDescriptor) -> List<TypeDescriptor> = |it| => match type_shape(it) {{
+  case Primitive(_) => [],
+  case Record(record) => types(record.fields),
+  case Newtype(newtype_) => [newtype_.target],
+  case Sum(sum) => types(sum.constructors),
+  case List(item) => [item],
+  case Set(item) => [item],
+  case Map(entry) => [entry.key, entry.value],
+  case Product(items) => items,
+}}
+let mentions: fn(TypeDescriptor, TypeDescriptor) -> Bool = |it, wanted| =>
+  if (=)(it, wanted) then true else {{
+    not((=)(count(filter(|part| => mentions(part, wanted), parts(it))), 0))
+  }}
+let nested = evidence<Map<String, List<Choice<(Label<Bool>, Set<Int>)>>>>()
+artifact {{
+  shown: show(nested),
+  found: map(|wanted| => mentions(nested, wanted), [evidence<Bool>(), evidence<Label<Bool>>(), evidence<Label<Int>>(), evidence<Float>()]),
+}}
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({
+            "shown": "Map<String, List<<program>.Choice<(<program>.Label<Bool>, Set<Int>)>>>",
+            "found": [true, true, false, false],
+        })
+    );
+}
+
+#[test]
+fn the_functions_that_make_a_type_shape_are_checked_against_each_other() {
+    let program = |record: &str| {
+        format!(
+            r#"
+type Pair {{left: Int, right: String}}
+let field: fn(String, TypeDescriptor) -> String = |name, it| => name
+let record: fn(String, List<TypeDescriptor>, List<{record}>) -> List<String> = |name, arguments, fields| => []
+let whole: fn(String, List<TypeDescriptor>, TypeDescriptor) -> List<String> = |name, arguments, target| => []
+let sum: fn(String, List<TypeDescriptor>, List<String>) -> List<String> = |name, arguments, constructors| => constructors
+let one: fn(TypeDescriptor) -> List<String> = |it| => ["one"]
+let two: fn(TypeDescriptor, TypeDescriptor) -> List<String> = |key, value| => ["two"]
+let more: fn(List<TypeDescriptor>) -> List<String> = |items| => map(|it| => "more", items)
+let primitive: fn(String) -> List<String> = |name| => [name]
+let kinds = map(
+  |it| => {{
+    // Nothing states the type of this binding.
+    let kind = __type_shape(it, field, primitive, record, whole, sum, one, one, two, more)
+    kind
+  }},
+  [type_evidence(type_tag<Int>()), type_evidence(type_tag<Pair>()), type_evidence(type_tag<Set<Int>>())],
+)
+artifact(kinds)
+"#
+        )
+    };
+    let root = workspace("type-shape-makers");
+    assert_eq!(
+        compile(&program("String"), &root).unwrap(),
+        json!([["Int"], [], ["one"]])
+    );
+    let error = compile(&program("Int"), &root).unwrap_err().to_string();
+    assert!(error.contains("_ was String, got Int"), "{error}");
+}
+
+#[test]
+fn a_list_type_and_a_schema_are_made_from_a_descriptor() {
     let root = workspace("descriptor-operations");
     let artifact = compile(
         r#"
-        type Box<T> {value: T}
-type Pair<Left, Right> {left: Left, right: Right}
-type Choice = Text(String) | Count(Int)
+type Box<T> {value: T}
 type Alias<T> = Box<T>
-let pair = type_evidence(type_tag<Pair<String, Box<Int>>>() )
-let alias = type_evidence(type_tag<Alias<Bool>>())
-let listed = list_type(alias)
+let listed = list_type(type_evidence(type_tag<Alias<Bool>>()))
 artifact {
-  constructor: type_constructor(pair),
-  arguments: type_arguments(pair),
-  alias_constructor: type_constructor(alias),
-  alias_arguments: type_arguments(alias),
-  primitive_constructor: type_constructor(type_evidence(type_tag<String>())),
-  constructor_payload: adt_constructor_payload(type_evidence(type_tag<Choice>()), "Count"),
-  primitive_arguments: type_arguments(type_evidence(type_tag<String>())),
-  components: type_components(pair),
-  list_components: type_components(listed),
-  primitive_components: type_components(type_evidence(type_tag<String>())),
   listed: listed,
   descriptor_schema: descriptor_schema(listed),
   tag_schema: type_schema(type_tag<List<Box<Bool>>>()),
@@ -233,24 +420,6 @@ artifact {
     )
     .unwrap();
 
-    assert_eq!(artifact["constructor"], "<program>.Pair");
-    assert_eq!(artifact["arguments"][0]["name"], "String");
-    assert_eq!(artifact["arguments"][1]["name"], "<program>.Box");
-    assert_eq!(artifact["arguments"][1]["arguments"][0]["name"], "Int");
-    assert_eq!(artifact["alias_constructor"], "<program>.Box");
-    assert_eq!(artifact["constructor_payload"]["name"], "Int");
-    assert_eq!(artifact["alias_arguments"][0]["name"], "Bool");
-    assert_eq!(artifact["primitive_constructor"], "");
-    assert_eq!(artifact["primitive_arguments"], json!([]));
-    assert_eq!(artifact["primitive_components"], json!([]));
-    assert_eq!(artifact["components"].as_array().unwrap().len(), 4);
-    assert_eq!(artifact["components"][0], artifact["arguments"][0]);
-    assert_eq!(artifact["components"][2], artifact["arguments"][0]);
-    assert_eq!(artifact["components"][3], artifact["arguments"][1]);
-    assert_eq!(
-        artifact["list_components"],
-        json!([artifact["listed"]["item"]])
-    );
     assert_eq!(artifact["listed"]["kind"], "list");
     assert_eq!(artifact["listed"]["item"]["name"], "<program>.Box");
     assert_eq!(artifact["descriptor_schema"], artifact["tag_schema"]);
@@ -2583,16 +2752,14 @@ fn the_program_and_a_module_called_main_may_declare_different_types_of_one_name(
         r#"import main as imported
 type Item {count: Int}
 artifact {
-  own: type_constructor(type_evidence(type_tag<Item>())),
-  imported: type_constructor(type_evidence(type_tag<imported.Item>())),
+  own: type_evidence(type_tag<Item>()),
+  imported: type_evidence(type_tag<imported.Item>()),
 }"#,
         &root,
     )
     .unwrap();
-    assert_eq!(
-        artifact,
-        json!({"own": "<program>.Item", "imported": "main.Item"})
-    );
+    assert_eq!(artifact["own"]["name"], "<program>.Item");
+    assert_eq!(artifact["imported"]["name"], "main.Item");
 }
 
 #[test]
@@ -3826,7 +3993,7 @@ fn a_value_and_a_type_of_one_name_do_not_meet() {
         ("let Int = 5\nlet next: Int = Int\nartifact {result: next}", json!(5)),
         // The parameter `T` has the type `T`, whose name the body still means.
         (
-            "let tag<T>: fn(T) -> TypeTag<T> = |T| => type_tag<T>()\nlet same = descriptor_accepts(type_evidence(tag(1)), type_evidence(type_tag<Int>()))\nartifact {result: same}",
+            "let tag<T>: fn(T) -> TypeTag<T> = |T| => type_tag<T>()\nlet same = (=)(type_evidence(tag(1)), type_evidence(type_tag<Int>()))\nartifact {result: same}",
             json!(true),
         ),
     ] {

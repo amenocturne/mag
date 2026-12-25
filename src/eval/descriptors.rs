@@ -1,12 +1,66 @@
 //! The builtins that a graph of agents is checked and built with.
 
 use super::builtins::list;
+use super::call::apply;
 use crate::checked::Value;
 use crate::env::Env;
 use crate::error::MagError;
-use crate::types::{ConcreteType, InputAssignmentError};
+use crate::types::{ConcreteNamedBody, ConcreteType, InputAssignmentError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// One layer of a type, by the functions a program gives for it: `makers` are one for
+/// a field or a constructor, and one for each kind of type, as [`ConcreteType`] has
+/// them. So the type of the result is declared in MAG.
+pub(super) fn type_shape(
+    env: &Env,
+    ty: &ConcreteType,
+    makers: &[Value],
+) -> Result<Value, MagError> {
+    let [member, primitive, record, newtype, sum, list_of, set_of, map_of, product] = makers else {
+        return Err(MagError::Eval("no maker for each kind of type".into()));
+    };
+    let text = |text: &str| Value::Str(text.into());
+    let part = |ty: &ConcreteType| Value::TypeDescriptor(Arc::new(ty.clone()));
+    let parts = |types: &[ConcreteType]| list(types.iter().map(part));
+    let member = |name: &str, ty: &ConcreteType| apply(env, member, &[text(name), part(ty)]);
+    let (maker, arguments) = match ty {
+        ConcreteType::JsonValue => (primitive, vec![text("JsonValue")]),
+        ConcreteType::Unit => (primitive, vec![text("Unit")]),
+        ConcreteType::Bool => (primitive, vec![text("Bool")]),
+        ConcreteType::Int => (primitive, vec![text("Int")]),
+        ConcreteType::Float => (primitive, vec![text("Float")]),
+        ConcreteType::String => (primitive, vec![text("String")]),
+        ConcreteType::Named {
+            name,
+            arguments,
+            body: ConcreteNamedBody::Fields { fields },
+        } => {
+            let fields = fields.iter().map(|(name, ty)| member(name, ty));
+            let fields = list(fields.collect::<Result<Vec<_>, _>>()?.into_iter());
+            (record, vec![text(name), parts(arguments), fields])
+        }
+        ConcreteType::Named {
+            name,
+            arguments,
+            body: ConcreteNamedBody::Alias { ty },
+        } => (newtype, vec![text(name), parts(arguments), part(ty)]),
+        ConcreteType::Adt {
+            name,
+            arguments,
+            constructors,
+        } => {
+            let members = constructors.iter().map(|it| member(&it.name, &it.payload));
+            let members = list(members.collect::<Result<Vec<_>, _>>()?.into_iter());
+            (sum, vec![text(name), parts(arguments), members])
+        }
+        ConcreteType::List { item } => (list_of, vec![part(item)]),
+        ConcreteType::Set { item } => (set_of, vec![part(item)]),
+        ConcreteType::Map { key, value } => (map_of, vec![part(key), part(value)]),
+        ConcreteType::Product { items } => (product, vec![parts(items)]),
+    };
+    apply(env, maker, &arguments)
+}
 
 /// For each source, the position in the product `target` that it feeds, or -1 when
 /// it feeds the whole input.

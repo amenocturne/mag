@@ -2,7 +2,7 @@
 
 use super::call::apply;
 use super::conformance::validate_value;
-use super::descriptors::{descriptor_table, input_assignments};
+use super::descriptors::{descriptor_table, input_assignments, type_shape};
 use super::values::{equal, raw, truthy, value_string};
 use crate::checked::Value;
 use crate::env::Env;
@@ -316,43 +316,10 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
         ("value_type_evidence", [_, ty]) => {
             Ok(Value::TypeDescriptor(descriptor(name, ty)?.clone()))
         }
-        ("type_constructor", [ty]) => Ok(Value::Str(match &**descriptor(name, ty)? {
-            ConcreteType::Named { name, .. } | ConcreteType::Adt { name, .. } => {
-                name.as_str().into()
-            }
-            _ => "".into(),
-        })),
-        ("type_arguments", [ty]) => Ok(descriptors(match &**descriptor(name, ty)? {
-            ConcreteType::Named { arguments, .. } | ConcreteType::Adt { arguments, .. } => {
-                arguments.as_slice()
-            }
-            _ => &[],
-        })),
-        ("type_components", [ty]) => Ok(descriptors(descriptor(name, ty)?.parts())),
+        ("__type_shape", [ty, makers @ ..]) => type_shape(env, descriptor(name, ty)?, makers),
         ("list_type", [ty]) => {
             let item = Box::new(descriptor(name, ty)?.as_ref().clone());
             Ok(Value::TypeDescriptor(Arc::new(ConcreteType::List { item })))
-        }
-        ("adt_constructor_payload", [ty, constructor]) => {
-            let ty = descriptor(name, ty)?;
-            let constructor = text(
-                constructor,
-                "adt_constructor_payload expects a constructor name",
-            )?;
-            let ConcreteType::Adt { constructors, .. } = &**ty else {
-                return Err(MagError::Type(
-                    "adt_constructor_payload requires an ADT owner".into(),
-                ));
-            };
-            let member = constructors
-                .iter()
-                .find(|member| member.name == constructor);
-            let member = member.ok_or_else(|| {
-                MagError::Type(format!(
-                    "constructor {constructor} is not a member of this ADT"
-                ))
-            })?;
-            Ok(Value::TypeDescriptor(Arc::new(member.payload.clone())))
         }
         ("conforms", [value, ty]) => {
             let ty = descriptor(name, ty)?.to_mag_type();
@@ -362,17 +329,9 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             let value = crate::json::json_text(&crate::json::value_to_json(env, value)?);
             Ok(Value::Bool(schema.validate_json(&value).ok))
         }
-        ("descriptor_accepts" | "descriptor_accepts_value", [target, source]) => {
-            let (Value::TypeDescriptor(target), Value::TypeDescriptor(source)) =
-                (raw(target), raw(source))
-            else {
-                return Err(expects(name, "TypeDescriptor arguments"));
-            };
-            Ok(Value::Bool(if name == "descriptor_accepts_value" {
-                target.accepts(source)
-            } else {
-                target.accepts_edge_source(source)
-            }))
+        ("descriptor_accepts_value", [target, source]) => {
+            let (target, source) = (descriptor(name, target)?, descriptor(name, source)?);
+            Ok(Value::Bool(target.accepts(source)))
         }
         (
             "descriptor_input_covered_by"
@@ -542,14 +501,6 @@ fn descriptor_list(name: &str, value: &Value) -> Result<Vec<ConcreteType>, MagEr
 
 pub(super) fn list(items: impl Iterator<Item = Value>) -> Value {
     Value::List(Arc::new(items.collect()))
-}
-
-fn descriptors<'a>(types: impl IntoIterator<Item = &'a ConcreteType>) -> Value {
-    list(
-        types
-            .into_iter()
-            .map(|ty| Value::TypeDescriptor(Arc::new(ty.clone()))),
-    )
 }
 
 fn count(items: usize) -> Value {

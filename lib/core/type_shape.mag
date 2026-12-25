@@ -1,0 +1,33 @@
+// What a type is made of. type_shape shows one layer of it, and the types in
+// that layer are TypeDescriptors again: match on the shape of a part to go on.
+
+// Fields and constructors come in the order of their names, because the order
+// in which a type declares them is not a part of it. A constructor without a
+// payload has the type Unit, as one that declares Unit.
+type TypeMember {name: String, `type`: TypeDescriptor}
+
+// name is the full name of a type, such as core.types.Option. A newtype has the
+// type it is declared with as its target. A transparent alias has no shape of
+// its own: it is the type it stands for.
+type TypeShape =
+  | Primitive(String)
+  | Record {name: String, arguments: List<TypeDescriptor>, fields: List<TypeMember>}
+  | Newtype {name: String, arguments: List<TypeDescriptor>, target: TypeDescriptor}
+  | Sum {name: String, arguments: List<TypeDescriptor>, constructors: List<TypeMember>}
+  | List(TypeDescriptor)
+  | Set(TypeDescriptor)
+  | Map {key: TypeDescriptor, value: TypeDescriptor}
+  | Product(List<TypeDescriptor>)
+
+let type_shape: fn(TypeDescriptor) -> TypeShape = |of| => __type_shape(
+  of,
+  |name, type_| => TypeMember {name: name, `type`: type_},
+  |name| => TypeShape.Primitive(name),
+  |name, arguments, fields| => TypeShape.Record(name, arguments, fields),
+  |name, arguments, target| => TypeShape.Newtype(name, arguments, target),
+  |name, arguments, constructors| => TypeShape.Sum(name, arguments, constructors),
+  |item| => TypeShape.List(item),
+  |item| => TypeShape.Set(item),
+  |key, value| => TypeShape.Map(key, value),
+  |parts| => TypeShape.Product(parts),
+)
