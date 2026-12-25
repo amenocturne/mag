@@ -63,7 +63,7 @@ fn group_by_defensively_rejects_a_runtime_non_string_key() {
     let error = builtin(
         &env,
         "group_by",
-        &[Value::BuiltinFn("count".into()), values],
+        &[Value::BuiltinFn("count"), values],
     )
     .unwrap_err();
 

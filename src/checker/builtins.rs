@@ -496,7 +496,7 @@ pub(super) fn collides_with_builtin(env: &Env, name: &str, candidate: &MagType) 
 
 pub(super) fn builtin_id(env: &Env, name: &str) -> Option<BindingId> {
     env.lookup_candidate_ids(name).into_iter().find(
-        |id| matches!(env.ready_binding(*id), Ok(Value::BuiltinFn(ref builtin)) if *builtin == name),
+        |id| matches!(env.ready_binding(*id), Ok(Value::BuiltinFn(builtin)) if builtin == name),
     )
 }
 
