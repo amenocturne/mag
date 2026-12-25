@@ -298,31 +298,29 @@ fn env_candidates(env: &Env, name: &str) -> Vec<CheckedCandidate> {
     env.lookup_candidate_ids(name)
         .into_iter()
         .filter_map(|id| {
-            env.binding_metadata(id)
-                .and_then(|metadata| metadata.ty)
-                .map(|ty| {
-                    let (generic_binders, parameter_names) = match env.ready_binding(id) {
-                        Ok(Value::Fn(function)) => (
-                            function.checked.type_params.clone(),
-                            Some(
-                                function
-                                    .checked
-                                    .params
-                                    .iter()
-                                    .map(|parameter| parameter.name.clone())
-                                    .collect(),
-                            ),
+            env.binding_type(id).map(|ty| {
+                let (generic_binders, parameter_names) = match env.ready_binding(id) {
+                    Ok(Value::Fn(function)) => (
+                        function.checked.type_params.clone(),
+                        Some(
+                            function
+                                .checked
+                                .params
+                                .iter()
+                                .map(|parameter| parameter.name.clone())
+                                .collect(),
                         ),
-                        _ => (vec![], None),
-                    };
-                    CheckedCandidate {
-                        id,
-                        ty,
-                        generic_binders,
-                        parameter_names,
-                        open_value: None,
-                    }
-                })
+                    ),
+                    _ => (vec![], None),
+                };
+                CheckedCandidate {
+                    id,
+                    ty,
+                    generic_binders,
+                    parameter_names,
+                    open_value: None,
+                }
+            })
         })
         .collect()
 }

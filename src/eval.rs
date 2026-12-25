@@ -23,7 +23,7 @@ use crate::profile::Phase;
 use crate::types::{ConcreteType, MagType};
 use call::{apply_with_signature, open_call_error};
 use conformance::checked_typed_value;
-use force::{enter_call_binding, enter_force, force_stack_active};
+use force::{cycle_error, enter_call_binding, enter_force, force_stack_active};
 use imports::eval_imports;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -150,12 +150,12 @@ fn eval_checked_block(env: &mut Env, block: &CheckedBlock) -> Result<Value, MagE
 }
 
 fn force_binding(env: &mut Env, id: BindingId) -> Result<Value, MagError> {
-    let binding = env.active_binding(id)?;
-    let _force = enter_force(env, id, binding).inspect_err(|_| env.profile_force_cycle())?;
-    let initializer = match env.begin_force(binding)? {
+    let (binding, initializer) = match env.begin_force(id)? {
         BindingForce::Ready(value) => return Ok(value),
-        BindingForce::Initialize(initializer) => initializer,
+        BindingForce::Initialize(binding, initializer) => (binding, initializer),
+        BindingForce::Cycle(binding) => return Err(cycle_error(env, binding)),
     };
+    let _force = enter_force(binding);
     match eval_checked_expr(env, &initializer) {
         Ok(value) => {
             env.end_force(binding, BindingSlot::Ready(value.clone()))?;
@@ -256,7 +256,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 })?;
             let payload = payload.as_ref().clone();
             env.push_scope();
-            env.define_ready(arm.binding.id, &arm.binding.name, payload);
+            env.define_ready(arm.binding.id, payload);
             let result = eval_checked_expr(env, &arm.body);
             env.pop_scope();
             result
@@ -277,7 +277,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 .collect::<BTreeMap<_, _>>();
             let _call_binding = match &callee.kind {
                 CheckedExprKind::BindingRef(id) if force_stack_active() => {
-                    Some(enter_call_binding(env, *id)?)
+                    Some(enter_call_binding(*id))
                 }
                 _ => None,
             };

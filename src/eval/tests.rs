@@ -60,12 +60,7 @@ fn float_equality_preserves_every_bit() {
 fn group_by_defensively_rejects_a_runtime_non_string_key() {
     let env = Env::new();
     let values = Value::List(Arc::new(vec![Value::List(Arc::new(vec![Value::Int(1)]))]));
-    let error = builtin(
-        &env,
-        "group_by",
-        &[Value::BuiltinFn("count"), values],
-    )
-    .unwrap_err();
+    let error = builtin(&env, "group_by", &[Value::BuiltinFn("count"), values]).unwrap_err();
 
     assert_eq!(
         error.to_string(),

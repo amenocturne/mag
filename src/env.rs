@@ -9,6 +9,7 @@ use crate::types::MagType;
 use memo::MemoArg;
 pub(crate) use memo::MemoCall;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -62,15 +63,42 @@ pub enum BindingSlot {
 /// The bindings of one activation of a block, a function or a match arm.
 #[derive(Debug, Default)]
 struct ScopeFrame {
+    /// How many environments have it among their scopes.
+    roots: usize,
+    /// The names that the checker looks up. It has replaced those inside of
+    /// functions with ids.
     names: HashMap<String, Vec<BindingId>>,
-    slots: HashMap<BindingId, BindingSlot>,
+    /// What the type parameters of a call stand for.
+    type_arguments: HashMap<String, MagType>,
+    /// Ordered by id.
+    slots: Vec<(BindingId, BindingSlot)>,
 }
 
 impl ScopeFrame {
+    /// Where the slot of a binding is, or where it would be.
+    fn position(&self, id: BindingId) -> Result<usize, usize> {
+        // A frame gets its bindings in the order of their ids, almost always.
+        match self.slots.last() {
+            Some((last, _)) if *last < id => Err(self.slots.len()),
+            _ => self.slots.binary_search_by_key(&id, |(id, _)| *id),
+        }
+    }
+
+    fn slot(&self, id: BindingId) -> Option<&BindingSlot> {
+        Some(&self.slots[self.position(id).ok()?].1)
+    }
+
+    fn set_slot(&mut self, id: BindingId, slot: BindingSlot) {
+        match self.position(id) {
+            Ok(at) => self.slots[at].1 = slot,
+            Err(at) => self.slots.insert(at, (id, slot)),
+        }
+    }
+
     /// The values of a name, or `None` when this frame does not declare it.
     fn ready_values(&self, name: &str) -> Option<Vec<&Value>> {
         let ids = self.names.get(name)?.iter();
-        let values = ids.filter_map(|id| match self.slots.get(id) {
+        let values = ids.filter_map(|id| match self.slot(*id) {
             Some(BindingSlot::Ready(value)) => Some(value),
             _ => None,
         });
@@ -85,6 +113,26 @@ pub(crate) struct ModuleSource {
     pub(crate) parsed: crate::authored::Module,
 }
 
+/// Ids are counted up from 0, so spreading their bits is enough.
+#[derive(Debug, Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("an id is one number")
+    }
+
+    fn write_u64(&mut self, id: u64) {
+        self.0 = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+
 /// What all environments of one compilation share.
 #[derive(Debug, Default)]
 struct CompilationState {
@@ -93,10 +141,8 @@ struct CompilationState {
     next_frame_id: u64,
     frame_allocations_since_collection: usize,
     frame_collection_interval: usize,
-    bindings: HashMap<BindingId, BindingMetadata>,
-    equality_requirements: HashMap<BindingId, Vec<MagType>>,
-    frames: HashMap<FrameId, ScopeFrame>,
-    frame_roots: HashMap<FrameId, usize>,
+    bindings: IdMap<BindingId, BindingMetadata>,
+    frames: IdMap<FrameId, ScopeFrame>,
     module_sources: HashMap<String, Arc<ModuleSource>>,
     loaded: HashMap<String, BTreeMap<String, Vec<Value>>>,
     semantic_types: HashMap<String, Arc<TypeDecl>>,
@@ -112,38 +158,46 @@ impl CompilationState {
         let id = FrameId(self.next_frame_id);
         self.next_frame_id += 1;
         self.frame_allocations_since_collection += 1;
-        self.frames.insert(id, ScopeFrame::default());
-        self.frame_roots.insert(id, 1);
+        let frame = ScopeFrame {
+            roots: 1,
+            ..ScopeFrame::default()
+        };
+        self.frames.insert(id, frame);
         id
     }
 
     fn release_frame_root(&mut self, frame: FrameId) {
-        if let Some(count) = self.frame_roots.get_mut(&frame) {
-            *count -= 1;
-            if *count == 0 {
-                self.frame_roots.remove(&frame);
-            }
+        if let Some(frame) = self.frames.get_mut(&frame) {
+            frame.roots -= 1;
         }
     }
 
     fn slot(&mut self, binding: ActiveBinding) -> Result<&mut BindingSlot, MagError> {
-        self.frames
+        let frame = self
+            .frames
             .get_mut(&binding.frame)
-            .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?
-            .slots
-            .get_mut(&binding.id)
-            .ok_or_else(|| MagError::Unresolved(format!("binding#{}", binding.id.0)))
+            .ok_or_else(|| MagError::Eval("binding frame was reclaimed".into()))?;
+        match frame.position(binding.id) {
+            Ok(at) => Ok(&mut frame.slots[at].1),
+            Err(_) => Err(unresolved(binding.id)),
+        }
     }
+}
+
+fn unresolved(id: BindingId) -> MagError {
+    MagError::Unresolved(format!("binding#{}", id.0))
 }
 
 fn lock(state: &Mutex<CompilationState>) -> MutexGuard<'_, CompilationState> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Debug, Clone)]
-pub struct BindingMetadata {
-    pub name: String,
-    pub ty: Option<MagType>,
+#[derive(Debug)]
+struct BindingMetadata {
+    name: String,
+    ty: Option<MagType>,
+    /// The types inside its own that have to support equality.
+    equality_requirements: Vec<MagType>,
 }
 
 /// A binding in the activation that holds its value.
@@ -153,10 +207,19 @@ pub struct ActiveBinding {
     frame: FrameId,
 }
 
+impl ActiveBinding {
+    pub fn id(self) -> BindingId {
+        self.id
+    }
+}
+
 #[derive(Debug)]
 pub enum BindingForce {
     Ready(Value),
-    Initialize(Arc<CheckedExpr>),
+    /// The caller evaluates this and passes the result to [`Env::end_force`].
+    Initialize(ActiveBinding, Arc<CheckedExpr>),
+    /// The binding is being initialized: it needs itself.
+    Cycle(ActiveBinding),
 }
 
 /// Where a module's types are named `module.Type`, the program's own types are
@@ -181,13 +244,19 @@ pub(crate) fn inline_payload_name(owner: &str, constructor: &str) -> Option<Stri
     Some(type_name(module, &format!("{local}.{constructor}")))
 }
 
+/// What stays the same in all environments of one module.
+#[derive(Debug)]
+struct ModuleContext {
+    name: String,
+    source_dir: PathBuf,
+    roots: Vec<PathBuf>,
+}
+
 #[derive(Debug)]
 pub struct Env {
     observer: Option<crate::observation::Observer>,
     scopes: Vec<FrameId>,
-    source_dir: PathBuf,
-    module_roots: Vec<PathBuf>,
-    module: String,
+    module: Arc<ModuleContext>,
     state: Arc<Mutex<CompilationState>>,
     profiler: Option<CompileProfiler>,
     /// Import-collision diagnostics for names this module both imports and
@@ -258,9 +327,11 @@ impl Env {
         let mut env = Self {
             observer: None,
             scopes: vec![root],
-            source_dir: source_dir.into(),
-            module_roots,
-            module: module.into(),
+            module: Arc::new(ModuleContext {
+                name: module.into(),
+                source_dir: source_dir.into(),
+                roots: module_roots,
+            }),
             state,
             profiler,
             pending_import_collisions: Arc::default(),
@@ -311,15 +382,15 @@ impl Env {
     }
 
     pub fn source_dir(&self) -> &Path {
-        &self.source_dir
+        &self.module.source_dir
     }
 
     pub fn module_roots(&self) -> &[PathBuf] {
-        &self.module_roots
+        &self.module.roots
     }
 
     pub fn qualify(&self, local: &str) -> String {
-        type_name(&self.module, local)
+        type_name(&self.module.name, local)
     }
 
     pub fn push_scope(&mut self) {
@@ -339,13 +410,21 @@ impl Env {
         let mut state = self.state();
         let id = BindingId(state.next_binding_id);
         state.next_binding_id += 1;
-        let name = name.to_owned();
-        state.bindings.insert(id, BindingMetadata { name, ty });
+        let binding = BindingMetadata {
+            name: name.to_owned(),
+            ty,
+            equality_requirements: vec![],
+        };
+        state.bindings.insert(id, binding);
         id
     }
 
-    pub fn binding_metadata(&self, id: BindingId) -> Option<BindingMetadata> {
-        self.state().bindings.get(&id).cloned()
+    pub fn binding_name(&self, id: BindingId) -> Option<String> {
+        Some(self.state().bindings.get(&id)?.name.clone())
+    }
+
+    pub fn binding_type(&self, id: BindingId) -> Option<MagType> {
+        self.state().bindings.get(&id)?.ty.clone()
     }
 
     pub fn set_binding_type(&self, id: BindingId, ty: MagType) {
@@ -355,20 +434,15 @@ impl Env {
     }
 
     pub(crate) fn set_equality_requirements(&self, id: BindingId, requirements: Vec<MagType>) {
-        let mut state = self.state();
-        if requirements.is_empty() {
-            state.equality_requirements.remove(&id);
-        } else {
-            state.equality_requirements.insert(id, requirements);
+        if let Some(binding) = self.state().bindings.get_mut(&id) {
+            binding.equality_requirements = requirements;
         }
     }
 
     pub(crate) fn equality_requirements(&self, id: BindingId) -> Vec<MagType> {
-        self.state()
-            .equality_requirements
-            .get(&id)
-            .cloned()
-            .unwrap_or_default()
+        let state = self.state();
+        let binding = state.bindings.get(&id);
+        binding.map_or_else(Vec::new, |binding| binding.equality_requirements.clone())
     }
 
     pub fn declare_binding_slot(
@@ -386,16 +460,14 @@ impl Env {
             .frames
             .get_mut(frame)
             .ok_or_else(|| MagError::Eval("binding declaration frame was reclaimed".into()))?;
-        if frame.slots.contains_key(&id) {
+        if frame.position(id).is_ok() {
             return Err(MagError::Eval(format!(
                 "binding slot {} is already declared",
                 id.0
             )));
         }
         frame.names.entry(name.to_owned()).or_default().push(id);
-        frame
-            .slots
-            .insert(id, BindingSlot::Uninitialized(initializer));
+        frame.set_slot(id, BindingSlot::Uninitialized(initializer));
         drop(state);
         self.profile_counters(|counters| {
             counters.binding_slots_declared += 1;
@@ -403,18 +475,23 @@ impl Env {
         Ok(())
     }
 
-    pub fn define_ready(&mut self, id: BindingId, name: &str, value: Value) {
-        if let Some(frame) = self.scopes.last() {
-            let mut state = self.state();
-            let Some(frame) = state.frames.get_mut(frame) else {
-                return;
-            };
-            let ids = frame.names.entry(name.to_owned()).or_default();
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-            frame.slots.insert(id, BindingSlot::Ready(value));
+    fn update_frame(&mut self, update: impl FnOnce(&mut ScopeFrame)) {
+        let mut state = self.state();
+        let frame = self.scopes.last();
+        if let Some(frame) = frame.and_then(|frame| state.frames.get_mut(frame)) {
+            update(frame);
         }
+    }
+
+    /// Gives a parameter of a function or the payload of a match arm its value.
+    pub fn define_ready(&mut self, id: BindingId, value: Value) {
+        self.update_frame(|frame| frame.set_slot(id, BindingSlot::Ready(value)));
+    }
+
+    pub fn define_type_arguments(&mut self, arguments: HashMap<String, MagType>) {
+        // Errors show the ids of bindings, and each argument counts as one.
+        self.state().next_binding_id += arguments.len() as u64;
+        self.update_frame(|frame| frame.type_arguments = arguments);
     }
 
     pub fn lookup_candidate_ids(&self, name: &str) -> Vec<BindingId> {
@@ -431,27 +508,20 @@ impl Env {
     }
 
     /// The binding in the innermost scope that has it.
-    pub fn active_binding(&self, id: BindingId) -> Result<ActiveBinding, MagError> {
-        let state = self.state();
+    fn active_binding(&self, state: &CompilationState, id: BindingId) -> Option<ActiveBinding> {
         let has_binding = |frame: &&FrameId| {
             let frame = state.frames.get(frame);
-            frame.is_some_and(|frame| frame.slots.contains_key(&id))
+            frame.is_some_and(|frame| frame.position(id).is_ok())
         };
-        let frame = self.scopes.iter().rev().find(has_binding);
-        let frame = *frame.ok_or_else(|| MagError::Unresolved(format!("binding#{}", id.0)))?;
-        Ok(ActiveBinding { id, frame })
+        let frame = *self.scopes.iter().rev().find(has_binding)?;
+        Some(ActiveBinding { id, frame })
     }
 
-    pub fn profile_force_cycle(&self) {
-        self.profile_counters(|counters| {
-            counters.binding_force_cycles += 1;
-        });
-    }
-
-    /// The value of a binding, or the initializer that the caller evaluates and
-    /// passes the result of to [`Env::end_force`].
-    pub fn begin_force(&self, binding: ActiveBinding) -> Result<BindingForce, MagError> {
+    /// Asks for the value of a binding.
+    pub fn begin_force(&self, id: BindingId) -> Result<BindingForce, MagError> {
         let mut state = self.state();
+        let binding = self.active_binding(&state, id);
+        let binding = binding.ok_or_else(|| unresolved(id))?;
         let slot = state.slot(binding)?;
         match slot {
             BindingSlot::Ready(value) => {
@@ -467,14 +537,13 @@ impl Env {
                 self.profile_counters(|counters| {
                     counters.binding_force_initializations += 1;
                 });
-                Ok(BindingForce::Initialize(initializer))
+                Ok(BindingForce::Initialize(binding, initializer))
             }
             BindingSlot::Initializing => {
-                self.profile_force_cycle();
-                Err(MagError::Eval(format!(
-                    "binding initialization cycle at binding#{}",
-                    binding.id.0
-                )))
+                self.profile_counters(|counters| {
+                    counters.binding_force_cycles += 1;
+                });
+                Ok(BindingForce::Cycle(binding))
             }
         }
     }
@@ -496,16 +565,15 @@ impl Env {
     }
 
     pub fn ready_binding(&self, id: BindingId) -> Result<Value, MagError> {
-        let binding = self.active_binding(id)?;
-        match self.begin_force(binding)? {
-            BindingForce::Ready(value) => Ok(value),
-            BindingForce::Initialize(initializer) => {
-                self.end_force(binding, BindingSlot::Uninitialized(initializer))?;
-                Err(MagError::Eval(format!(
-                    "binding#{} has not been initialized",
-                    id.0
-                )))
-            }
+        let mut state = self.state();
+        let binding = self.active_binding(&state, id);
+        let binding = binding.ok_or_else(|| unresolved(id))?;
+        match state.slot(binding)? {
+            BindingSlot::Ready(value) => Ok(value.clone()),
+            _ => Err(MagError::Eval(format!(
+                "binding#{} has not been initialized",
+                id.0
+            ))),
         }
     }
 
@@ -518,7 +586,10 @@ impl Env {
         }
         let ty = crate::checker::value_type(&value);
         let id = self.allocate_binding_id(name, ty);
-        self.define_ready(id, name, value);
+        self.update_frame(|frame| {
+            frame.names.entry(name.to_owned()).or_default().push(id);
+            frame.set_slot(id, BindingSlot::Ready(value));
+        });
     }
 
     pub fn lookup_candidates(&self, name: &str) -> Vec<Value> {
@@ -536,11 +607,8 @@ impl Env {
     pub fn type_argument(&self, name: &str) -> Option<MagType> {
         let state = self.state();
         self.scopes.iter().rev().find_map(|scope| {
-            let values = state.frames.get(scope)?.ready_values(name)?;
-            values.into_iter().find_map(|value| match value {
-                Value::Type(ty) => Some(ty.clone()),
-                _ => None,
-            })
+            let frame = state.frames.get(scope)?;
+            frame.type_arguments.get(name).cloned()
         })
     }
 
@@ -641,7 +709,10 @@ impl Env {
         let before = state.frames.len();
         let mut reachable = HashSet::new();
         let mut visited_values = HashSet::new();
-        let mut pending_frames = state.frame_roots.keys().copied().collect::<Vec<_>>();
+        let mut pending_frames = {
+            let rooted = state.frames.iter().filter(|(_, frame)| frame.roots > 0);
+            rooted.map(|(id, _)| *id).collect::<Vec<_>>()
+        };
         let mut pending_values = extra_values.iter().collect::<Vec<_>>();
         pending_values.extend(state.held.iter());
         pending_values.extend(
@@ -699,7 +770,7 @@ impl Env {
                 continue;
             }
             if let Some(frame) = state.frames.get(&frame_id) {
-                pending_values.extend(frame.slots.values().filter_map(|slot| match slot {
+                pending_values.extend(frame.slots.iter().filter_map(|(_, slot)| match slot {
                     BindingSlot::Ready(value) => Some(value),
                     BindingSlot::Uninitialized(_) | BindingSlot::Initializing => None,
                 }));
@@ -707,7 +778,6 @@ impl Env {
         }
 
         state.frames.retain(|id, _| reachable.contains(id));
-        state.frame_roots.retain(|id, _| reachable.contains(id));
         let reclaimed = before.saturating_sub(state.frames.len());
         state.frame_collection_interval = if reclaimed < before / 4 {
             collection_interval.saturating_mul(2)
@@ -723,15 +793,15 @@ impl Env {
         let mut scopes = closure.to_vec();
         let mut state = self.state();
         for frame in &scopes {
-            *state.frame_roots.entry(*frame).or_default() += 1;
+            if let Some(frame) = state.frames.get_mut(frame) {
+                frame.roots += 1;
+            }
         }
         scopes.push(state.allocate_frame());
         drop(state);
         Self {
             observer: self.observer.clone(),
             scopes,
-            source_dir: self.source_dir.clone(),
-            module_roots: self.module_roots.clone(),
             module: self.module.clone(),
             state: self.state.clone(),
             profiler: self.profiler.clone(),
@@ -818,8 +888,8 @@ impl Env {
 
     pub fn module_env(&self, name: &str) -> Self {
         let mut env = Self::new_in(
-            &self.source_dir,
-            self.module_roots.clone(),
+            self.source_dir(),
+            self.module_roots().to_vec(),
             name,
             self.state.clone(),
             self.profiler.clone(),

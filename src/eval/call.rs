@@ -86,11 +86,9 @@ fn call_function(
             .or_default() += 1;
     });
     let mut env = caller.child_for_call(&function.closure);
-    for (name, ty) in type_bindings {
-        env.define(&name, Value::Type(ty));
-    }
+    env.define_type_arguments(type_bindings);
     for (parameter, value) in checked.params.iter().zip(args) {
-        env.define_ready(parameter.id, &parameter.name, value.clone());
+        env.define_ready(parameter.id, value.clone());
     }
     let evaluated = eval_checked_block(&mut env, &checked.body).and_then(|value| {
         validate_value(caller, &value, &expected_return)
@@ -142,10 +140,9 @@ pub(super) fn open_call_error(
     }
     let is_variable = |ty: &MagType| matches!(ty, MagType::Var(name) if name == variable);
     let mut open = types.iter().filter(|(_, ty)| ty.any(&is_variable));
-    let (Some((parameter, _)), Some(callee)) = (open.next(), env.binding_metadata(*callee)) else {
+    let (Some((parameter, _)), Some(name)) = (open.next(), env.binding_name(*callee)) else {
         return error;
     };
-    let name = callee.name;
     let written = function.checked.type_params.iter().map(|parameter| {
         let ty = types.get(parameter);
         ty.map_or_else(|| "_".into(), checker::written_type)

@@ -266,7 +266,7 @@ fn resolved_binding_requirements(env: &Env, id: BindingId, resolved: &MagType) -
     if requirements.is_empty() {
         return requirements;
     }
-    let Some(original) = env.binding_metadata(id).and_then(|metadata| metadata.ty) else {
+    let Some(original) = env.binding_type(id) else {
         return requirements;
     };
     let variables = type_variables(&original);
