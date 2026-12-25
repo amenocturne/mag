@@ -113,25 +113,32 @@ pub(crate) struct ModuleSource {
     pub(crate) parsed: crate::authored::Module,
 }
 
-/// Ids are counted up from 0, so spreading their bits is enough.
+/// Hashes faster than the standard hasher, which protects from keys that are chosen
+/// to collide. The keys of a compilation are ids, addresses and long texts.
 #[derive(Debug, Default)]
-struct IdHasher(u64);
+struct FastHasher(u64);
 
-impl Hasher for IdHasher {
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("an id is one number")
+impl Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks();
+        for word in words {
+            self.write_u64(u64::from_le_bytes(*word));
+        }
+        for byte in rest {
+            self.write_u64((*byte).into());
+        }
     }
 
-    fn write_u64(&mut self, id: u64) {
-        self.0 = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 }
 
-type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 /// What all environments of one compilation share.
 #[derive(Debug, Default)]
@@ -141,14 +148,14 @@ struct CompilationState {
     next_frame_id: u64,
     frame_allocations_since_collection: usize,
     frame_collection_interval: usize,
-    bindings: IdMap<BindingId, BindingMetadata>,
-    frames: IdMap<FrameId, ScopeFrame>,
+    bindings: FastMap<BindingId, BindingMetadata>,
+    frames: FastMap<FrameId, ScopeFrame>,
     module_sources: HashMap<String, Arc<ModuleSource>>,
     loaded: HashMap<String, BTreeMap<String, Vec<Value>>>,
     semantic_types: HashMap<String, Arc<TypeDecl>>,
     loading: Vec<String>,
     file_reads: HashMap<PathBuf, Result<String, String>>,
-    memoized_calls: HashMap<MemoCall, Value>,
+    memoized_calls: FastMap<MemoCall, Value>,
     /// Results the evaluator still holds, see [`Env::hold_result`].
     held: Vec<Value>,
 }
