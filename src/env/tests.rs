@@ -92,30 +92,44 @@ fn repeated_activations_do_not_accumulate_frames() {
     }
 }
 
+fn allocate_frames(env: &mut Env, count: usize) {
+    for _ in 0..count {
+        env.push_scope();
+        env.pop_scope();
+    }
+}
+
 #[test]
-fn retained_frames_do_not_retrigger_collection_without_new_allocations() {
+fn the_next_collection_waits_for_as_many_frames_as_the_last_one_went_through() {
     let mut env = Env::new();
-    let mut escaped = Vec::with_capacity(FRAME_COLLECTION_THRESHOLD);
-    for _ in 0..FRAME_COLLECTION_THRESHOLD {
-        env.push_scope();
-        escaped.push(closure(vec![*env.scopes.last().unwrap()]));
-        env.pop_scope();
-    }
-
+    let escaped = (0..FRAME_COLLECTION_THRESHOLD)
+        .map(|_| {
+            env.push_scope();
+            let escaped = closure(vec![*env.scopes.last().unwrap()]);
+            env.pop_scope();
+            escaped
+        })
+        .collect::<Vec<_>>();
     assert!(env.frame_collection_due());
+
     assert_eq!(env.collect_frames(&escaped), 0);
+    let visited = escaped.len() + env.live_frame_count();
+    allocate_frames(&mut env, visited - 1);
     assert!(!env.frame_collection_due());
+    allocate_frames(&mut env, 1);
+    assert!(env.frame_collection_due());
+}
 
-    for _ in 0..FRAME_COLLECTION_THRESHOLD {
+#[test]
+fn collections_with_nothing_to_reclaim_do_not_put_off_the_next_one() {
+    let mut env = Env::new();
+    for _ in 0..8 {
         env.push_scope();
-        env.pop_scope();
     }
-    assert!(!env.frame_collection_due());
-
-    for _ in 0..FRAME_COLLECTION_THRESHOLD {
-        env.push_scope();
-        env.pop_scope();
+    for _ in 0..8 {
+        assert_eq!(env.collect_frames(&[]), 0);
     }
+    allocate_frames(&mut env, FRAME_COLLECTION_THRESHOLD);
     assert!(env.frame_collection_due());
 }
 

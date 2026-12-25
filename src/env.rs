@@ -141,6 +141,7 @@ impl Hasher for FastHasher {
 }
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 
 /// What all environments of one compilation share.
 #[derive(Debug, Default)]
@@ -149,6 +150,9 @@ struct CompilationState {
     next_binding_id: u64,
     next_frame_id: u64,
     frame_allocations_since_collection: usize,
+    /// How many new frames there are at the next collection: as many as the last one
+    /// went through frames and values. So collecting costs no more than calling, and
+    /// the frames no longer in use never outgrow what the program still holds.
     frame_collection_interval: usize,
     bindings: FastMap<BindingId, BindingMetadata>,
     frames: FastMap<FrameId, ScopeFrame>,
@@ -707,13 +711,10 @@ impl Env {
 
     pub fn collect_frames(&self, extra_values: &[Value]) -> usize {
         let mut state = self.state();
-        let collection_interval = state
-            .frame_collection_interval
-            .max(FRAME_COLLECTION_THRESHOLD);
         state.frame_allocations_since_collection = 0;
         let before = state.frames.len();
-        let mut reachable = HashSet::new();
-        let mut visited_values = HashSet::new();
+        let mut reachable = FastSet::default();
+        let mut visited_values = FastSet::default();
         let mut pending_frames = {
             let rooted = state.frames.iter().filter(|(_, frame)| frame.roots > 0);
             rooted.map(|(id, _)| *id).collect::<Vec<_>>()
@@ -783,12 +784,8 @@ impl Env {
         }
 
         state.frames.retain(|id, _| reachable.contains(id));
-        let reclaimed = before.saturating_sub(state.frames.len());
-        state.frame_collection_interval = if reclaimed < before / 4 {
-            collection_interval.saturating_mul(2)
-        } else {
-            state.frames.len().max(FRAME_COLLECTION_THRESHOLD)
-        };
+        let reclaimed = before - state.frames.len();
+        state.frame_collection_interval = reachable.len() + visited_values.len();
         reclaimed
     }
 
