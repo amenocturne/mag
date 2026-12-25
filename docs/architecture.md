@@ -32,9 +32,12 @@ The checker works in one direction at a time. `compile_expr` takes the type its 
 - **One declaration table (`src/env.rs`):** A canonical name has one nominal declaration per compilation. Declarations are looked up in that table by name, never in frames, so a call environment is the function's captured scopes plus one fresh frame.
 - **Frame collection by reference (`src/env.rs`):** Collecting unreachable frames walks live values without copying them.
 - **Held results survive a frame collection (`src/env.rs`, `src/eval.rs`):** A collection can start in any call, while the evaluator holds results that no frame reaches yet, such as arguments waiting for the next one. Every evaluated expression and callback therefore holds its result until the expression around it is done; a fold holds only its last accumulator.
+- **Values share what is long (`src/checked.rs`):** Reading a variable clones its value, so texts, types, constructors and JSON in a `Value` are behind an `Arc`.
+- **Names are for the checker (`src/env.rs`):** Checked code refers to bindings by id. A call's frame has the slots of its parameters and its type arguments, and no names. Errors about overloads show these ids (`candidate #12`), so an id that is used up more or less changes their text.
 - **Shared scopes while checking (`src/checker/names.rs`):** Nested functions, blocks and match arms share the scopes around them, and inference reads those same scopes.
 - **Modules are read once (`Env::read_module`):** An import needs the names a module declares before the module is evaluated. The parsed file is kept for that and for every other import of it.
-- **Move-assembled descriptor JSON (`src/json.rs`):** Semantic descriptor JSON is assembled by moving child values rather than recursively re-serializing completed subtrees at each parent.
+- **Move-assembled JSON (`src/json.rs`):** JSON is assembled by moving finished parts into their parent. `serde_json::json!` around a finished part copies it, once per level of nesting.
+- **Canonical text at once (`src/json/canonical.rs`):** `canonical` writes its text without building JSON first. Programs compare and look up types by it, and these texts are often tens of kilobytes long.
 - These are local cost reductions, not cross-compilation caches or changes to descriptor identities.
 
 ## Profiling semantics
