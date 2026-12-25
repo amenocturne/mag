@@ -1,5 +1,6 @@
 //! Which calls of a function are the same call, so that its result can be used again.
 
+use super::FastHasher;
 use crate::checked::{FnValue, Value};
 use crate::types::MagType;
 use std::collections::{BTreeMap, HashMap};
@@ -126,6 +127,8 @@ pub(crate) struct MemoCall {
     resolved_signature: Option<MagType>,
     type_bindings: BTreeMap<String, MagType>,
     pub(super) args: Vec<MemoArg>,
+    /// Of all of the above. An argument can be a long text.
+    hash: u64,
 }
 
 impl MemoCall {
@@ -138,20 +141,29 @@ impl MemoCall {
     ) -> Option<Self> {
         let args = args.iter().map(MemoArg::new).collect::<Option<_>>()?;
         let bindings = type_bindings.iter();
-        Some(Self {
+        let mut call = Self {
             function: function.clone(),
             resolved_signature: resolved_signature.cloned(),
             type_bindings: bindings
                 .map(|(name, ty)| (name.clone(), ty.clone()))
                 .collect(),
             args,
-        })
+            hash: 0,
+        };
+        let mut hasher = FastHasher::default();
+        Arc::as_ptr(&call.function).hash(&mut hasher);
+        call.resolved_signature.hash(&mut hasher);
+        call.type_bindings.hash(&mut hasher);
+        call.args.hash(&mut hasher);
+        call.hash = hasher.finish();
+        Some(call)
     }
 }
 
 impl PartialEq for MemoCall {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.function, &other.function)
+        self.hash == other.hash
+            && Arc::ptr_eq(&self.function, &other.function)
             && self.args == other.args
             && self.resolved_signature == other.resolved_signature
             && self.type_bindings == other.type_bindings
@@ -162,9 +174,6 @@ impl Eq for MemoCall {}
 
 impl Hash for MemoCall {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.function).hash(state);
-        self.resolved_signature.hash(state);
-        self.type_bindings.hash(state);
-        self.args.hash(state);
+        self.hash.hash(state);
     }
 }
