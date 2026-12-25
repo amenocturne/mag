@@ -23,7 +23,7 @@ Parsing, name resolution, and type checking reject a program before evaluation. 
 - `this lambda does not say which f is called: ... or ...` when the other arguments fit several overloads of `f`;
 - a non-exhaustive, repeated, or foreign `match` case;
 - `case _ takes everything that is left, so it has to be the last case` when another case follows it, `case _ can never be chosen, because every constructor of T has a case of its own; remove it`, and `write case _ =>` for `case _(x)` or `case T._`;
-- comparing values with `=` when they contain functions, type witnesses or descriptors, packed compiler values, or artifacts;
+- comparing values with `=` when they contain functions, type tags or schemas, packed compiler values, or artifacts;
 - returning something other than an artifact from the entry program.
 
 ## ADT construction

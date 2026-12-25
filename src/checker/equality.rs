@@ -60,6 +60,8 @@ fn equality_admissible_in(
         | MagType::Float
         | MagType::String
         | MagType::JsonValue
+        | MagType::TypeDescriptor
+        | MagType::SemanticTypeId
         | MagType::Never
         | MagType::EmptyList => Ok(()),
         MagType::List(item) | MagType::Set(item) => {
@@ -120,13 +122,13 @@ fn equality_admissible_in(
             result
         }
         MagType::Function(_, _) => Err(format!("function type {ty} does not support equality")),
-        MagType::Artifact
-        | MagType::TypeDescriptor
-        | MagType::TypeSchema
-        | MagType::SemanticTypeId
-        | MagType::PackedValue
-        | MagType::HostInputs
-        | MagType::TypeTag(_) => Err(format!("type {ty} does not support equality")),
+        // Two tags of one type are always equal, so comparing them says nothing.
+        MagType::TypeTag(_) => Err(format!(
+            "type {ty} does not support equality; compare type_evidence(tag)"
+        )),
+        MagType::Artifact | MagType::TypeSchema | MagType::PackedValue | MagType::HostInputs => {
+            Err(format!("type {ty} does not support equality"))
+        }
     }
 }
 

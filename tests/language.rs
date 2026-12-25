@@ -3609,6 +3609,93 @@ artifact {{
     }
 }
 
+/// Types that look alike, each of them different from all the others.
+const LOOKALIKES: &str = r#"
+import pets as pets
+type Cat {name: String}
+type Dog {name: String}
+type Phantom<T> {name: String}
+newtype Id = Int
+newtype Key = Int
+type Pet = Cat(Cat) | Dog(Dog)
+type Animal = Cat(Cat) | Dog(Dog)
+type Maybe<T> = None | Some(T)
+type Label = String
+let evidence<T>: fn() -> TypeDescriptor = | | => type_evidence(type_tag<T>())
+let types = [
+  evidence<Unit>(), evidence<Bool>(), evidence<Int>(), evidence<Float>(), evidence<String>(),
+  evidence<JsonValue>(), evidence<Cat>(), evidence<Dog>(), evidence<pets.Cat>(),
+  evidence<Phantom<Int>>(), evidence<Phantom<String>>(), evidence<Id>(), evidence<Key>(),
+  evidence<Pet>(), evidence<Animal>(), evidence<Maybe<Int>>(), evidence<Maybe<Id>>(),
+  evidence<Maybe<Maybe<Int>>>(), evidence<List<Int>>(), evidence<Set<Int>>(),
+  evidence<List<List<Int>>>(), evidence<Map<Int, Int>>(), evidence<(Int, Int)>(),
+  evidence<(Int, String)>(), evidence<(String, Int)>(), evidence<((Int, Int), Int)>(),
+  evidence<(Int, (Int, Int))>(), evidence<(Int, Int, Int)>(), evidence<Map<String, Int>>(),
+]
+"#;
+
+#[test]
+fn types_are_equal_when_they_are_the_same_type() {
+    let root = workspace("equality-of-types");
+    fs::write(root.join("pets.mag"), "type Cat {name: String}\n").unwrap();
+    let artifact = compile(
+        &format!(
+            r#"{LOOKALIKES}
+type Port {{wire: String, `type`: TypeDescriptor, type_id: SemanticTypeId}}
+let port: fn(String, TypeDescriptor) -> Port = |wire, it| => Port {{wire: wire, `type`: it, type_id: type_id(it)}}
+let same<T>: fn(T, T) -> Bool = |left, right| => (=)(left, right)
+let compared: fn(fn(TypeDescriptor, TypeDescriptor) -> Bool) -> List<List<Bool>> = |test| =>
+  map(|left| => map(|right| => test(left, right), types), types)
+artifact {{
+  by_type: compared(|left, right| => (=)(left, right)),
+  by_text: compared(|left, right| => (=)(canonical(left), canonical(right))),
+  by_id: compared(|left, right| => same(type_id(left), type_id(right))),
+  inside: compared(|left, right| => same([port("a", left)], [port("a", right)])),
+  other_field: same(port("a", evidence<Cat>()), port("b", evidence<Cat>())),
+  made: (=)(list_type(evidence<Int>()), evidence<List<Int>>()),
+  alias: (=)(evidence<Label>(), evidence<String>()),
+}}
+"#
+        ),
+        &root,
+    )
+    .unwrap();
+    let types = artifact["by_type"].as_array().unwrap().len();
+    let only_itself = (0..types)
+        .map(|left| (0..types).map(|right| left == right).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    for comparison in ["by_type", "by_text", "by_id", "inside"] {
+        assert_eq!(artifact[comparison], json!(only_itself), "{comparison}");
+    }
+    assert_eq!(artifact["other_field"], false);
+    assert_eq!(artifact["made"], true);
+    assert_eq!(artifact["alias"], true);
+
+    for (comparison, expected) in [
+        (
+            "(=)(type_tag<Int>(), type_tag<Int>())",
+            "type (TypeTag Int) does not support equality; compare type_evidence(tag)",
+        ),
+        (
+            "(=)(type_schema(type_tag<Int>()), type_schema(type_tag<Int>()))",
+            "type TypeSchema does not support equality",
+        ),
+        (
+            "(=)(pack(evidence<Int>()), pack(evidence<Int>()))",
+            "type PackedValue does not support equality",
+        ),
+        // A type is no value of the type.
+        (
+            "(=)(evidence<Unit>(), nil)",
+            "expected Unit, got TypeDescriptor",
+        ),
+    ] {
+        let source = format!("{LOOKALIKES}artifact({comparison})");
+        let error = compile(&source, &root).unwrap_err().to_string();
+        assert!(error.contains(expected), "{comparison}: {error}");
+    }
+}
+
 #[test]
 fn an_import_keeps_values_with_equal_contents_and_different_types() {
     let root = workspace("import-equal-contents");

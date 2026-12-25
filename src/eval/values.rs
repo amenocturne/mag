@@ -2,6 +2,7 @@
 
 use crate::checked::Value;
 use crate::env::Env;
+use std::sync::Arc;
 
 pub(super) fn truthy(v: &Value) -> bool {
     !matches!(raw(v), Value::Unit | Value::Bool(false))
@@ -71,6 +72,8 @@ pub(crate) fn equal(env: &Env, a: &Value, b: &Value) -> bool {
             },
         ) => left_constructor == right_constructor && equal(env, left_payload, right_payload),
         (Value::JsonValue(a), Value::JsonValue(b)) => json_equal(a, b),
+        (Value::TypeDescriptor(a), Value::TypeDescriptor(b)) => Arc::ptr_eq(a, b) || a == b,
+        (Value::SemanticTypeId(a), Value::SemanticTypeId(b)) => a == b,
         _ => false,
     }
 }
