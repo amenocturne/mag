@@ -125,6 +125,9 @@ pub(super) fn compatible_with_bindable(
     subst: &mut HashMap<String, MagType>,
     bindable: &HashSet<String>,
 ) -> Result<(), String> {
+    if actual == expected {
+        return Ok(());
+    }
     let mut active = bindable.clone();
     active.extend(inference_variables(actual));
     active.extend(inference_variables(expected));
@@ -203,10 +206,13 @@ pub(super) fn compatible_in(
         (MagType::Never, _) | (MagType::EmptyList, MagType::List(_)) => return Ok(()),
         _ => {}
     }
-    if let (Ok(actual), Ok(expected)) = (
-        ConcreteType::resolve(env, actual),
-        ConcreteType::resolve(env, expected),
-    ) {
+    // A type with variables does not resolve.
+    let concrete = |ty| match has_type_variables(ty) {
+        true => None,
+        false => ConcreteType::resolve(env, ty).ok(),
+    };
+    let both = concrete(actual).and_then(|actual| Some((actual, concrete(expected)?)));
+    if let Some((actual, expected)) = both {
         return expected.accepts(&actual).then_some(()).ok_or_else(|| {
             if matches!(expected, ConcreteType::Named { .. }) {
                 format!(

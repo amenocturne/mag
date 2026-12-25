@@ -3,7 +3,7 @@
 use super::checked;
 use super::compatible::compatible_with_bindable;
 use super::records::named_field_types;
-use super::variables::type_variables;
+use super::variables::{has_inference_variables, type_variables};
 use crate::checked::{
     BindingId, CheckedBinding, CheckedExpr, CheckedExprKind, FieldTypes, TypeDeclBody, Value,
 };
@@ -149,13 +149,29 @@ pub(super) fn check_equality_specialization(
     expected: &MagType,
     outer: &HashMap<String, MagType>,
 ) -> Result<(), MagError> {
+    // Most expressions are of these kinds, and ask for nothing.
+    let asks_nothing = match &expression.kind {
+        CheckedExprKind::BindingRef(id) => binding_requirements(env, *id).is_empty(),
+        CheckedExprKind::Unit
+        | CheckedExprKind::Str(_)
+        | CheckedExprKind::Int(_)
+        | CheckedExprKind::Float(_)
+        | CheckedExprKind::Bool(_)
+        | CheckedExprKind::TypeTag(_) => true,
+        _ => false,
+    };
+    if asks_nothing {
+        return Ok(());
+    }
     let mut substitutions = outer.clone();
     let original = expression.ty.substitute(outer);
     let expected = expected.substitute(outer);
     let bindable = type_variables(&original);
     // This mapping is local evidence propagation; ordinary checking has already
     // established compatibility and owns diagnostics for mismatched types.
-    let _ = compatible_with_bindable(env, &expected, &original, &mut substitutions, &bindable);
+    if !bindable.is_empty() || has_inference_variables(&expected) {
+        let _ = compatible_with_bindable(env, &expected, &original, &mut substitutions, &bindable);
+    }
     let resolved = expression.ty.substitute(&substitutions);
     match &expression.kind {
         CheckedExprKind::BindingRef(id) => {
@@ -233,7 +249,12 @@ pub(super) fn check_equality_specialization(
                 check_equality_specialization(env, &arm.body, &resolved, &substitutions)?;
             }
         }
-        _ => {}
+        CheckedExprKind::Unit
+        | CheckedExprKind::Str(_)
+        | CheckedExprKind::Int(_)
+        | CheckedExprKind::Float(_)
+        | CheckedExprKind::Bool(_)
+        | CheckedExprKind::TypeTag(_) => {}
     }
     Ok(())
 }

@@ -206,7 +206,7 @@ fn reject_duplicate_map_keys(env: &Env, entries: &[(Value, Value)]) -> Result<()
 pub(crate) fn json_object<const N: usize>(
     fields: [(&str, serde_json::Value); N],
 ) -> serde_json::Value {
-    let mut object = serde_json::Map::new();
+    let mut object = serde_json::Map::with_capacity(N);
     for (name, value) in fields {
         object.insert(name.to_owned(), value);
     }

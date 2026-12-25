@@ -1,4 +1,4 @@
-use crate::checked::{FieldTypes, TypeDeclBody};
+use crate::checked::{FieldTypes, TypeDecl, TypeDeclBody};
 use crate::env::Env;
 use crate::error::MagError;
 use crate::json::json_object;
@@ -225,7 +225,7 @@ impl ConcreteType {
         env.profile_counters(|counters| {
             counters.concrete_type_resolution_requests += 1;
         });
-        resolve(env, ty, &mut HashSet::new())
+        resolve(env, ty, None)
     }
 
     /// The types that this one is directly made of: type arguments first, then
@@ -584,11 +584,33 @@ fn collect_component_assignments(
     }
 }
 
+/// The declaration of a nominal type whose body is being resolved, and those around it.
+struct Resolving<'a> {
+    declaration: &'a TypeDecl,
+    arguments: &'a [ConcreteType],
+    outer: Option<&'a Resolving<'a>>,
+}
+
+impl Resolving<'_> {
+    fn is_same(&self, declaration: &TypeDecl, arguments: &[ConcreteType]) -> bool {
+        self.declaration.name == declaration.name && self.arguments == arguments
+    }
+
+    /// What a type parameter of the declaration stands for.
+    fn argument(&self, parameter: &str) -> Option<&ConcreteType> {
+        let parameters = &self.declaration.params;
+        let index = parameters.iter().rposition(|name| name == parameter)?;
+        self.arguments.get(index)
+    }
+}
+
 fn resolve(
     env: &Env,
     ty: &MagType,
-    resolving: &mut HashSet<String>,
+    within: Option<&Resolving<'_>>,
 ) -> Result<ConcreteType, MagError> {
+    let part = |ty: &MagType| resolve(env, ty, within);
+    let parts = |types: &[MagType]| types.iter().map(part).collect::<Result<Vec<_>, _>>();
     Ok(match ty {
         MagType::JsonValue => ConcreteType::JsonValue,
         MagType::Unit => ConcreteType::Unit,
@@ -597,22 +619,19 @@ fn resolve(
         MagType::Float => ConcreteType::Float,
         MagType::String => ConcreteType::String,
         MagType::List(item) => ConcreteType::List {
-            item: Box::new(resolve(env, item, resolving)?),
+            item: Box::new(part(item)?),
         },
         MagType::Set(item) => ConcreteType::Set {
-            item: Box::new(resolve(env, item, resolving)?),
+            item: Box::new(part(item)?),
         },
         MagType::Map(key, value) => ConcreteType::Map {
-            key: Box::new(resolve(env, key, resolving)?),
-            value: Box::new(resolve(env, value, resolving)?),
+            key: Box::new(part(key)?),
+            value: Box::new(part(value)?),
         },
+        // Products deliberately retain authored arity, repetition, order,
+        // and every nested Product node.
         MagType::Product(items) => ConcreteType::Product {
-            // Products deliberately retain authored arity, repetition, order,
-            // and every nested Product node.
-            items: items
-                .iter()
-                .map(|ty| resolve(env, ty, resolving))
-                .collect::<Result<_, _>>()?,
+            items: parts(items)?,
         },
         MagType::Named(name, args) => {
             let decl = env
@@ -625,63 +644,52 @@ fn resolve(
                     args.len()
                 )));
             }
-            let arguments = args
-                .iter()
-                .map(|ty| resolve(env, ty, resolving))
-                .collect::<Result<Vec<_>, _>>()?;
-            let key = format!("{name}<{arguments:?}>");
-            if !resolving.insert(key.clone()) {
-                return Err(MagError::Type(format!(
-                    "recursive semantic type {name} is unsupported"
-                )));
+            let arguments = parts(args)?;
+            let mut around = within;
+            while let Some(resolving) = around {
+                if resolving.is_same(&decl, &arguments) {
+                    return Err(MagError::Type(format!(
+                        "recursive semantic type {name} is unsupported"
+                    )));
+                }
+                around = resolving.outer;
             }
-            let substitution = decl.substitution(args);
-            let concrete = match &decl.body {
-                TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => ConcreteType::Named {
-                    name: name.clone(),
-                    arguments,
-                    body: ConcreteNamedBody::Fields {
+            let resolving = Resolving {
+                declaration: &decl,
+                arguments: &arguments,
+                outer: within,
+            };
+            let inside = |ty: &MagType| resolve(env, ty, Some(&resolving));
+            let body = match &decl.body {
+                TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => {
+                    ConcreteNamedBody::Fields {
                         fields: fields
                             .iter()
-                            .map(|(field, ty)| {
-                                Ok((
-                                    field.clone(),
-                                    resolve(env, &ty.substitute(&substitution), resolving)?,
-                                ))
-                            })
+                            .map(|(field, ty)| Ok((field.clone(), inside(ty)?)))
                             .collect::<Result<_, MagError>>()?,
-                    },
-                },
-                TypeDeclBody::TransparentAlias(body) => {
-                    resolve(env, &body.substitute(&substitution), resolving)?
+                    }
                 }
-                TypeDeclBody::Alias(body) => ConcreteType::Named {
-                    name: name.clone(),
-                    arguments,
-                    body: ConcreteNamedBody::Alias {
-                        ty: Box::new(resolve(env, &body.substitute(&substitution), resolving)?),
-                    },
+                TypeDeclBody::TransparentAlias(body) => return inside(body),
+                TypeDeclBody::Alias(body) => ConcreteNamedBody::Alias {
+                    ty: Box::new(inside(body)?),
                 },
                 TypeDeclBody::Adt(constructors) => {
                     let mut constructors = constructors.iter().collect::<Vec<_>>();
                     constructors.sort_by_key(|constructor| &constructor.id.name);
-                    ConcreteType::Adt {
+                    let constructors = constructors
+                        .into_iter()
+                        .map(|constructor| {
+                            Ok(ConcreteConstructor {
+                                name: constructor.id.name.clone(),
+                                payload: inside(&constructor.payload)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, MagError>>()?;
+                    return Ok(ConcreteType::Adt {
                         name: name.clone(),
                         arguments,
-                        constructors: constructors
-                            .into_iter()
-                            .map(|constructor| {
-                                Ok(ConcreteConstructor {
-                                    name: constructor.id.name.clone(),
-                                    payload: resolve(
-                                        env,
-                                        &constructor.payload.substitute(&substitution),
-                                        resolving,
-                                    )?,
-                                })
-                            })
-                            .collect::<Result<Vec<_>, MagError>>()?,
-                    }
+                        constructors,
+                    });
                 }
                 TypeDeclBody::Native => {
                     return Err(MagError::Type(format!(
@@ -690,15 +698,21 @@ fn resolve(
                     )))
                 }
             };
-            resolving.remove(&key);
-            concrete
+            ConcreteType::Named {
+                name: name.clone(),
+                arguments,
+                body,
+            }
         }
-        MagType::Var(name) => {
-            return Err(MagError::OpenType {
-                variable: name.clone(),
-                within: String::new(),
-            })
-        }
+        MagType::Var(name) => match within.and_then(|resolving| resolving.argument(name)) {
+            Some(argument) => argument.clone(),
+            None => {
+                return Err(MagError::OpenType {
+                    variable: name.clone(),
+                    within: String::new(),
+                })
+            }
+        },
         MagType::EmptyList => {
             return Err(MagError::Type(
                 "untyped empty-list placeholder cannot enter a concrete descriptor".into(),
