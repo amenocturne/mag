@@ -8,10 +8,12 @@ use crate::profile::{CompileProfiler, Phase, ProfileTimer};
 use crate::types::MagType;
 use memo::MemoArg;
 pub(crate) use memo::MemoCall;
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::rc::Rc;
+use std::sync::Arc;
 
 const FRAME_COLLECTION_THRESHOLD: usize = 1_024;
 
@@ -195,10 +197,6 @@ fn unresolved(id: BindingId) -> MagError {
     MagError::Unresolved(format!("binding#{}", id.0))
 }
 
-fn lock(state: &Mutex<CompilationState>) -> MutexGuard<'_, CompilationState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[derive(Debug)]
 struct BindingMetadata {
     name: String,
@@ -264,7 +262,7 @@ pub struct Env {
     observer: Option<crate::observation::Observer>,
     scopes: Vec<FrameId>,
     module: Arc<ModuleContext>,
-    state: Arc<Mutex<CompilationState>>,
+    state: Rc<RefCell<CompilationState>>,
     profiler: Option<CompileProfiler>,
     /// Import-collision diagnostics for names this module both imports and
     /// declares. Whether such a pair collides depends on the declaration's
@@ -274,7 +272,7 @@ pub struct Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let mut state = lock(&self.state);
+        let mut state = self.state.borrow_mut();
         for frame in &self.scopes {
             state.release_frame_root(*frame);
         }
@@ -310,7 +308,7 @@ impl Env {
             Path::new("."),
             vec![PathBuf::from(".")],
             PROGRAM,
-            Arc::new(Mutex::new(CompilationState::default())),
+            Rc::new(RefCell::new(CompilationState::default())),
             None,
         )
     }
@@ -327,10 +325,10 @@ impl Env {
         source_dir: &Path,
         module_roots: Vec<PathBuf>,
         module: &str,
-        state: Arc<Mutex<CompilationState>>,
+        state: Rc<RefCell<CompilationState>>,
         profiler: Option<CompileProfiler>,
     ) -> Self {
-        let root = lock(&state).allocate_frame();
+        let root = state.borrow_mut().allocate_frame();
         let mut env = Self {
             observer: None,
             scopes: vec![root],
@@ -362,8 +360,8 @@ impl Env {
         env
     }
 
-    fn state(&self) -> MutexGuard<'_, CompilationState> {
-        lock(&self.state)
+    fn state(&self) -> RefMut<'_, CompilationState> {
+        self.state.borrow_mut()
     }
 
     pub(crate) fn for_program(
@@ -376,7 +374,7 @@ impl Env {
             path,
             module_roots,
             PROGRAM,
-            Arc::new(Mutex::new(CompilationState {
+            Rc::new(RefCell::new(CompilationState {
                 limits,
                 ..CompilationState::default()
             })),
