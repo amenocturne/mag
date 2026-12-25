@@ -87,11 +87,9 @@ pub(super) fn render_call_rejections(
         "no overload {name} matches call; closest candidates:"
     )];
     for rejection in rejections {
-        let candidate = rejection.origin.candidate;
         lines.push(format!(
-            "- {} [candidate #{}; {value_arity} value args; {type_arity}]: {}",
-            candidate.written_signature(name),
-            candidate.id.0,
+            "- {} [{value_arity} value args; {type_arity}]: {}",
+            rejection.origin.candidate.written_signature(name),
             rejection.message(name),
         ));
     }

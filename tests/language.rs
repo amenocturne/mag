@@ -1179,7 +1179,6 @@ let choose: fn(String, Int, Bool) -> String = |first, middle, last| => first
         assert!(error.contains("closest candidates"), "{error}");
         assert!(error.contains(position), "{error}");
         assert!(error.contains(parameter), "{error}");
-        assert!(error.contains("candidate #"), "{error}");
         assert!(error.contains("3 value args"), "{error}");
     }
 
