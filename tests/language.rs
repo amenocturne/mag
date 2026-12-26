@@ -218,7 +218,7 @@ fn compile_with_core(source: &str) -> Result<Value, MagError> {
 const SHAPES: &str = r#"
 import core.type_shape.{TypeShape, type_shape}
 type Box<T> {value: T, count: Int}
-type Alias<T> = Box<T>
+alias Alias<T> = Box<T>
 newtype Label<T> = List<T>
 type Choice<T> = Text(T) | Pair {left: Int, right: T} | Nothing
 let evidence<T>: fn() -> TypeDescriptor = | | => type_evidence(type_tag<T>())
@@ -408,7 +408,7 @@ fn a_list_type_and_a_schema_are_made_from_a_descriptor() {
     let artifact = compile(
         r#"
 type Box<T> {value: T}
-type Alias<T> = Box<T>
+alias Alias<T> = Box<T>
 let listed = list_type(type_evidence(type_tag<Alias<Bool>>()))
 artifact {
   listed: listed,
@@ -2894,7 +2894,7 @@ import core.types.{Option, Result, result_and_then, option_map}
 type Score {name: String, value: Int}
 type Step {label: String, run: fn(Int) -> Int}
 type Rule = Check(fn(Int) -> Bool) | Pair(String, fn(Int) -> Int) | Named {name: String, test: fn(Int) -> Bool}
-type Handler = (Int) -> Int
+alias Handler = (Int) -> Int
 newtype Wrapped = (Int) -> Int
 let apply<A, B>: fn(A, fn(A) -> B) -> B = |value, f| => f(value)
 let compose<A, B, C>: fn(fn(A) -> B, fn(B) -> C) -> fn(A) -> C = |f, g| => |value| => g(f(value))
@@ -3786,7 +3786,7 @@ newtype Key = Int
 type Pet = Cat(Cat) | Dog(Dog)
 type Animal = Cat(Cat) | Dog(Dog)
 type Maybe<T> = None | Some(T)
-type Label = String
+alias Label = String
 let evidence<T>: fn() -> TypeDescriptor = | | => type_evidence(type_tag<T>())
 let types = [
   evidence<Unit>(), evidence<Bool>(), evidence<Int>(), evidence<Float>(), evidence<String>(),

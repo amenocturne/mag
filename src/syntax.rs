@@ -108,7 +108,8 @@ impl<'a> Parser<'a> {
                 || self.at_word("infix")
             {
                 self.skip_fixity()?;
-            } else if self.at_word("type") || self.at_word("newtype") {
+            } else if self.at_word("type") || self.at_word("newtype") || self.at_alias_declaration()
+            {
                 forms.extend(self.parse_type_declaration()?);
             } else if self.at_word("let") {
                 forms.push(authored::Form::Block(self.parse_let()?));

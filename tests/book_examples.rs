@@ -209,10 +209,11 @@ fn entry_source<'a>(chapter: &str, source: &'a str) -> Option<std::borrow::Cow<'
             "artifact(modules.labels.title)"
         }
         ("05. Modules and File Inputs.md", "newtype UserId = String") => "artifact((id, text))",
+        ("05. Modules and File Inputs.md", "alias Label = String") => {
+            "let labels: Pair<Label> = (\"a\", \"b\")\nartifact(labels)"
+        }
         ("05. Modules and File Inputs.md", line)
-            if line.starts_with("import numbers.")
-                || line.starts_with("type Label =")
-                || line.starts_with("let prompt = read(") =>
+            if line.starts_with("import numbers.") || line.starts_with("let prompt = read(") =>
         {
             return None
         }

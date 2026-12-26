@@ -55,38 +55,46 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    // An expression can still start with an ordinary binding called alias.
+    pub(super) fn at_alias_declaration(&self) -> bool {
+        self.at_word("alias")
+            && matches!(self.peek_n(1).kind, TokenKind::Ident(_))
+            && matches!(&self.peek_n(2).kind, TokenKind::Operator(op) if op == "=" || op == "<")
+    }
+
     pub(super) fn parse_type_declaration(&mut self) -> Result<Vec<authored::Form>, MagError> {
-        let is_newtype = self.eat_word("newtype");
-        if !is_newtype {
-            self.expect_word("type")?;
-        }
+        let keyword = self.expect_name()?;
         let name = self.expect_name()?;
         let params = self
             .parse_generic_names()?
             .into_iter()
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
-        let body = if self.at_punct('{') {
-            if is_newtype {
-                return Err(self.here("newtype requires '= TypeExpr'"));
+        let body = if keyword == "type" {
+            if !self.at_punct('{') {
+                self.expect_operator("=")?;
+                self.newlines();
+            }
+            if !self.at_punct('{') {
+                return self.parse_adt_declaration(name, params);
             }
             self.parse_record_type()?
         } else {
             self.expect_operator("=")?;
             self.newlines();
-            if is_newtype {
-                if self.at_punct('{') || self.peek_variant_declaration() {
-                    return Err(
-                        self.here("newtype requires '= TypeExpr' and declares no constructors")
-                    );
-                }
-                authored::TypeDeclarationBody::Newtype(self.parse_type()?)
-            } else if self.peek_variant_declaration() {
-                return self.parse_adt_declaration(name, params);
-            } else if self.at_punct('{') {
-                self.parse_record_type()?
+            if self.at_punct('{') || self.at_operator("|") {
+                return Err(self.here(format!(
+                    "{keyword} requires '= TypeExpr' and declares no constructors"
+                )));
+            }
+            let target = self.parse_type()?;
+            if self.at_punct('(') || self.at_punct('{') {
+                return Err(self.here(format!("{keyword} declares no constructors")));
+            }
+            if keyword == "alias" {
+                authored::TypeDeclarationBody::TransparentAlias(target)
             } else {
-                authored::TypeDeclarationBody::TransparentAlias(self.parse_type()?)
+                authored::TypeDeclarationBody::Newtype(target)
             }
         };
         Ok(vec![authored::Form::Type(authored::TypeDeclaration {
@@ -297,44 +305,6 @@ impl<'a> Parser<'a> {
             return Err(self.here(format!("duplicate generic parameter {duplicate}")));
         }
         Ok(names)
-    }
-
-    fn peek_variant_declaration(&self) -> bool {
-        let mut index = self.cursor;
-        while matches!(self.tokens[index].kind, TokenKind::Newline) {
-            index += 1;
-        }
-        let is_pipe = |token: &Token| matches!(&token.kind, TokenKind::Operator(op) if op == "|");
-        let leading_pipe = is_pipe(&self.tokens[index]);
-        if leading_pipe {
-            index += 1;
-        }
-        if !matches!(self.tokens[index].kind, TokenKind::Ident(_)) {
-            return false;
-        }
-        let Some(next) = self.tokens.get(index + 1) else {
-            return false;
-        };
-        if matches!(next.kind, TokenKind::Punct('(') | TokenKind::Punct('{')) {
-            return true;
-        }
-        // A bare name is an alternative without a payload only where a `|`
-        // makes the declaration a sum; alone it is an alias of that type.
-        if matches!(
-            next.kind,
-            TokenKind::Punct('.') | TokenKind::Operator(_) | TokenKind::Arrow
-        ) && !is_pipe(next)
-        {
-            return false;
-        }
-        let mut following = index + 1;
-        while matches!(
-            self.tokens.get(following).map(|token| &token.kind),
-            Some(TokenKind::Newline)
-        ) {
-            following += 1;
-        }
-        leading_pipe || self.tokens.get(following).is_some_and(is_pipe)
     }
 }
 

@@ -271,9 +271,47 @@ fn import_exposure_modes_are_explicit_and_non_transitive() {
 }
 
 #[test]
+fn a_single_constructor_is_nominal_even_when_its_name_is_a_type() {
+    let value = compile(
+        r#"
+type Choice = String
+type Allowed = | Yes
+type Reply = | Accepted(Allowed) | Rejected(String)
+alias Label = String
+alias Pair<T> = (T, T)
+let labels: Pair<Label> = ("a", "b")
+let only: Choice = Choice.String
+let result = match only { case String => Reply.Accepted(Allowed.Yes) }
+artifact((labels, result))
+"#,
+        Path::new("."),
+    )
+    .unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!([["a", "b"], {"constructor":"Accepted", "value":{"constructor":"Yes","value":null}}])
+    );
+    assert!(compile(
+        "type Choice = String\nlet value: Choice = \"text\"\nartifact(value)",
+        Path::new("."),
+    )
+    .is_err());
+}
+
+#[test]
+fn alias_as_a_value_can_still_start_an_expression() {
+    let value = compile(
+        "alias Number = Int\nlet alias: fn(Number) -> Number = |x| => x\nalias(1)\nartifact(alias(2))",
+        Path::new("."),
+    )
+    .unwrap();
+    assert_eq!(value, serde_json::json!(2));
+}
+
+#[test]
 fn transparent_aliases_erase_while_newtypes_require_explicit_boundaries() {
     let transparent = compile(
-        "type Label = String\nlet label: Label = \"ok\"\nartifact(type_id(type_evidence(type_tag<Label>())))\n",
+        "alias Label = String\nlet label: Label = \"ok\"\nartifact(type_id(type_evidence(type_tag<Label>())))\n",
         Path::new(".")).unwrap();
     let target = compile(
         "artifact(type_id(type_evidence(type_tag<String>())))\n",
@@ -374,7 +412,7 @@ fn imports_do_not_reexport_dependency_bindings_but_keep_type_closure() {
     .unwrap();
     fs::write(
         root.join("facade.mag"),
-        "import base\ntype Public = base.Record\nlet make: fn(Int) -> Public = |value| => base.Record {value: value}\n",
+        "import base\nalias Public = base.Record\nlet make: fn(Int) -> Public = |value| => base.Record {value: value}\n",
     )
     .unwrap();
     fs::write(
@@ -405,14 +443,18 @@ fn newtype_ascriptions_reject_nested_conversion_and_accept_call_results() {
 }
 
 #[test]
-fn newtype_grammar_never_declares_records_or_sums() {
-    for source in [
-        "newtype Wrong = Variant(Int)\nartifact(())\n",
-        "newtype AlsoWrong = {value: Int}\nartifact(())\n",
-        "newtype WrongBar = | Variant(Int)\nartifact(())\n",
-        "newtype WrongFields = Variant {value: Int}\nartifact(())\n",
-    ] {
-        assert!(compile(source, Path::new(".")).is_err());
+fn aliases_and_newtypes_never_declare_records_or_sums() {
+    for keyword in ["alias", "newtype"] {
+        for body in [
+            "Variant(Int)",
+            "{value: Int}",
+            "| Variant(Int)",
+            "Variant {value: Int}",
+            "First | Second",
+        ] {
+            let source = format!("{keyword} Wrong = {body}\nartifact(())\n");
+            assert!(compile(&source, Path::new(".")).is_err(), "{source}");
+        }
     }
 }
 
@@ -429,7 +471,7 @@ fn import_suggestions_do_not_follow_cycles_or_escape_module_roots() {
     fs::write(root.join("valid.mag"), "type Desired {value: Int}\n").unwrap();
     fs::write(
         root.join("main.mag"),
-        "type Alias = Desired\nartifact(())\n",
+        "alias Alias = Desired\nartifact(())\n",
     )
     .unwrap();
 
@@ -483,7 +525,7 @@ let On: fn(Bool) -> String = |flag| => str("fn:", flag)
     .unwrap();
     fs::write(
         root.join("facade.mag"),
-        "import support.{}\ntype Switch = support.Sw\ntype Crate<T> = support.Box<T>\n",
+        "import support.{}\nalias Switch = support.Sw\nalias Crate<T> = support.Box<T>\n",
     )
     .unwrap();
     root
@@ -510,7 +552,7 @@ import support.{Sw, Sw as Renamed, Box}
 import support.{}
 import support as s
 import facade.{Switch, Crate}
-type Local = support.Sw
+alias Local = support.Sw
 type Mine = Yes(Int) | No
 let selective = Sw.On(1)
 let renamed = Renamed.On(2)
@@ -892,7 +934,7 @@ fn generic_constructions_infer_type_arguments_from_payload_and_expected_type() {
 import support.{Box, Sw}
 import facade.{Crate}
 type Result<E, T> = Ok(T) | Error(E)
-type IntResult<T> = Result<Int, T>
+alias IntResult<T> = Result<Int, T>
 type Pair<A, B> = Both {left: A, right: B} | Neither
 type Holder {box: Box<Int>}
 let size: fn(Box<Int>) -> Int = |box| => match box { case Full(n) => n, case Empty => 0 }
@@ -1006,7 +1048,7 @@ fn undetermined_and_conflicting_type_arguments_are_rejected() {
 
     let through_alias = constructor_error(
         "constructor-inference-undetermined-alias",
-        "type Result<E, T> = Ok(T) | Error(E)\ntype IntResult<T> = Result<Int, T>\nlet value = IntResult.Error(1)\nartifact(1)\n",
+        "type Result<E, T> = Ok(T) | Error(E)\nalias IntResult<T> = Result<Int, T>\nlet value = IntResult.Error(1)\nartifact(1)\n",
     );
     assert!(
         through_alias.contains("cannot infer type argument T of <program>.IntResult"),
@@ -1177,7 +1219,7 @@ import shapes.{}
 import shapes as s
 type Local = Idle | Busy(Int)
 type Single = | Only
-type Alias = Timeout
+alias Alias = Timeout
 let unannotated = Timeout.Unlimited
 let show: fn(Timeout) -> String = |timeout| => match timeout {
   case Unlimited => "unlimited",
@@ -1290,7 +1332,7 @@ artifact {
         assert!(message.contains(expected), "{body}: {message}");
     }
 
-    // `C()` is not a declaration form, and a bare name alone is an alias.
+    // `C()` is not a declaration form.
     let empty = compile("type Flag = Yes() | No\nartifact(1)\n", Path::new("."))
         .unwrap_err()
         .to_string();
@@ -1299,7 +1341,7 @@ artifact {
         "{empty}"
     );
     let alias = compile(
-        "type Label = String\nlet label: Label = \"plain\"\nartifact(label)\n",
+        "alias Label = String\nlet label: Label = \"plain\"\nartifact(label)\n",
         Path::new("."),
     )
     .unwrap();
@@ -1341,7 +1383,7 @@ fn overload_workspace(name: &str) -> std::path::PathBuf {
             "generic",
             "let render<T>: fn(List<T>) -> String = |values| => str(\"list:\", count(values))\n",
         ),
-        ("shared_alias", "import ints.{}\ntype Shared = ints.Shared\n"),
+        ("shared_alias", "import ints.{}\nalias Shared = ints.Shared\n"),
         ("relay", "import ints\nlet relayed = render(1)\n"),
     ] {
         fs::write(root.join(format!("{module}.mag")), source).unwrap();
@@ -1531,12 +1573,12 @@ fn one_type_reached_through_several_imports_is_one_binding() {
         ),
         (
             "facade",
-            "import shapes.{}\ntype Shape = shapes.Shape\ntype Box<T> = shapes.Box<T>\n",
+            "import shapes.{}\nalias Shape = shapes.Shape\nalias Box<T> = shapes.Box<T>\n",
         ),
-        ("second_facade", "import facade.{}\ntype Shape = facade.Shape\n"),
+        ("second_facade", "import facade.{}\nalias Shape = facade.Shape\n"),
         ("wrapped", "import shapes.{}\nnewtype Shape = shapes.Shape\n"),
         ("unrelated", "type Shape = Dot | Line(Int)\n"),
-        ("ints_box", "import shapes.{}\ntype Box = shapes.Box<Int>\n"),
+        ("ints_box", "import shapes.{}\nalias Box = shapes.Box<Int>\n"),
     ] {
         fs::write(root.join(format!("{module}.mag")), source).unwrap();
     }
