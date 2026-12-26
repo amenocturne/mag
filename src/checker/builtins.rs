@@ -76,6 +76,7 @@ type_evidence: fn(TypeTag<T>) -> TypeDescriptor
 type_schema: fn(TypeTag<T>) -> TypeSchema
 type_id: fn(TypeDescriptor) -> SemanticTypeId
 __type_shape: fn(TypeDescriptor, fn(String, TypeDescriptor) -> T, fn(String) -> U, fn(String, List<TypeDescriptor>, List<T>) -> U, fn(String, List<TypeDescriptor>, TypeDescriptor) -> U, fn(String, List<TypeDescriptor>, List<T>) -> U, fn(TypeDescriptor) -> U, fn(TypeDescriptor) -> U, fn(TypeDescriptor, TypeDescriptor) -> U, fn(List<TypeDescriptor>) -> U) -> U
+__case_type: fn(TypeDescriptor, String) -> TypeDescriptor
 list_type: fn(TypeDescriptor) -> TypeDescriptor
 value_type_id: fn(T, TypeTag<T>) -> SemanticTypeId
 value_type_id: fn(T, TypeDescriptor) -> SemanticTypeId

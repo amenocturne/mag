@@ -317,6 +317,16 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             Ok(Value::TypeDescriptor(descriptor(name, ty)?.clone()))
         }
         ("__type_shape", [ty, makers @ ..]) => type_shape(env, descriptor(name, ty)?, makers),
+        ("__case_type", [ty, member]) => {
+            let owner = descriptor(name, ty)?.to_mag_type();
+            let member = text(member, "case name must be a String")?;
+            let case = env
+                .case_type(&owner, member)
+                .ok_or_else(|| MagError::Type(format!("{owner} has no constructor {member}")))?;
+            Ok(Value::TypeDescriptor(Arc::new(ConcreteType::resolve(
+                env, &case,
+            )?)))
+        }
         ("list_type", [ty]) => {
             let item = Box::new(descriptor(name, ty)?.as_ref().clone());
             Ok(Value::TypeDescriptor(Arc::new(ConcreteType::List { item })))

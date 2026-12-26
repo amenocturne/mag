@@ -2,7 +2,7 @@
 
 mod memo;
 
-use crate::checked::{BindingId, CheckedExpr, FrameId, TypeDecl, Value};
+use crate::checked::{BindingId, CheckedExpr, FrameId, TypeDecl, TypeDeclBody, Value};
 use crate::error::MagError;
 use crate::profile::{CompileProfiler, Phase, ProfileTimer};
 use crate::types::MagType;
@@ -670,6 +670,38 @@ impl Env {
     /// compilation, so scopes play no part.
     pub fn type_decl(&self, canonical: &str) -> Option<Arc<TypeDecl>> {
         self.state().semantic_types.get(canonical).cloned()
+    }
+
+    /// A constructor used as a type is a nominal sum with just that
+    /// constructor. Its tag still belongs to the original declaration.
+    pub(crate) fn case_type(&self, owner: &MagType, member: &str) -> Option<MagType> {
+        let MagType::Named(name, arguments) = owner else {
+            return None;
+        };
+        let declaration = self.type_decl(name)?;
+        let TypeDeclBody::Adt(members) = &declaration.body else {
+            return None;
+        };
+        let constructor = members.iter().find(|it| it.id.name == member)?;
+        if constructor.id.owner != *name {
+            // Projecting the same case a second time adds no information.
+            return Some(owner.clone());
+        }
+        // No module name can start with '<case>'. Escape dots in a quoted
+        // constructor so the last separator is always unambiguous.
+        let escaped = member.replace('%', "%25").replace('.', "%2E");
+        let case = format!("<case>{name}.{escaped}");
+        self.state()
+            .semantic_types
+            .entry(case.clone())
+            .or_insert_with(|| {
+                Arc::new(TypeDecl {
+                    name: case.clone(),
+                    params: declaration.params.clone(),
+                    body: TypeDeclBody::Adt(vec![constructor.clone()]),
+                })
+            });
+        Some(MagType::Named(case, arguments.clone()))
     }
 
     pub fn snapshot(&self) -> Vec<FrameId> {

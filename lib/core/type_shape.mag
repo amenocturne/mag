@@ -31,3 +31,7 @@ let type_shape: fn(TypeDescriptor) -> TypeShape = |of| => __type_shape(
   |key, value| => TypeShape.Map(key, value),
   |parts| => TypeShape.Product(parts),
 )
+
+// The tagged case of a sum, distinct from the payload in member.type.
+let case_type: fn(TypeDescriptor, TypeMember) -> TypeDescriptor =
+  |owner, member| => __case_type(owner, member.name)

@@ -416,6 +416,16 @@ pub(super) fn compile_construct(
     expected: Option<&MagType>,
 ) -> Result<CheckedExpr, MagError> {
     let constructor = constructor_to_build(env, &owner.ty, constructor)?;
+    let mut owner = owner;
+    if let Some(expected @ MagType::Named(expected_name, _)) = expected {
+        if *expected_name != constructor.id.owner {
+            if let Some(case) = env.case_type(&owner.ty, &constructor.id.name) {
+                if same_declaration(&case, expected) {
+                    owner.ty = case;
+                }
+            }
+        }
+    }
     let declared = &constructor.payload;
     let bindable = owner.bindable();
     // The expected type goes first so that the payload is checked against the

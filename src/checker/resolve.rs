@@ -1,7 +1,7 @@
 //! What a type written in a program stands for.
 
 use super::names::{visible_type_variables, CheckedScope};
-use crate::authored::Type;
+use crate::authored::{NamePath, Type};
 use crate::checked::{TypeDeclBody, Value};
 use crate::env::Env;
 use crate::error::MagError;
@@ -33,6 +33,46 @@ pub(crate) fn resolve_field_types(
     Ok(resolved)
 }
 
+/// A dotted type can name a case of a visible sum. The parser's internal
+/// name for an inline record is a single segment, even though it contains
+/// a dot; its public spelling is Owner.Case.Payload.
+fn resolve_case(
+    env: &Env,
+    path: &NamePath,
+    arguments: &[Type],
+    vars: &HashSet<String>,
+) -> Option<MagType> {
+    let name = path.owner()?;
+    let authored = if arguments.is_empty() {
+        Type::Name(name)
+    } else {
+        Type::Apply {
+            constructor: name,
+            arguments: arguments.to_vec(),
+        }
+    };
+    let owner = resolve_type(env, &authored, vars).ok()?;
+    let MagType::Named(name, args) = &owner else {
+        return None;
+    };
+    let decl = env.type_decl(name)?;
+    let TypeDeclBody::Adt(members) = &decl.body else {
+        return None;
+    };
+    if let [member] = members.as_slice() {
+        if member.id.owner != *name {
+            let MagType::Named(payload, _) = &member.payload else {
+                return None;
+            };
+            return (path.last() == "Payload"
+                && crate::env::inline_payload_name(&member.id.owner, &member.id.name).as_ref()
+                    == Some(payload))
+            .then(|| member.payload.substitute(&decl.substitution(args)));
+        }
+    }
+    env.case_type(&owner, path.last())
+}
+
 pub(crate) fn resolve_type(
     env: &Env,
     authored: &Type,
@@ -41,6 +81,9 @@ pub(crate) fn resolve_type(
     match authored {
         Type::Name(name) if vars.contains(name.as_str()) => Ok(MagType::Var(name.to_string())),
         Type::Name(name) => {
+            if let Some(case) = resolve_case(env, name, &[], vars) {
+                return Ok(case);
+            }
             let candidates = env.lookup_candidates(name);
             let types = candidates
                 .iter()
@@ -74,6 +117,9 @@ pub(crate) fn resolve_type(
             constructor,
             arguments,
         } => {
+            if let Some(case) = resolve_case(env, constructor, arguments, vars) {
+                return Ok(case);
+            }
             let candidates = env.lookup_candidates(constructor);
             let declaration = candidates.iter().find_map(|value| match value {
                 Value::TypeDecl(declaration) => Some(declaration),

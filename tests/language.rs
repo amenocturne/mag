@@ -2770,7 +2770,7 @@ fn a_constructor_payload_is_not_a_type_of_a_module_named_like_the_constructor_ow
         r#"
 type A = C {name: String} | D
 let make: fn() -> A = | | => A.C("own")
-let take: fn(A.C) -> String = |payload| => payload.name
+let take: fn(A.C.Payload) -> String = |payload| => payload.name
 let use: fn(A) -> String = |a| => match a {
   case C(payload) => take(payload),
   case D => "none",

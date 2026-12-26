@@ -175,7 +175,9 @@ impl<'a> Patterns<'a> {
         let owner = self.owner;
         if let Some(pattern_owner) = pattern.owner() {
             let pattern_owner = resolve_type(env, &Type::Name(pattern_owner), vars)?;
-            if !same_declaration(owner, &pattern_owner) {
+            let original = matches!(&pattern_owner, MagType::Named(name, _)
+                if self.constructors.iter().any(|member| member.id.owner == *name));
+            if !original && !same_declaration(owner, &pattern_owner) {
                 return Err(MagError::Type(format!(
                     "pattern owner {pattern_owner} does not match scrutinee owner {owner}"
                 )));
