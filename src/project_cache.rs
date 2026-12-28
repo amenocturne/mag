@@ -306,13 +306,17 @@ fn load_record(path: &Path, identity: &Identity) -> Option<Vec<u8>> {
     {
         return None;
     }
+    // Each edit can leave another candidate in this bucket. Check the
+    // inputs before reading a large artifact from an earlier revision.
+    if !provenance.observations.validate() {
+        return None;
+    }
     let artifact = fs::read(path.join("artifact.json")).ok()?;
     if artifact.len() as u64 != provenance.artifact_length
         || digest(&artifact) != provenance.artifact_sha256
         || !artifact.ends_with(b"\n")
         || artifact[..artifact.len() - 1].contains(&b'\n')
         || !valid_json(&artifact)
-        || !provenance.observations.validate()
     {
         return None;
     }
