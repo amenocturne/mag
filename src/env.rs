@@ -975,9 +975,7 @@ impl Env {
         let location = crate::resolver::resolve_module(self.module_roots(), name)?;
         drop(resolve_phase);
         let read_phase = self.profile_phase(Phase::ModuleRead);
-        let text = location
-            .read()
-            .map_err(|error| MagError::Eval(format!("cannot read module {name}: {error}")))?;
+        let text = location.read_module(name)?;
         drop(read_phase);
         let parsed = crate::syntax::parse_source(
             &location.snapshot(&text),

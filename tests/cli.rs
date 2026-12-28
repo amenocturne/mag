@@ -677,6 +677,51 @@ fn doc_points_to_the_declaring_module_without_exporting_imports() {
 }
 
 #[test]
+fn source_preserves_the_whole_module_without_parsing_or_loading_imports() {
+    let f = Fixture::new("source");
+    let root = f.root.to_str().unwrap();
+    let read = || run(&["source", "music.show", "--module-root", root]);
+    for text in [
+        "// Café\r\nimport missing.{act}\r\nlet lineup = [act]\r\nlineup",
+        "let unfinished =\n\n",
+        "",
+    ] {
+        f.write("music/show.mag", text);
+        let output = read();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, text.as_bytes());
+    }
+}
+
+#[test]
+fn source_respects_local_overrides_and_rejects_ambiguous_modules() {
+    let f = Fixture::new("source-roots");
+    let other = Fixture::new("source-other");
+    let roots = [f.root.clone(), other.root.clone()];
+    f.write("core/map.mag", "// local copy");
+    assert_eq!(
+        mag::inspect::source(&roots, "core.map").unwrap(),
+        "// local copy"
+    );
+    other.write("core/map.mag", "// second copy");
+    let result = run(&[
+        "source",
+        "core.map",
+        "--module-root",
+        f.root.to_str().unwrap(),
+        "--module-root",
+        other.root.to_str().unwrap(),
+    ]);
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(json_stderr(&result)["message"]
+        .as_str()
+        .unwrap()
+        .contains("module core.map is ambiguous"));
+}
+
+#[test]
 fn the_guide_and_library_can_be_queried_from_an_empty_directory() {
     let f = Fixture::new("bundled");
     let ask = |args: &[&str]| {
@@ -693,6 +738,10 @@ fn the_guide_and_library_can_be_queried_from_an_empty_directory() {
         String::from_utf8(reply.stdout).unwrap()
     };
     assert_eq!(ask(&["guide"]), mag::GUIDE);
+    assert_eq!(
+        ask(&["source", "core.map"]),
+        include_str!("../lib/core/map.mag")
+    );
     assert!(ask(&["browse", "core.map"]).contains("let insert<K, V>:"));
     assert!(ask(&["doc", "core.map.insert"]).contains("__map_insert("));
     assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);

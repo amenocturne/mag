@@ -33,12 +33,9 @@ enum Command {
     /// Also compute the last expression and show its JSON value
     Eval(InspectArgs),
     /// List a module's declarations without evaluating it
-    Browse {
-        module: String,
-        /// MAG module search root; repeat for multiple roots
-        #[arg(long = "module-root", default_value = ".")]
-        module_roots: Vec<PathBuf>,
-    },
+    Browse(ModuleArgs),
+    /// Print a module's complete source, including comments and imports
+    Source(ModuleArgs),
     /// Show comments and implementation for a declaration, including overloads
     Doc {
         #[arg(value_name = "MODULE.NAME")]
@@ -47,6 +44,14 @@ enum Command {
         #[arg(long = "module-root", default_value = ".")]
         module_roots: Vec<PathBuf>,
     },
+}
+
+#[derive(Args)]
+struct ModuleArgs {
+    module: String,
+    /// MAG module search root; repeat for multiple roots
+    #[arg(long = "module-root", default_value = ".")]
+    module_roots: Vec<PathBuf>,
 }
 
 #[derive(Args)]
@@ -140,10 +145,10 @@ fn main() {
         Command::Guide => Ok((mag::GUIDE.as_bytes().to_vec(), None)),
         Command::Type(args) => inspect_file(args, Query::Type),
         Command::Eval(args) => inspect_file(args, Query::Eval),
-        Command::Browse {
-            module,
-            module_roots,
-        } => text(inspect::browse(&module_roots, &module)),
+        Command::Browse(args) => text(inspect::browse(&args.module_roots, &args.module)),
+        Command::Source(args) => inspect::source(&args.module_roots, &args.module)
+            .map(|source| (source.into_bytes(), None))
+            .map_err(mag_diagnostic),
         Command::Doc { name, module_roots } => text(inspect::doc(&module_roots, &name)),
     };
     match result {

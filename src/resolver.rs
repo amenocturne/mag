@@ -39,6 +39,11 @@ impl SourceLocation {
         }
     }
 
+    pub(crate) fn read_module(&self, name: &str) -> Result<String, MagError> {
+        self.read()
+            .map_err(|error| MagError::Eval(format!("cannot read module {name}: {error}")))
+    }
+
     pub(crate) fn snapshot(&self, text: &str) -> SourceSnapshot {
         match self {
             Self::File(path) => SourceSnapshot::file(path, text),

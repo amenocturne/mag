@@ -68,6 +68,11 @@ pub fn file(
     })
 }
 
+/// Return the module's original text without parsing it or loading imports.
+pub fn source(roots: &[PathBuf], module: &str) -> Result<String, MagError> {
+    crate::resolver::resolve_module(roots, module)?.read_module(module)
+}
+
 /// Lists declarations as written. Types that need inference are available
 /// through a file query. Browsing a module never evaluates its imports.
 pub fn browse(roots: &[PathBuf], module: &str) -> Result<String, MagError> {

@@ -94,14 +94,17 @@ With `mag` on your path, try a scratch file in the current directory.
 mag guide
 mag browse core.map
 mag doc core.map.insert
+mag source core.map
 printf 'let labels = ["first", "next"]\nfirst(labels)\n' > try.mag
 mag type try.mag
 mag eval try.mag
 ```
 
 `guide` prints the executable tour. `browse` lists declarations as written.
-`doc` shows their comments and definitions, including overloads. Neither
-command needs to evaluate the module.
+`doc` shows their comments and definitions, including overloads. `source`
+prints the whole module exactly as written, including its imports and final
+expression. All three module commands accept repeated `--module-root` options
+and work without evaluating the module.
 
 `type` returns JSON with binding names and types, plus the final expression's
 type if present. It loads imports without evaluating the entry. `eval` adds
