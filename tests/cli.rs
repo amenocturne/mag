@@ -524,3 +524,150 @@ fn project_preparation_errors_still_precede_a_seeded_cache_hit() {
         "project_version"
     );
 }
+
+#[test]
+fn inspect_checks_a_file_in_context_without_requiring_an_artifact() {
+    let f = Fixture::new("inspect");
+    let source = f.root.to_str().unwrap();
+    f.write(
+        "main.mag",
+        r#"import support.{twice}
+let count_items = host_input("number", type_tag<Int>())
+let values = [twice(count_items)]
+values
+"#,
+    );
+    f.write(
+        "support.mag",
+        "let twice: fn(Int) -> Int = |x| => int_mul(x, 2)",
+    );
+    let typed = run(&["type", "main.mag", "--source-dir", source]);
+    let mut expected = serde_json::json!({
+        "bindings": [{"name": "count_items", "type": "Int"}, {"name": "values", "type": "List<Int>"}],
+        "type": "List<Int>"
+    });
+    assert_eq!(json_stdout(&typed), expected);
+    let input = format!("number={}", f.write("data.json", "7").display());
+    let args = [
+        "eval",
+        "main.mag",
+        "--source-dir",
+        source,
+        "--input",
+        &input,
+    ];
+    expected["value"] = serde_json::json!([14]);
+    assert_eq!(json_stdout(&run(&args)), expected);
+    f.write(
+        "support.mag",
+        "let twice: fn(Int) -> Int = |x| => int_mul(x, 3)",
+    );
+    expected["value"] = serde_json::json!([21]);
+    assert_eq!(json_stdout(&run(&args)), expected);
+    assert!(!f.root.join(".mag").exists());
+    assert!(!run(&compile_args(&f.root, &["--input", &input]))
+        .status
+        .success());
+}
+
+#[test]
+fn inspection_distinguishes_a_missing_expression_from_a_unit_value() {
+    let f = Fixture::new("bindings");
+    let source = f.root.to_str().unwrap();
+    f.write("main.mag", "let (?): fn(Int) -> Int = |x| => int_mul(x, x)");
+    let inspect = |mode: &str| run(&[mode, "main.mag", "--source-dir", source]);
+    assert_eq!(
+        json_stdout(&inspect("type")),
+        serde_json::json!({
+            "bindings": [{"name": "?", "type": "fn(Int) -> Int"}]
+        })
+    );
+    assert!(json_stderr(&inspect("eval"))["message"]
+        .as_str()
+        .unwrap()
+        .contains("final expression"));
+    f.write("main.mag", "()");
+    assert_eq!(
+        json_stdout(&inspect("eval")),
+        serde_json::json!({
+            "bindings": [], "type": "Unit", "value": null
+        })
+    );
+    f.write("main.mag", "let helper: fn(Int) -> Int = |x| => x\nhelper");
+    assert_eq!(json_stdout(&inspect("type"))["type"], "fn(Int) -> Int");
+    assert!(json_stderr(&inspect("eval"))["message"]
+        .as_str()
+        .unwrap()
+        .contains("serialize"));
+}
+
+#[test]
+fn documentation_follows_forwarded_types_and_overloaded_operators_without_evaluation() {
+    let f = Fixture::new("docs");
+    let root = f.root.to_str().unwrap();
+    f.write(
+        "api.mag",
+        r#"import helpers as h
+alias Data<A> = h.Data<A>
+let `>>>` = h.`>>>`
+let `again.here` = `>>>`
+"#,
+    );
+    f.write(
+        "helpers.mag",
+        r#"import missing.{unused}
+// Carries a tagged value.
+type Data<T> = Item {value: T} | Empty
+let required = host_input("required", type_tag<String>())
+// Integer overload.
+// A second line.
+let `>>>`: fn(Int) -> Int =
+  |a| => a
+// Text overload.
+let `>>>`: fn(String) -> String = |a| => a
+"#,
+    );
+    let query = |mode: &str, name: &str| run(&[mode, name, "--module-root", root]);
+    let browse = String::from_utf8(query("browse", "helpers").stdout).unwrap();
+    assert_eq!(
+        browse,
+        "type Data<T>\nlet required\nlet `>>>`: fn(Int) -> Int\nlet `>>>`: fn(String) -> String\n"
+    );
+    let doc = String::from_utf8(query("doc", "api.>>>").stdout).unwrap();
+    assert!(doc.contains("let `>>>` = h.`>>>`"));
+    assert!(doc.contains(
+        "// Integer overload.\n// A second line.\nlet `>>>`: fn(Int) -> Int =\n  |a| => a"
+    ));
+    assert!(doc.contains("// Text overload."));
+    assert!(!doc.contains("host_input"));
+    let local = String::from_utf8(query("doc", "api.`again.here`").stdout).unwrap();
+    assert!(local.contains(&doc));
+    let data = String::from_utf8(query("doc", "api.Data").stdout).unwrap();
+    assert!(data.contains("// Carries a tagged value.\ntype Data<T> = Item {value: T} | Empty"));
+    assert_eq!(
+        json_stderr(&query("doc", "helpers.unused"))["code"],
+        "type_error"
+    );
+}
+
+#[test]
+fn the_guide_and_library_can_be_queried_from_an_empty_directory() {
+    let f = Fixture::new("bundled");
+    let ask = |args: &[&str]| {
+        let reply = Command::new(env!("CARGO_BIN_EXE_mag"))
+            .current_dir(&f.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            reply.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        String::from_utf8(reply.stdout).unwrap()
+    };
+    assert_eq!(ask(&["guide"]), mag::GUIDE);
+    assert!(ask(&["browse", "core.map"]).contains("let insert<K, V>:"));
+    assert!(ask(&["doc", "core.map.insert"]).contains("__map_insert("));
+    assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
+}

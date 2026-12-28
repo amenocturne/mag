@@ -62,7 +62,9 @@ impl<'a> Parser<'a> {
             && matches!(&self.peek_n(2).kind, TokenKind::Operator(op) if op == "=" || op == "<")
     }
 
-    pub(super) fn parse_type_declaration(&mut self) -> Result<Vec<authored::Form>, MagError> {
+    pub(super) fn parse_type_declaration(
+        &mut self,
+    ) -> Result<(Vec<authored::Form>, usize), MagError> {
         let keyword = self.expect_name()?;
         let name = self.expect_name()?;
         let params = self
@@ -70,13 +72,14 @@ impl<'a> Parser<'a> {
             .into_iter()
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
+        let mut header_end = self.tokens[self.cursor - 1].span.end;
         let body = if keyword == "type" {
             if !self.at_punct('{') {
                 self.expect_operator("=")?;
                 self.newlines();
             }
             if !self.at_punct('{') {
-                return self.parse_adt_declaration(name, params);
+                return Ok((self.parse_adt_declaration(name, params)?, header_end));
             }
             self.parse_record_type()?
         } else {
@@ -88,6 +91,7 @@ impl<'a> Parser<'a> {
                 )));
             }
             let target = self.parse_type()?;
+            header_end = self.tokens[self.cursor - 1].span.end;
             if self.at_punct('(') || self.at_punct('{') {
                 return Err(self.here(format!("{keyword} declares no constructors")));
             }
@@ -97,11 +101,14 @@ impl<'a> Parser<'a> {
                 authored::TypeDeclarationBody::Newtype(target)
             }
         };
-        Ok(vec![authored::Form::Type(authored::TypeDeclaration {
-            name,
-            params,
-            body,
-        })])
+        Ok((
+            vec![authored::Form::Type(authored::TypeDeclaration {
+                name,
+                params,
+                body,
+            })],
+            header_end,
+        ))
     }
 
     fn parse_record_type(&mut self) -> Result<authored::TypeDeclarationBody, MagError> {
@@ -213,6 +220,12 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_let(&mut self) -> Result<authored::BlockItem, MagError> {
+        Ok(self.parse_let_declaration()?.0)
+    }
+
+    pub(super) fn parse_let_declaration(
+        &mut self,
+    ) -> Result<(authored::BlockItem, usize), MagError> {
         self.expect_word("let")?;
         let name = self.expect_binding_name()?;
         if let Some(scope) = self.bound_names.last_mut() {
@@ -225,6 +238,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let header_end = self.peek().span.start;
         self.expect_operator("=")?;
         let mut value = self.parse_expr(expected.as_ref())?;
         self.outer_type_params.truncate(outer_type_params);
@@ -255,7 +269,7 @@ impl<'a> Parser<'a> {
         } else if !type_params.is_empty() {
             return Err(self.here("generic let parameters require a complete type annotation"));
         }
-        Ok(authored::BlockItem::Let { name, value })
+        Ok((authored::BlockItem::Let { name, value }, header_end))
     }
 
     /// Parses the type parameters of `binding` and keeps them for the bindings

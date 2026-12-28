@@ -98,8 +98,11 @@ impl<'a> Parser<'a> {
 
     fn parse_module(mut self) -> Result<authored::Module, MagError> {
         let mut forms = Vec::new();
+        let mut declarations = Vec::new();
         self.newlines();
         while !self.at_eof() {
+            let start = self.peek().span.start;
+            let mut header_end = None;
             if self.at_word("import") {
                 self.parse_import()?;
             } else if self.at_word("fixity")
@@ -110,15 +113,29 @@ impl<'a> Parser<'a> {
                 self.skip_fixity()?;
             } else if self.at_word("type") || self.at_word("newtype") || self.at_alias_declaration()
             {
-                forms.extend(self.parse_type_declaration()?);
+                let (types, end) = self.parse_type_declaration()?;
+                forms.extend(types);
+                header_end = Some(end);
             } else if self.at_word("let") {
-                forms.push(authored::Form::Block(self.parse_let()?));
+                let (binding, end) = self.parse_let_declaration()?;
+                forms.push(authored::Form::Block(binding));
+                header_end = Some(end);
             } else {
                 forms.push(authored::Form::Block(authored::BlockItem::Expr(
                     self.parse_expr(None)?,
                 )));
             }
+            if let Some(header_end) = header_end {
+                declarations.push(authored::Declaration {
+                    form: forms.len() - 1,
+                    span: ByteSpan::new(start, self.tokens[self.cursor - 1].span.end),
+                    header_end,
+                });
+            }
             self.require_separator()?;
+        }
+        for declaration in &mut declarations {
+            declaration.form += self.imports.len();
         }
         let mut result = self
             .imports
@@ -126,7 +143,10 @@ impl<'a> Parser<'a> {
             .map(authored::Form::Import)
             .collect::<Vec<_>>();
         result.extend(forms);
-        Ok(authored::Module { forms: result })
+        Ok(authored::Module {
+            forms: result,
+            declarations,
+        })
     }
 }
 

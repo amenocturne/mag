@@ -32,6 +32,11 @@ use values::{raw, truthy};
 
 pub(crate) fn eval_program(env: &mut Env, module: &Module) -> Result<Value, MagError> {
     let _fuel = fuel::ensure(env.compiler_limits());
+    let checked = check_program(env, module)?;
+    eval_program_body(env, &checked)
+}
+
+pub(crate) fn check_program(env: &mut Env, module: &Module) -> Result<CheckedBlock, MagError> {
     eval_imports(env, module)?;
     let mut source = Vec::new();
     for form in &module.forms {
@@ -47,12 +52,13 @@ pub(crate) fn eval_program(env: &mut Env, module: &Module) -> Result<Value, MagE
                 .map_err(|error| enrich_unresolved_import(env, error))?;
         }
     }
-    let checking_phase = env.profile_phase(Phase::Checking);
-    let checked = checker::compile_block(env, &source)
-        .map_err(|error| enrich_unresolved_import(env, error))?;
-    drop(checking_phase);
+    let _checking = env.profile_phase(Phase::Checking);
+    checker::compile_block(env, &source).map_err(|error| enrich_unresolved_import(env, error))
+}
+
+pub(crate) fn eval_program_body(env: &mut Env, checked: &CheckedBlock) -> Result<Value, MagError> {
     let held = env.held_results();
-    let evaluated = eval_checked_block(env, &checked);
+    let evaluated = eval_checked_block(env, checked);
     env.hold_result(held, None);
     env.collect_frames(evaluated.as_ref().map_or(&[], std::slice::from_ref));
     evaluated

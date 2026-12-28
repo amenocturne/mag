@@ -84,9 +84,27 @@ impl From<&str> for NamePath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Module {
     pub forms: Vec<Form>,
+    pub declarations: Vec<Declaration>,
+}
+
+// Extra whitespace or a trailing comma moves source ranges without
+// changing the parsed program.
+impl PartialEq for Module {
+    fn eq(&self, other: &Self) -> bool {
+        self.forms == other.forms
+    }
+}
+
+/// Source locations of top-level declarations. Inline constructor payloads
+/// generate more forms but belong to their enclosing declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Declaration {
+    pub form: usize,
+    pub span: ByteSpan,
+    pub header_end: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

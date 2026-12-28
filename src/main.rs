@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use mag::error::MagError;
+use mag::inspect::{self, Query};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -25,6 +26,38 @@ enum Command {
     Compile(CompileArgs),
     /// Build a root-local MAG project to an artifact; never executes it
     Build(BuildArgs),
+    /// Print the language tour bundled with this compiler
+    Guide,
+    /// Show the types of bindings and the last expression without evaluating the entry
+    Type(InspectArgs),
+    /// Also compute the last expression and show its JSON value
+    Eval(InspectArgs),
+    /// List a module's declarations without evaluating it
+    Browse {
+        module: String,
+        /// MAG module search root; repeat for multiple roots
+        #[arg(long = "module-root", default_value = ".")]
+        module_roots: Vec<PathBuf>,
+    },
+    /// Show comments and implementation for a declaration, including overloads
+    Doc {
+        #[arg(value_name = "MODULE.NAME")]
+        name: String,
+        /// MAG module search root; repeat for multiple roots
+        #[arg(long = "module-root", default_value = ".")]
+        module_roots: Vec<PathBuf>,
+    },
+}
+
+#[derive(Args)]
+struct InspectArgs {
+    /// Source file, resolved beneath --source-dir
+    #[arg(value_name = "FILE")]
+    entry: String,
+    #[arg(long, default_value = ".")]
+    source_dir: PathBuf,
+    #[command(flatten)]
+    common: CommonArgs,
 }
 
 #[derive(Args)]
@@ -102,13 +135,21 @@ struct Diagnostic {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Compile(args) => compile(args),
+        Command::Compile(args) => compile(args, None),
         Command::Build(args) => build(args),
+        Command::Guide => Ok((mag::GUIDE.as_bytes().to_vec(), None)),
+        Command::Type(args) => inspect_file(args, Query::Type),
+        Command::Eval(args) => inspect_file(args, Query::Eval),
+        Command::Browse {
+            module,
+            module_roots,
+        } => text(inspect::browse(&module_roots, &module)),
+        Command::Doc { name, module_roots } => text(inspect::doc(&module_roots, &name)),
     };
     match result {
         Ok((artifact, profile)) => {
             if let Err(error) = std::io::stdout().lock().write_all(&artifact) {
-                eprintln!("mag: cannot write artifact: {error}");
+                eprintln!("mag: cannot write output: {error}");
                 std::process::exit(2);
             }
             if let Some(profile) = profile {
@@ -123,7 +164,29 @@ fn main() {
 }
 
 #[allow(clippy::result_large_err)]
-fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
+fn text(result: Result<String, MagError>) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
+    let mut text = result.map_err(mag_diagnostic)?;
+    text.push('\n');
+    Ok((text.into_bytes(), None))
+}
+
+#[allow(clippy::result_large_err)]
+fn inspect_file(args: InspectArgs, query: Query) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
+    compile(
+        CompileArgs {
+            entry: args.entry,
+            source_dir: args.source_dir,
+            common: args.common,
+        },
+        Some(query),
+    )
+}
+
+#[allow(clippy::result_large_err)]
+fn compile(
+    args: CompileArgs,
+    query: Option<Query>,
+) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
     let CompileArgs {
         entry,
         source_dir,
@@ -141,16 +204,17 @@ fn compile(args: CompileArgs) -> Result<(Vec<u8>, Option<Value>), Diagnostic> {
     let inputs = load_inputs(&args.inputs, None)?;
     let options = args.options();
     let profiler = args.profile.then(mag::profile::CompileProfiler::new);
-    let artifact = mag::compile_file(
-        mag::FileCompileRequest {
-            source_dir: &source_dir,
-            entry: &entry,
-            inputs,
-            module_roots: &module_roots,
-            options,
-        },
-        profiler.as_ref(),
-    );
+    let request = mag::FileCompileRequest {
+        source_dir: &source_dir,
+        entry: &entry,
+        inputs,
+        module_roots: &module_roots,
+        options,
+    };
+    let artifact = match query {
+        None => mag::compile_file(request, profiler.as_ref()),
+        Some(query) => inspect::file(request, query, profiler.as_ref()),
+    };
     match artifact {
         Ok(artifact) => Ok((
             mag::project_cache::serialize_artifact(&artifact).map_err(mag_diagnostic)?,

@@ -5,6 +5,7 @@ pub mod diagnostic;
 mod env;
 pub mod error;
 mod eval;
+pub mod inspect;
 pub mod json;
 pub mod observation;
 pub mod profile;
@@ -132,6 +133,17 @@ pub(crate) fn compile_file_observing(
     profiler: Option<&CompileProfiler>,
     observer: Option<observation::Observer>,
 ) -> Result<serde_json::Value, MagError> {
+    with_file(request, profiler, observer, |env, source, inputs| {
+        compile_entry(env, source, inputs, profiler)
+    })
+}
+
+fn with_file<T>(
+    request: FileCompileRequest<'_>,
+    profiler: Option<&CompileProfiler>,
+    observer: Option<observation::Observer>,
+    use_source: impl FnOnce(Env, &diagnostic::SourceSnapshot, serde_json::Value) -> Result<T, MagError>,
+) -> Result<T, MagError> {
     resolver::check_source_path(request.entry)?;
     let _total = profiler.map(CompileProfiler::start_total);
     let FileCompileRequest {
@@ -161,7 +173,7 @@ pub(crate) fn compile_file_observing(
         &source,
     );
     let source = diagnostic::SourceSnapshot::file(&path, &source);
-    compile_entry(env, &source, inputs, profiler)
+    use_source(env, &source, inputs)
 }
 
 fn compile_entry(
