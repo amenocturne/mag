@@ -1,0 +1,20 @@
+==================
+Named case and wildcard
+==================
+match verdict {
+  case Changes(reason) => reason,
+  case _ => "approved",
+}
+---
+
+(source_file
+  (match_expression
+    (identifier)
+    (case
+      (pattern
+        (identifier)
+        (identifier))
+      (identifier))
+    (case
+      (pattern)
+      (string))))

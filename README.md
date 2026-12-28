@@ -152,6 +152,7 @@ let artifact = mag::compile_file(
 
 - [MAG in Five Minutes](<book/01. core/00. MAG in Five Minutes.md>) — executable tour of the language
 - [The MAG Book](<book/01. core/README.md>) — guided introduction to core MAG
+- [Tree-sitter for MAG](tree-sitter-mag/README.md) — build the parser, set up highlighting and run the grammar checks
 - [Language reference](docs/language.md) · [Compiling MAG](docs/compiling.md) · [Errors and recovery](docs/errors.md)
 - [Compiler architecture and internals](docs/architecture.md) — pipeline, profiling, allocation invariants, and project cache internals
 - [AGENTS.md](AGENTS.md) — contributor workflow and invariants

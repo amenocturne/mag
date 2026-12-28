@@ -1,0 +1,50 @@
+import core.map as maps
+// <- keyword.import
+//     ^ module
+
+type Verdict =
+  | Approved
+//  ^ constructor
+  | Changes {reason: String}
+//           ^ property
+//                   ^ type
+
+alias Reports = List<Verdict>
+// <- keyword.type
+//    ^ type
+//                   ^ type
+
+let retry: fn(Verdict) -> Bool = |result| => match result {
+//  ^ function
+//         ^ keyword.function
+//                                ^ variable.parameter
+//                                           ^ keyword.conditional
+  case Approved => false
+//     ^ constructor
+//                 ^ boolean
+  case Changes(change) => check(change.reason)
+//             ^ variable.parameter
+//                        ^ function.call
+//                                     ^ property
+}
+
+let prompt = """Say "hello".
+// still part of the prompt
+"""
+let example = "// a string\n"
+//             ^ string
+//                        ^ string.escape
+let path = start >>> reviewer
+//               ^ operator
+let words = first combine second
+//                ^ operator
+let answer = Verdict.Approved
+//           ^ type
+//                   ^ constructor
+
+let accepted = match answer {
+  case Approved => true
+//     ^ constructor
+  case _ => false
+//     ^ keyword
+}
