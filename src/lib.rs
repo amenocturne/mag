@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The executable language tour for this version of the compiler.
+pub const GUIDE: &str = include_str!("../book/01. core/00. MAG in Five Minutes.md");
+
 /// Resource bounds applied during one compilation.
 /// These limits bound cost and failure; they do not alter successful values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
