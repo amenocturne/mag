@@ -27,6 +27,36 @@ pub(crate) fn equal(env: &Env, a: &Value, b: &Value) -> bool {
     env.profile_counters(|counters| {
         counters.value_equality_visits += 1;
     });
+    compare(env, a, b, equal)
+}
+
+// An update can keep its parent when the field still contains the same
+// records. Look through containers, but stop at each record encountered.
+pub(super) fn unchanged(env: &Env, a: &Value, b: &Value) -> bool {
+    match (raw(a), raw(b)) {
+        (Value::Fields(left), Value::Fields(right)) => Arc::ptr_eq(left, right),
+        // The same opaque handle can be put back without comparing functions
+        // or unpacking their contents.
+        (Value::Fn(left), Value::Fn(right)) => Arc::ptr_eq(left, right),
+        (Value::PackedValue(left), Value::PackedValue(right)) => Arc::ptr_eq(left, right),
+        (Value::BuiltinFn(left), Value::BuiltinFn(right)) => left == right,
+        (Value::TypeTag(left), Value::TypeTag(right)) => left == right,
+        (Value::TypeSchema(left), Value::TypeSchema(right)) => left == right,
+        (Value::Artifact(left), Value::Artifact(right))
+        | (Value::HostInputs(left), Value::HostInputs(right)) => left == right,
+        (Value::List(left), Value::List(right))
+        | (Value::Product(left), Value::Product(right))
+        | (Value::Set(left), Value::Set(right))
+            if Arc::ptr_eq(left, right) =>
+        {
+            true
+        }
+        (Value::Map(left), Value::Map(right)) if Arc::ptr_eq(left, right) => true,
+        _ => compare(env, a, b, unchanged),
+    }
+}
+
+fn compare(env: &Env, a: &Value, b: &Value, equal: fn(&Env, &Value, &Value) -> bool) -> bool {
     match (raw(a), raw(b)) {
         (Value::Unit, Value::Unit) => true,
         (Value::Str(a), Value::Str(b)) => a == b,

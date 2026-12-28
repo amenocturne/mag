@@ -623,6 +623,131 @@ fn artifact_is_the_only_top_level_output() {
         .contains("must return Artifact"));
 }
 
+fn check_origins(name: &str, source: &str, expected: Value) {
+    let root = workspace(name);
+    for memoized_calls in [0, 1, CompilerLimits::default().memoized_calls] {
+        let limits = CompilerLimits {
+            memoized_calls,
+            ..CompilerLimits::default()
+        };
+        let result = compile_with_limits(source, &root, limits).unwrap();
+        assert_eq!(result, expected, "memoized_calls={memoized_calls}");
+    }
+}
+
+#[test]
+fn record_origins_survive_references_but_are_fresh_on_each_construction() {
+    check_origins(
+        "record-origins",
+        r#"
+type Box<T> {value: T}
+let make<T>: fn(T) -> Box<T> = |value| => Box<T> {value: value}
+let copy<T>: fn(T) -> T = |item| => item
+let same<T>: fn(T, T) -> Bool = |left, right| => same_origin(left, right)
+let a: Box<Int> = make(7)
+let b = make(7)
+let holder = make(a)
+let made = map(|item| => make(item), [7, 7])
+let refs = map(|_| => a, [7, 7])
+let factory: fn(Int) -> fn() -> Box<Int> = |value| => {
+  let captured = make(value)
+  | | => captured
+}
+let one = factory(7)
+let two = factory(7)
+artifact {
+  serialized: a,
+  equal: (=)(a, b),
+  distinct: same(a, b),
+  through_call: same(a, copy(a)),
+  through_field: same(a, holder.value),
+  mapped: same(first(made), first(remove_at(made, 0))),
+  captured: same(first(refs), first(remove_at(refs, 0))),
+  one_closure: same(one(), one()),
+  two_closures: same(one(), two()),
+}
+"#,
+        json!({
+            "serialized":{"value":7}, "equal":true, "distinct":false,
+            "through_call":true, "through_field":true, "mapped":false,
+            "captured":true, "one_closure":true, "two_closures":false,
+        }),
+    );
+}
+
+#[test]
+fn updating_a_record_reuses_unchanged_parts_through_wrappers() {
+    check_origins(
+        "record-update-origins",
+        r#"
+type Part {text: String}
+type Choice = Selected(Part) | Missing
+type Job {part: Part, parts: List<Part>, pair: (Part, Int), choice: Choice}
+let a = Part {text:"x"}
+let b = Part {text:"x"}
+let job = Job {part:a, parts:[a], pair:(a, 1), choice:Choice.Selected(a)}
+let edit<T>: fn(T, fn(T) -> T) -> T = |value, change| => change(value)
+let same = edit(job, |j| => assoc(j, "part", assoc(j.part, "text", str("x", ""))))
+let changed = edit(job, |j| => assoc(j, "part", assoc(j.part, "text", "z")))
+let replaced = assoc(job, "part", b)
+artifact {
+  noop: same_origin(job, same),
+  parent: same_origin(job, changed),
+  child: same_origin(job.part, changed.part),
+  untouched: same_origin(job.part, first(changed.parts)),
+  equal_but_new: same_origin(job, replaced),
+  replacement: same_origin(b, replaced.part),
+  lists: [same_origin(job, assoc(job,"parts",[a])), same_origin(job, assoc(job,"parts",[b]))],
+  tuples: [same_origin(job, assoc(job,"pair",(a,1))), same_origin(job, assoc(job,"pair",(b,1)))],
+  sums: [same_origin(job, assoc(job,"choice",Choice.Selected(a))), same_origin(job, assoc(job,"choice",Choice.Selected(b)))],
+}
+"#,
+        json!({
+            "noop":true, "parent":false, "child":false, "untouched":true, "equal_but_new":false,
+            "replacement":true, "lists":[true,false], "tuples":[true,false], "sums":[true,false],
+        }),
+    );
+}
+
+#[test]
+fn putting_back_an_opaque_field_is_also_a_noop() {
+    check_origins(
+        "opaque-field-origins",
+        r#"
+type Holder {get: fn() -> Int, packed: PackedValue}
+let closure: fn(Int) -> fn() -> Int = |n| => | | => n
+let hide: fn(Int) -> PackedValue = |n| => pack(n)
+let a = Holder {get: closure(1), packed: hide(1)}
+artifact([
+  same_origin(a, assoc(a, "get", a.get)),
+  same_origin(a, assoc(a, "packed", a.packed)),
+  same_origin(a, assoc(a, "get", closure(1))),
+  same_origin(a, assoc(a, "packed", hide(1))),
+])
+"#,
+        json!([true, true, false, false]),
+    );
+}
+
+#[test]
+fn same_origin_requires_two_records_of_one_type() {
+    let root = workspace("same-origin-types");
+    for source in [
+        "artifact(same_origin(1, 1))",
+        "type A {n:Int}\ntype B {n:Int}\nartifact(same_origin(A {n:1}, B {n:1}))",
+    ] {
+        assert!(
+            matches!(compile(source, &root), Err(MagError::Type(_))),
+            "{source}"
+        );
+    }
+    let same = "let same<T>: fn(T,T) -> Bool = |a,b| => same_origin(a,b)";
+    let selected = format!("{same}\nartifact(same(1,1))");
+    let unselected = format!("{same}\nartifact(if false then same(1,1) else false)");
+    assert!(matches!(compile(&selected, &root), Err(MagError::Eval(_))));
+    assert_eq!(compile(&unselected, &root).unwrap(), json!(false));
+}
+
 #[test]
 fn packed_values_have_an_explicit_compiler_owned_envelope() {
     let root = workspace("packed-value-envelope");

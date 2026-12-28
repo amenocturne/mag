@@ -55,6 +55,7 @@ assoc: fn(T, String, U) -> T
 keys: fn(T) -> List<String>
 
 =: fn(T, T) -> Bool
+same_origin: fn(T, T) -> Bool
 or: fn(T, T) -> T
 not: fn(Bool) -> Bool
 int_mul: fn(Int, Int) -> Int
@@ -321,6 +322,15 @@ pub(super) fn infer_builtin<E: From<MagError>>(
             } else {
                 Err(expects("a named value", &actual).into())
             }
+        }
+        "same_origin" => {
+            exact(2)?;
+            let left = argument(0)?;
+            fits(&argument(1)?, &left)?;
+            if !matches!(left, MagType::Var(_)) && named_field_types(env, &left).is_none() {
+                return Err(expects("a record", &left).into());
+            }
+            Ok(MagType::Bool)
         }
         "=" => {
             exact(2)?;

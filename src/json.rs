@@ -576,7 +576,7 @@ fn decode_field_values(
     let object = value
         .as_object()
         .ok_or_else(|| MagError::Type(format!("expected {owner}")))?;
-    Ok(Value::Fields(Arc::new(
+    Ok(env.fresh(Value::Fields(Arc::new(
         fields
             .iter()
             .map(|(key, field_type)| {
@@ -586,7 +586,7 @@ fn decode_field_values(
                 Ok((key.clone(), decode_typed_value(env, field, field_type)?))
             })
             .collect::<Result<BTreeMap<_, _>, MagError>>()?,
-    )))
+    ))))
 }
 
 /// Reads JSON data as a value of type `ty`. Fields that a record type doesn't

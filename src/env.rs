@@ -162,6 +162,8 @@ struct CompilationState {
     loading: Vec<String>,
     file_reads: HashMap<PathBuf, Result<String, String>>,
     memoized_calls: FastMap<MemoCall, Value>,
+    /// A record, function or packed value can be shared through a field.
+    origins_created: u64,
     /// Results the evaluator still holds, see [`Env::hold_result`].
     held: Vec<Value>,
 }
@@ -994,6 +996,15 @@ impl Env {
             }
         });
         result
+    }
+
+    pub(crate) fn fresh(&self, value: Value) -> Value {
+        self.state().origins_created += 1;
+        value
+    }
+
+    pub(crate) fn origins_created(&self) -> u64 {
+        self.state().origins_created
     }
 
     pub(crate) fn memoized_call(&self, call: &MemoCall) -> Option<Value> {

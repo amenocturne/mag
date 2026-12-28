@@ -3,7 +3,7 @@
 use super::call::apply;
 use super::conformance::validate_value;
 use super::descriptors::{descriptor_table, input_assignments, type_shape};
-use super::values::{equal, raw, truthy, value_string};
+use super::values::{equal, raw, truthy, unchanged, value_string};
 use crate::checked::Value;
 use crate::env::Env;
 use crate::error::MagError;
@@ -198,14 +198,25 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
                 value.unwrap_or(&serde_json::Value::Null),
             ))
         }
+        ("same_origin", [left, right]) => match (raw(left), raw(right)) {
+            (Value::Fields(a), Value::Fields(b)) => Ok(Value::Bool(Arc::ptr_eq(a, b))),
+            _ => Err(MagError::Eval("same_origin expects two records".into())),
+        },
         ("assoc", [record, key, value]) => {
             let Value::Fields(fields) = raw(record) else {
                 return Err(MagError::Eval("assoc expects a map".into()));
             };
-            let mut fields = fields.as_ref().clone();
             let key = value_string(key);
-            fields.insert(key.trim_start_matches(':').into(), value.clone());
-            Ok(Value::Fields(Arc::new(fields)))
+            let key = key.trim_start_matches(':');
+            if fields
+                .get(key)
+                .is_some_and(|old| unchanged(env, old, value))
+            {
+                return Ok(record.clone());
+            }
+            let mut fields = fields.as_ref().clone();
+            fields.insert(key.into(), value.clone());
+            Ok(env.fresh(Value::Fields(Arc::new(fields))))
         }
         ("keys", [value]) => {
             let written = |key: &String| Value::Str(key.as_str().into());
@@ -365,7 +376,7 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
         }
         ("descriptor_table", [types]) => descriptor_table(env, &descriptor_list(name, types)?),
 
-        ("pack", [value]) => Ok(Value::PackedValue(Arc::new(value.clone()))),
+        ("pack", [value]) => Ok(env.fresh(Value::PackedValue(Arc::new(value.clone())))),
         ("packed_empty_record", [value]) => {
             let fields = packed_fields(name, value)?;
             Ok(Value::Bool(fields.is_some_and(BTreeMap::is_empty)))

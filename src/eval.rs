@@ -199,7 +199,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 .iter()
                 .map(|(name, value)| Ok((name.clone(), eval_checked_expr(env, value)?)))
                 .collect::<Result<BTreeMap<_, _>, MagError>>()?;
-            Ok(Value::Fields(Arc::new(fields)))
+            Ok(env.fresh(Value::Fields(Arc::new(fields))))
         }
         CheckedExprKind::If {
             condition,
@@ -298,7 +298,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             .map_err(|error| open_call_error(env, error, callee, &function, type_bindings))?;
             Ok(with_checked_type(env, value, &expression.ty))
         }
-        CheckedExprKind::Function(function) => Ok(Value::Fn(Arc::new(FnValue {
+        CheckedExprKind::Function(function) => Ok(env.fresh(Value::Fn(Arc::new(FnValue {
             param_types: function
                 .params
                 .iter()
@@ -307,7 +307,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             return_type: runtime_type_outside(env, &function.result, &function.type_params),
             checked: function.clone(),
             closure: env.snapshot(),
-        }))),
+        })))),
         CheckedExprKind::Ascribe { target, value } => {
             let value = eval_checked_expr(env, value)?;
             checked_typed_value(env, value, runtime_type(env, target))
