@@ -107,6 +107,7 @@ pub struct CheckedFn {
 
 #[derive(Debug, Clone)]
 pub struct FnValue {
+    pub origin: u64,
     pub param_types: Vec<MagType>,
     pub return_type: MagType,
     pub checked: Arc<CheckedFn>,
@@ -263,7 +264,8 @@ pub enum Value {
     /// A checked ordered product. Unlike a List, every position retains its
     /// own trusted type and constructor evidence.
     Product(Arc<Vec<Value>>),
-    Fields(Arc<BTreeMap<String, Value>>),
+    /// Shared immutable payload and its private construction origin.
+    Fields(Arc<BTreeMap<String, Value>>, u64),
     Map(Arc<Vec<(Value, Value)>>),
     Set(Arc<Vec<Value>>),
     Fn(Arc<FnValue>),
@@ -274,7 +276,7 @@ pub enum Value {
     TypeDescriptor(Arc<ConcreteType>),
     TypeSchema(Arc<crate::schema::TypeSchema>),
     SemanticTypeId(crate::types::SemanticTypeId),
-    PackedValue(Arc<Value>),
+    PackedValue(Arc<Value>, u64),
     JsonValue(Arc<serde_json::Value>),
     HostInputs(Arc<serde_json::Value>),
     Artifact(Arc<serde_json::Value>),
@@ -309,7 +311,7 @@ impl Value {
             Self::Bool(_) => "bool",
             Self::List(_) => "list",
             Self::Product(_) => "product",
-            Self::Fields(_) => "named-fields",
+            Self::Fields(..) => "named-fields",
             Self::Map(_) => "map",
             Self::Set(_) => "set",
             Self::Fn(_) => "fn",
@@ -319,7 +321,7 @@ impl Value {
             Self::TypeDescriptor(_) => "type-descriptor",
             Self::TypeSchema(_) => "type_schema",
             Self::SemanticTypeId(_) => "semantic_type_id",
-            Self::PackedValue(_) => "packed-value",
+            Self::PackedValue(..) => "packed-value",
             Self::JsonValue(_) => "json-value",
             Self::HostInputs(_) => "host_inputs",
             Self::Artifact(_) => "artifact",

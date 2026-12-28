@@ -10,7 +10,8 @@ use std::sync::Arc;
 // Compound MAG values are immutable shared allocations. Holding the Value in
 // the key both keeps its allocation alive and lets repeated uses compare by
 // identity without walking large graphs. Scalars compare by value because
-// their identity is their value. Cache eviction changes cost, never semantics.
+// their identity is their value. Two records can share all their fields after
+// replay, so their key is the origin, not the allocation holding the fields.
 #[derive(Debug, Clone)]
 pub(super) struct MemoArg(pub(super) Value);
 
@@ -24,7 +25,7 @@ impl MemoArg {
                 | Value::TypeDescriptor(_)
                 | Value::TypeSchema(_)
                 | Value::SemanticTypeId(_)
-                | Value::PackedValue(_)
+                | Value::PackedValue(_, _)
                 | Value::JsonValue(_)
                 | Value::HostInputs(_)
         ) {
@@ -47,7 +48,7 @@ impl PartialEq for MemoArg {
             (Value::List(left), Value::List(right))
             | (Value::Product(left), Value::Product(right))
             | (Value::Set(left), Value::Set(right)) => Arc::ptr_eq(left, right),
-            (Value::Fields(left), Value::Fields(right)) => Arc::ptr_eq(left, right),
+            (Value::Fields(_, left), Value::Fields(_, right)) => left == right,
             (Value::Map(left), Value::Map(right)) => Arc::ptr_eq(left, right),
             (Value::Fn(left), Value::Fn(right)) => Arc::ptr_eq(left, right),
             (Value::TypeTag(left), Value::TypeTag(right)) => left == right,
@@ -90,7 +91,7 @@ impl Hash for MemoArg {
             Value::List(value) | Value::Product(value) | Value::Set(value) => {
                 Arc::as_ptr(value).hash(state)
             }
-            Value::Fields(value) => Arc::as_ptr(value).hash(state),
+            Value::Fields(_, origin) => origin.hash(state),
             Value::Map(value) => Arc::as_ptr(value).hash(state),
             Value::Fn(value) => Arc::as_ptr(value).hash(state),
             Value::TypeTag(value) => value.hash(state),
@@ -113,7 +114,7 @@ impl Hash for MemoArg {
             | Value::TypeDescriptor(_)
             | Value::TypeSchema(_)
             | Value::SemanticTypeId(_)
-            | Value::PackedValue(_)
+            | Value::PackedValue(_, _)
             | Value::JsonValue(_)
             | Value::HostInputs(_) => unreachable!("opaque values are not memoized arguments"),
         }

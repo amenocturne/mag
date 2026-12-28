@@ -32,6 +32,7 @@ use crate::checked::FnValue;
 
 fn closure(captures: Vec<FrameId>) -> Value {
     Value::Fn(Arc::new(FnValue {
+        origin: 0,
         param_types: vec![],
         return_type: MagType::Unit,
         checked: Arc::new(crate::checked::CheckedFn {

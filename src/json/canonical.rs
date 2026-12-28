@@ -46,7 +46,7 @@ impl Text {
                 }
                 self.raw("]");
             }
-            Value::Fields(fields) => {
+            Value::Fields(fields, _) => {
                 self.raw("{");
                 for (index, (name, value)) in fields.iter().enumerate() {
                     self.comma(index);

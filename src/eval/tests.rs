@@ -1,6 +1,6 @@
 use super::builtins::{builtin, collection};
 use super::call::apply;
-use super::{equal, eval_checked_block, eval_program, fuel};
+use super::{equal, eval_checked_block, eval_program, fuel, raw};
 use crate::authored::{BlockItem, Expr, Function, Parameter, Type};
 use crate::checked::Value;
 use crate::env::Env;
@@ -260,4 +260,37 @@ fn every_builtin_of_the_checker_can_be_called() {
             }
         }
     }
+}
+
+#[test]
+fn replay_shares_the_leaf_fields_and_type_but_repeats_the_construction() {
+    let source = crate::diagnostic::SourceSnapshot::named(
+        "test.mag",
+        r#"
+        type Leaf { n: Int }
+        let leaf: fn(Int) -> Leaf = |n| => Leaf { n: n }
+        artifact(())
+    "#,
+    );
+    let module =
+        crate::syntax::parse_source(&source, None, crate::syntax::SourceRole::Entry).unwrap();
+    let mut env = Env::new();
+    let _fuel = fuel::install(1_000);
+    eval_program(&mut env, &module).unwrap();
+    let function = env.lookup("leaf").unwrap().clone();
+    let make = || apply(&env, &function, &[Value::Int(3)]);
+    let first = make().unwrap();
+    let _one_step = fuel::install(1);
+    let second = make().unwrap();
+    assert_eq!(fuel::remaining(), Some(0));
+    assert!(matches!(make(), Err(MagError::Budget(_))));
+    let (Value::Typed(_, t), Value::Typed(_, u)) = (&first, &second) else {
+        panic!("missing leaf type");
+    };
+    assert!(Arc::ptr_eq(t, u));
+    let (Value::Fields(a, left), Value::Fields(b, right)) = (raw(&first), raw(&second)) else {
+        panic!("missing leaf fields");
+    };
+    assert!(Arc::ptr_eq(a, b));
+    assert_ne!(left, right);
 }

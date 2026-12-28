@@ -1,6 +1,7 @@
 //! Scopes and bindings, and everything that one compilation keeps.
 
 mod memo;
+mod replay;
 
 use crate::checked::{BindingId, CheckedExpr, FrameId, TypeDecl, TypeDeclBody, Value};
 use crate::error::MagError;
@@ -8,6 +9,7 @@ use crate::profile::{CompileProfiler, Phase, ProfileTimer};
 use crate::types::MagType;
 use memo::MemoArg;
 pub(crate) use memo::MemoCall;
+use replay::MemoResult;
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -30,7 +32,7 @@ fn same_imported_value(left: &Value, right: &Value) -> bool {
         (Value::TypeDescriptor(a), Value::TypeDescriptor(b)) => a == b,
         (Value::TypeSchema(a), Value::TypeSchema(b)) => a == b,
         (Value::SemanticTypeId(a), Value::SemanticTypeId(b)) => a == b,
-        (Value::PackedValue(a), Value::PackedValue(b)) => Arc::ptr_eq(a, b),
+        (Value::PackedValue(_, a), Value::PackedValue(_, b)) => a == b,
         (Value::HostInputs(a), Value::HostInputs(b)) => Arc::ptr_eq(a, b) || a == b,
         (Value::Artifact(a), Value::Artifact(b)) => a == b,
         (Value::JsonValue(a), Value::JsonValue(b)) => crate::eval::json_equal(a, b),
@@ -42,13 +44,13 @@ fn same_imported_value(left: &Value, right: &Value) -> bool {
 /// constructors around it. Scalars and opaque data contain none.
 fn capturing_part(value: &Value) -> Option<&Value> {
     match value {
-        Value::Typed(inner, _) | Value::PackedValue(inner) | Value::Adt { payload: inner, .. } => {
-            capturing_part(inner)
-        }
+        Value::Typed(inner, _)
+        | Value::PackedValue(inner, _)
+        | Value::Adt { payload: inner, .. } => capturing_part(inner),
         Value::Fn(_)
         | Value::List(_)
         | Value::Product(_)
-        | Value::Fields(_)
+        | Value::Fields(_, _)
         | Value::Map(_)
         | Value::Set(_) => Some(value),
         _ => None,
@@ -143,6 +145,12 @@ impl Hasher for FastHasher {
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 type FastSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 
+/// What existed before a call could construct values or initialize a capture.
+pub(crate) struct CallStart {
+    origins: u64,
+    external_forces: u64,
+}
+
 /// What all environments of one compilation share.
 #[derive(Debug, Default)]
 struct CompilationState {
@@ -161,9 +169,10 @@ struct CompilationState {
     semantic_types: HashMap<String, Arc<TypeDecl>>,
     loading: Vec<String>,
     file_reads: HashMap<PathBuf, Result<String, String>>,
-    memoized_calls: FastMap<MemoCall, Value>,
+    memoized_calls: FastMap<MemoCall, MemoResult>,
     /// A record, function or packed value can be shared through a field.
     origins_created: u64,
+    external_forces: u64,
     /// Results the evaluator still holds, see [`Env::hold_result`].
     held: Vec<Value>,
 }
@@ -545,6 +554,11 @@ impl Env {
             BindingSlot::Uninitialized(initializer) => {
                 let initializer = initializer.clone();
                 *slot = BindingSlot::Initializing;
+                // A captured forward reference belongs to its original scope,
+                // even though this call happened to initialize it.
+                if self.scopes.last() != Some(&binding.frame) {
+                    state.external_forces += 1;
+                }
                 self.profile_counters(|counters| {
                     counters.binding_force_initializations += 1;
                 });
@@ -767,7 +781,7 @@ impl Env {
                 pending_frames.extend(call.function.closure.iter().copied());
             }
             pending_values.extend(call.args.iter().map(|argument| &argument.0));
-            pending_values.push(result);
+            pending_values.push(&result.value);
         }
 
         while !pending_frames.is_empty() || !pending_values.is_empty() {
@@ -783,7 +797,7 @@ impl Env {
                     {
                         pending_values.extend(values.iter());
                     }
-                    Value::Fields(values)
+                    Value::Fields(values, _)
                         if visited_values.insert(Arc::as_ptr(values).cast::<()>()) =>
                     {
                         pending_values.extend(values.values());
@@ -794,7 +808,7 @@ impl Env {
                         pending_values.extend(values.iter().flat_map(|(key, value)| [key, value]));
                     }
                     Value::Typed(value, _)
-                    | Value::PackedValue(value)
+                    | Value::PackedValue(value, _)
                     | Value::Adt { payload: value, .. }
                         if visited_values.insert(Arc::as_ptr(value).cast::<()>()) =>
                     {
@@ -998,18 +1012,37 @@ impl Env {
         result
     }
 
-    pub(crate) fn fresh(&self, value: Value) -> Value {
-        self.state().origins_created += 1;
-        value
+    pub(crate) fn fresh_origin(&self) -> u64 {
+        let mut state = self.state();
+        state.origins_created += 1;
+        state.origins_created
     }
 
-    pub(crate) fn origins_created(&self) -> u64 {
-        self.state().origins_created
+    pub(crate) fn call_start(&self) -> CallStart {
+        let state = self.state();
+        CallStart {
+            origins: state.origins_created,
+            external_forces: state.external_forces,
+        }
     }
 
-    pub(crate) fn memoized_call(&self, call: &MemoCall) -> Option<Value> {
-        let cached = self.state().memoized_calls.get(call).cloned();
+    pub(crate) fn memoized_call(&self, call: &MemoCall) -> Result<Option<Value>, MagError> {
+        let (cached, replayed) = {
+            let mut state = self.state();
+            let CompilationState {
+                memoized_calls,
+                origins_created,
+                ..
+            } = &mut *state;
+            let before = *origins_created;
+            let cached = match memoized_calls.get_mut(call) {
+                Some(result) => result.replay(origins_created)?,
+                None => None,
+            };
+            (cached, *origins_created - before)
+        };
         self.profile_counters(|counters| {
+            counters.evaluator_steps += replayed;
             let name = call.function.profile_name();
             if cached.is_some() {
                 counters.memoized_call_hits += 1;
@@ -1022,21 +1055,22 @@ impl Env {
                     .or_default() += 1;
             }
         });
-        cached
+        Ok(cached)
     }
 
-    pub(crate) fn memoize_call(&self, call: MemoCall, result: &Value) {
+    pub(crate) fn memoize_call(&self, call: MemoCall, result: &Value, start: CallStart) {
         let mut state = self.state();
         let limit = state.limits.memoized_calls;
-        if limit == 0 {
+        if limit == 0 || state.external_forces != start.external_forces {
             return;
         }
+        let result = MemoResult::new(result, start.origins, state.origins_created);
         // Bound distinct memoized inputs within one compilation. Clearing only
         // forfeits prior work.
         if state.memoized_calls.len() >= limit {
             state.memoized_calls.clear();
         }
-        state.memoized_calls.insert(call, result.clone());
+        state.memoized_calls.insert(call, result);
         drop(state);
         self.profile_counters(|counters| counters.memoized_call_stores += 1);
     }

@@ -41,7 +41,7 @@ fn typed_int_canonicalizes_provider_integer_notation_recursively() {
     let Value::Typed(value, _) = &items[0] else {
         panic!("expected named value");
     };
-    let Value::Fields(fields) = value.as_ref() else {
+    let Value::Fields(fields, _) = value.as_ref() else {
         panic!("expected named fields");
     };
     assert!(matches!(fields.get("value"), Some(Value::Int(1))));
@@ -333,8 +333,11 @@ fn canonical_text_is_the_json_of_a_value_with_sorted_keys() {
         (Value::Str("a".into()), descriptor.clone()),
     ]));
     let map_type = MagType::Map(Box::new(MagType::Int), Box::new(MagType::Unit));
-    let value = Value::Fields(Arc::new(BTreeMap::from([
-        ("empty".into(), Value::Fields(Arc::default())),
+    let fields = BTreeMap::from([
+        (
+            "empty".into(),
+            Value::Fields(Arc::default(), env.fresh_origin()),
+        ),
         ("floats".into(), {
             let items = vec![Value::Float(1.0), Value::Float(-0.0), Value::Int(-3)];
             Value::List(Arc::new(items))
@@ -345,7 +348,10 @@ fn canonical_text_is_the_json_of_a_value_with_sorted_keys() {
         }),
         ("map".into(), map.clone()),
         ("nothing".into(), Value::List(Arc::default())),
-        ("packed".into(), Value::PackedValue(Arc::new(map))),
+        (
+            "packed".into(),
+            Value::PackedValue(Arc::new(map), env.fresh_origin()),
+        ),
         ("schema".into(), Value::TypeSchema(Arc::new(schema))),
         ("set".into(), {
             let items = vec![descriptor, Value::TypeTag(Arc::new(ConcreteType::Int))];
@@ -365,7 +371,8 @@ fn canonical_text_is_the_json_of_a_value_with_sorted_keys() {
                 payload: Arc::new(Value::Bool(true)),
             }
         }),
-    ])));
+    ]);
+    let value = Value::Fields(Arc::new(fields), env.fresh_origin());
     let json = canonicalize_json(value_to_json(&env, &value).unwrap());
     assert_eq!(canonical_text(&env, &value).unwrap(), json.to_string());
 }

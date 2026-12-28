@@ -9,7 +9,7 @@ use crate::types::{ConcreteType, MagType};
 use std::sync::Arc;
 
 fn record_field_diff(env: &Env, value: &Value, ty: &MagType) -> Option<String> {
-    let Value::Fields(actual) = raw(value) else {
+    let Value::Fields(actual, _) = raw(value) else {
         return None;
     };
     let expected = checker::named_field_types(env, ty)?;
@@ -125,7 +125,7 @@ pub(super) fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(
         MagType::TypeDescriptor => matches!(value, Value::TypeDescriptor(_)),
         MagType::TypeSchema => matches!(value, Value::TypeSchema(_)),
         MagType::SemanticTypeId => matches!(value, Value::SemanticTypeId(_)),
-        MagType::PackedValue => matches!(value, Value::PackedValue(_)),
+        MagType::PackedValue => matches!(value, Value::PackedValue(_, _)),
         MagType::HostInputs => matches!(value, Value::HostInputs(_)),
         MagType::Never => false,
         MagType::Unit => matches!(value, Value::Unit),
@@ -154,7 +154,7 @@ pub(super) fn validate_value(env: &Env, value: &Value, ty: &MagType) -> Result<(
             let substitution = decl.substitution(args);
             match &decl.body {
                 TypeDeclBody::Fields(FieldTypes { types: fields, .. }) => match value {
-                    Value::Fields(map) => {
+                    Value::Fields(map, _) => {
                         map.len() == fields.len()
                             && fields.iter().all(|(key, field)| {
                                 map.get(key).is_some_and(|value| {

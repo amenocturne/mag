@@ -16,7 +16,7 @@ pub(crate) fn value_type(value: &Value) -> Option<MagType> {
         Value::Product(v) => Some(MagType::Product(
             v.iter().map(value_type).collect::<Option<Vec<_>>>()?,
         )),
-        Value::Fields(_) => None,
+        Value::Fields(_, _) => None,
         Value::Map(entries) => {
             let (key, value) = entries.first()?;
             Some(MagType::Map(
@@ -33,7 +33,7 @@ pub(crate) fn value_type(value: &Value) -> Option<MagType> {
         Value::TypeDescriptor(_) => Some(MagType::TypeDescriptor),
         Value::TypeSchema(_) => Some(MagType::TypeSchema),
         Value::SemanticTypeId(_) => Some(MagType::SemanticTypeId),
-        Value::PackedValue(_) => Some(MagType::PackedValue),
+        Value::PackedValue(_, _) => Some(MagType::PackedValue),
         Value::JsonValue(_) => Some(MagType::JsonValue),
         Value::HostInputs(_) => Some(MagType::HostInputs),
         Value::Artifact(_) => Some(MagType::Artifact),

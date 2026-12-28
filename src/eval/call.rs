@@ -77,8 +77,10 @@ fn call_function(
     .map_err(|error| named("calling", error))?;
     let type_bindings = Arc::new(type_bindings.into_iter().collect::<BTreeMap<_, _>>());
     let memo = MemoCall::new(function, resolved_signature, &type_bindings, args);
-    if let Some(result) = memo.as_ref().and_then(|call| caller.memoized_call(call)) {
-        return Ok(result);
+    if let Some(call) = &memo {
+        if let Some(result) = caller.memoized_call(call)? {
+            return Ok(result);
+        }
     }
     caller.profile_counters(|counters| {
         *counters
@@ -91,7 +93,7 @@ fn call_function(
     for (parameter, value) in checked.params.iter().zip(args) {
         env.define_ready(parameter.id, value.clone());
     }
-    let before = caller.origins_created();
+    let before = caller.call_start();
     let evaluated = eval_checked_block(&mut env, &checked.body).and_then(|value| {
         validate_value(caller, &value, &expected_return)
             .map_err(|error| named("returning from", error))?;
@@ -108,19 +110,7 @@ fn call_function(
     });
     drop(env);
     if let (Ok(result), Some(call)) = (&evaluated, memo) {
-        // A fresh record or opaque field could escape inside a list or even
-        // a closure. Check the return type without walking the result itself.
-        let may_carry_origins = |ty: &MagType| {
-            matches!(
-                ty,
-                MagType::Named(..) | MagType::Function(..) | MagType::PackedValue | MagType::Var(_)
-            )
-        };
-        if caller.origins_created() == before
-            || matches!(result, Value::Typed(_, ty) if !ty.any(&may_carry_origins))
-        {
-            caller.memoize_call(call, result);
-        }
+        caller.memoize_call(call, result, before);
     }
     if caller.frame_collection_due() {
         let mut roots = vec![Value::Fn(function.clone())];

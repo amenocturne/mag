@@ -40,6 +40,27 @@ The checker works in one direction at a time. `compile_expr` takes the type its 
 - **Canonical text at once (`src/json/canonical.rs`):** `canonical` writes its text without building JSON first. Programs compare and look up types by it, and these texts are often tens of kilobytes long.
 - These are local cost reductions, not cross-compilation caches or changes to descriptor identities.
 
+## Record origins and memoized calls
+
+`same_origin` compares the private construction origins of two records. Structural
+equality and JSON ignore them. A record and its immutable field map are separate
+so two constructions can share storage. A no-op `assoc` returns the old record.
+A change creates a new parent and keeps every untouched descendant.
+
+The call cache compares record arguments by origin. Each call remembers how many
+origins already existed when it started. If the call created more, the first
+repeat inspects its result once (`src/env/replay.rs`). Existing records and packed
+values are left intact. The plan visits shared containers once, in child-first
+order, and records which children each parent needs to replace. Later hits reuse
+the plan. Each local record or packed handle gets one new origin and costs one
+evaluation step. A leaf retains its field map and type evidence. Replacing a
+child copies that enclosing container, retaining references to unchanged parts.
+
+A call that initializes a binding in an enclosing frame does not populate the
+cache, since the initialized value belongs to that frame. A plan that encounters
+a newly captured closure or reaches 128 levels of nesting declines replay and
+the function runs again. Origins are local to one compilation.
+
 ## Profiling semantics
 
 `CompileProfiler` (`src/profile.rs`) records deterministic operation counts plus inclusive wall-clock phase durations:

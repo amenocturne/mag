@@ -34,11 +34,11 @@ pub(crate) fn equal(env: &Env, a: &Value, b: &Value) -> bool {
 // records. Look through containers, but stop at each record encountered.
 pub(super) fn unchanged(env: &Env, a: &Value, b: &Value) -> bool {
     match (raw(a), raw(b)) {
-        (Value::Fields(left), Value::Fields(right)) => Arc::ptr_eq(left, right),
+        (Value::Fields(_, left), Value::Fields(_, right)) => left == right,
         // The same opaque handle can be put back without comparing functions
         // or unpacking their contents.
         (Value::Fn(left), Value::Fn(right)) => Arc::ptr_eq(left, right),
-        (Value::PackedValue(left), Value::PackedValue(right)) => Arc::ptr_eq(left, right),
+        (Value::PackedValue(_, left), Value::PackedValue(_, right)) => left == right,
         (Value::BuiltinFn(left), Value::BuiltinFn(right)) => left == right,
         (Value::TypeTag(left), Value::TypeTag(right)) => left == right,
         (Value::TypeSchema(left), Value::TypeSchema(right)) => left == right,
@@ -84,7 +84,7 @@ fn compare(env: &Env, a: &Value, b: &Value, equal: fn(&Env, &Value, &Value) -> b
                 && a.iter()
                     .all(|item| b.iter().any(|other| equal(env, item, other)))
         }
-        (Value::Fields(a), Value::Fields(b)) => {
+        (Value::Fields(a, _), Value::Fields(b, _)) => {
             a.len() == b.len()
                 && a.iter()
                     .all(|(key, value)| b.get(key).is_some_and(|other| equal(env, value, other)))

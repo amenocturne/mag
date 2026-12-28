@@ -199,7 +199,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
                 .iter()
                 .map(|(name, value)| Ok((name.clone(), eval_checked_expr(env, value)?)))
                 .collect::<Result<BTreeMap<_, _>, MagError>>()?;
-            Ok(env.fresh(Value::Fields(Arc::new(fields))))
+            Ok(Value::Fields(Arc::new(fields), env.fresh_origin()))
         }
         CheckedExprKind::If {
             condition,
@@ -215,7 +215,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
         CheckedExprKind::Field { value, field } => {
             let record = eval_checked_expr(env, value)?;
             let value = match raw(&record) {
-                Value::Fields(fields) => fields.get(field).cloned(),
+                Value::Fields(fields, _) => fields.get(field).cloned(),
                 _ => None,
             }
             .ok_or_else(|| {
@@ -298,7 +298,8 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             .map_err(|error| open_call_error(env, error, callee, &function, type_bindings))?;
             Ok(with_checked_type(env, value, &expression.ty))
         }
-        CheckedExprKind::Function(function) => Ok(env.fresh(Value::Fn(Arc::new(FnValue {
+        CheckedExprKind::Function(function) => Ok(Value::Fn(Arc::new(FnValue {
+            origin: env.fresh_origin(),
             param_types: function
                 .params
                 .iter()
@@ -307,7 +308,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
             return_type: runtime_type_outside(env, &function.result, &function.type_params),
             checked: function.clone(),
             closure: env.snapshot(),
-        })))),
+        }))),
         CheckedExprKind::Ascribe { target, value } => {
             let value = eval_checked_expr(env, value)?;
             checked_typed_value(env, value, runtime_type(env, target))
@@ -322,7 +323,7 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
 /// A native map or set keeps the type it was checked at, which an empty one
 /// could not say itself. So does the record that `assoc` returns.
 fn with_checked_type(env: &Env, value: Value, ty: &MagType) -> Value {
-    let is_record = matches!(value, Value::Fields(_));
+    let is_record = matches!(value, Value::Fields(_, _));
     let keeps = |ty: &MagType| match ty {
         MagType::Map(_, _) | MagType::Set(_) => true,
         MagType::Named(_, _) => is_record,

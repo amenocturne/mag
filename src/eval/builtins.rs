@@ -182,7 +182,7 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
         },
         ("count", [collection]) => match raw(collection) {
             Value::List(items) => Ok(count(items.len())),
-            Value::Fields(fields) => Ok(count(fields.len())),
+            Value::Fields(fields, _) => Ok(count(fields.len())),
             Value::Str(text) => Ok(count(text.chars().count())),
             _ => Err(MagError::Eval("count expects a collection".into())),
         },
@@ -199,11 +199,11 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             ))
         }
         ("same_origin", [left, right]) => match (raw(left), raw(right)) {
-            (Value::Fields(a), Value::Fields(b)) => Ok(Value::Bool(Arc::ptr_eq(a, b))),
+            (Value::Fields(_, a), Value::Fields(_, b)) => Ok(Value::Bool(a == b)),
             _ => Err(MagError::Eval("same_origin expects two records".into())),
         },
         ("assoc", [record, key, value]) => {
-            let Value::Fields(fields) = raw(record) else {
+            let Value::Fields(fields, _) = raw(record) else {
                 return Err(MagError::Eval("assoc expects a map".into()));
             };
             let key = value_string(key);
@@ -216,12 +216,12 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
             }
             let mut fields = fields.as_ref().clone();
             fields.insert(key.into(), value.clone());
-            Ok(env.fresh(Value::Fields(Arc::new(fields))))
+            Ok(Value::Fields(Arc::new(fields), env.fresh_origin()))
         }
         ("keys", [value]) => {
             let written = |key: &String| Value::Str(key.as_str().into());
             match raw(value) {
-                Value::Fields(fields) => Ok(list(fields.keys().map(written))),
+                Value::Fields(fields, _) => Ok(list(fields.keys().map(written))),
                 Value::JsonValue(json) => {
                     let fields = json.as_object().ok_or_else(|| {
                         MagError::Eval("keys expects a JSON object, got another JSON value".into())
@@ -376,7 +376,10 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
         }
         ("descriptor_table", [types]) => descriptor_table(env, &descriptor_list(name, types)?),
 
-        ("pack", [value]) => Ok(env.fresh(Value::PackedValue(Arc::new(value.clone())))),
+        ("pack", [value]) => Ok(Value::PackedValue(
+            Arc::new(value.clone()),
+            env.fresh_origin(),
+        )),
         ("packed_empty_record", [value]) => {
             let fields = packed_fields(name, value)?;
             Ok(Value::Bool(fields.is_some_and(BTreeMap::is_empty)))
@@ -426,7 +429,7 @@ pub(super) fn builtin(env: &Env, name: &str, args: &[Value]) -> Result<Value, Ma
 fn profile_builtin(counters: &mut OperationCounters, name: &str, args: &[Value]) {
     let items = |index: usize| match args.get(index).map(raw) {
         Some(Value::List(items) | Value::Product(items)) => items.len() as u64,
-        Some(Value::Fields(fields)) => fields.len() as u64,
+        Some(Value::Fields(fields, _)) => fields.len() as u64,
         _ => 0,
     };
     let count = |counters: &mut BTreeMap<String, u64>, items: u64| {
@@ -556,7 +559,7 @@ fn read_text(env: &Env, path: &str, values: Option<&Value>) -> Result<Value, Mag
         &full,
         &text,
     );
-    if let Some(Value::Fields(values)) = values {
+    if let Some(Value::Fields(values, _)) = values {
         for (name, value) in values.iter() {
             text = text.replace(&format!("{{{{{name}}}}}"), &value_string(value));
         }
@@ -597,7 +600,7 @@ fn host_input(env: &Env, key: &str, expected: &ConcreteType) -> Result<Value, Ma
 
 fn packed<'a>(name: &str, value: &'a Value) -> Result<&'a Value, MagError> {
     match raw(value) {
-        Value::PackedValue(value) => Ok(value),
+        Value::PackedValue(value, _) => Ok(value),
         _ => Err(expects(name, "PackedValue")),
     }
 }
@@ -608,7 +611,7 @@ fn packed_fields<'a>(
     value: &'a Value,
 ) -> Result<Option<&'a BTreeMap<String, Value>>, MagError> {
     Ok(match raw(packed(name, value)?) {
-        Value::Fields(fields) => Some(fields),
+        Value::Fields(fields, _) => Some(fields),
         _ => None,
     })
 }
@@ -621,7 +624,7 @@ fn packed_path_strings(value: &Value, path: &[&str], expect_list: bool) -> Resul
     };
     let mut selected = value;
     for (index, segment) in path.iter().enumerate() {
-        let Value::Fields(fields) = raw(selected) else {
+        let Value::Fields(fields, _) = raw(selected) else {
             return Err(MagError::Eval(format!(
                 "packed_path_strings cannot traverse {}: expected record, got {}",
                 written(&path[..index]),

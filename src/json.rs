@@ -38,7 +38,7 @@ pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Valu
         Value::TypeSchema(schema) => serde_json::to_value(&**schema)
             .map_err(|e| MagError::Eval(format!("serialize type schema: {e}"))),
         Value::SemanticTypeId(id) => Ok(id.as_str().into()),
-        Value::PackedValue(value) => Ok(json_object([
+        Value::PackedValue(value, _) => Ok(json_object([
             ("$mag", "packed-value".into()),
             ("value", value_to_json(env, value)?),
         ])),
@@ -70,7 +70,7 @@ pub(crate) fn value_to_json(env: &Env, value: &Value) -> Result<serde_json::Valu
             ("constructor", constructor.name.clone().into()),
             ("value", value_to_json(env, payload)?),
         ])),
-        Value::Fields(v) => Ok(serde_json::Value::Object(
+        Value::Fields(v, _) => Ok(serde_json::Value::Object(
             v.iter()
                 .map(|(key, value)| Ok((key.clone(), value_to_json(env, value)?)))
                 .collect::<Result<_, MagError>>()?,
@@ -576,17 +576,16 @@ fn decode_field_values(
     let object = value
         .as_object()
         .ok_or_else(|| MagError::Type(format!("expected {owner}")))?;
-    Ok(env.fresh(Value::Fields(Arc::new(
-        fields
-            .iter()
-            .map(|(key, field_type)| {
-                let field = object
-                    .get(key)
-                    .ok_or_else(|| MagError::Type(format!("missing field {key} for {owner}")))?;
-                Ok((key.clone(), decode_typed_value(env, field, field_type)?))
-            })
-            .collect::<Result<BTreeMap<_, _>, MagError>>()?,
-    ))))
+    let fields = fields
+        .iter()
+        .map(|(key, field_type)| {
+            let field = object
+                .get(key)
+                .ok_or_else(|| MagError::Type(format!("missing field {key} for {owner}")))?;
+            Ok((key.clone(), decode_typed_value(env, field, field_type)?))
+        })
+        .collect::<Result<BTreeMap<_, _>, MagError>>()?;
+    Ok(Value::Fields(Arc::new(fields), env.fresh_origin()))
 }
 
 /// Reads JSON data as a value of type `ty`. Fields that a record type doesn't
