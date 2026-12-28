@@ -157,7 +157,7 @@ pub(crate) fn compile_file_observing(
     env.set_observer(observer);
     env.observe(
         || observation::Query::entry(source_dir, entry),
-        &path,
+        Some(&path),
         &source,
     );
     let source = diagnostic::SourceSnapshot::file(&path, &source);

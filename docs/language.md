@@ -42,6 +42,12 @@ A name before a dot can also be a module, an alias, or a type. A name bound arou
 
 `newtype UserId = String` retains a distinct nominal identity with the target's runtime representation. There is no implicit conversion in either direction, including through a `let` annotation or function argument. Expression ascription is the explicit one-boundary operation: `(raw: UserId)` introduces the newtype and `(id: String)` eliminates it. Unrelated newtypes cannot be converted directly. Newtype descriptors and semantic IDs retain the qualified owner and differ from their target and from separately declared newtypes.
 
+The name of a constructor can also be a [type for that one case](<../book/01. core/03. Types.md#one-case-as-a-type>).
+For example, `let yes: Vote.Yes = Vote.Yes(3)` keeps the tag of a single
+alternative of `type Vote = Yes(Int) | No(Int)`. Without that context
+the constructor produces the whole sum. An existing sum cannot implicitly
+narrow to a case, and an existing case cannot implicitly widen to its sum.
+
 Eliminate an ADT with an exhaustive `match`. Each case names one constructor, binds its payload at that constructor's concrete type, and produces the same result type:
 
 ```mag
@@ -84,6 +90,12 @@ Native `Map<K, V>` and `Set<T>` values have no literal syntax. Import `core.map.
 `=` performs exact recursive equality over concrete data. Both sides must have the same type, which is checked statically: a newtype never compares with the type it wraps, nor a record with another record that has the same fields. At evaluation, constructors and contents decide: values of two constructors differ even with equal payloads, products/lists are compared positionally, and Floats by their bit patterns. Two `TypeDescriptor`s are equal when they are the same type, whatever they look like: two records with the same fields are not, nor is a newtype equal to its target, or `Map<A, A>` to `(A, A)`. A transparent alias is its target. `SemanticTypeId`s compare too, and so do records and lists with either in them. A map key or set member cannot have one, because `core.map.empty` and `core.set.empty` ask for a type with a descriptor of its own. Functions, type tags and schemas, packed compiler values, artifacts, and data containing any of these are rejected statically. A `TypeTag<T>` says in its type which type it stands for, so there is nothing to compare; `type_evidence(tag)` gives a value that can be. Generic functions that use equality carry this requirement to each instantiation.
 
 Artifact serialization is deterministic but does not make collection order observable. String-keyed maps become canonically keyed JSON objects; other maps and sets use reserved `$mag` envelopes whose entries are sorted only while serializing.
+
+`same_origin(a, b)` compares record constructions within this compilation.
+A reference to a concrete record shares its origin, a fresh construction
+gets a new one, and `assoc` keeps the origin for an unchanged field. See
+[records and updates](<../book/01. core/01. Pure Typed Data Manipulation Language.md>)
+for how this interacts with nested fields and generic bindings.
 
 ## Checked type evidence
 

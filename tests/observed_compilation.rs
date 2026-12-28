@@ -40,6 +40,32 @@ fn request<'a>(root: &'a Path, roots: &'a [PathBuf]) -> FileCompileRequest<'a> {
 }
 
 #[test]
+fn a_local_module_can_replace_a_bundled_dependency_and_invalidate_the_cache() {
+    let w = Workspace::new();
+    let roots = [w.0.clone(), w.0.join("other")];
+    w.write(
+        "main.mag",
+        "import core.map as maps\nartifact(maps.count(maps.empty<String, Int>()))",
+    );
+    let bundled = compile_file_observed(request(&w.0, &roots), None).unwrap();
+    assert_eq!(bundled.artifact, json!(0));
+    assert!(bundled.observations.validate());
+
+    w.write(
+        "core/map.mag",
+        "let empty<K, V>: fn() -> Int = | | => 2\nlet count: fn(Int) -> Int = |n| => n",
+    );
+    assert!(!bundled.observations.validate());
+    let local = compile_file_observed(request(&w.0, &roots), None).unwrap();
+    assert_eq!(local.artifact, json!(2));
+    assert!(local.observations.validate());
+    w.write("other/core/map.mag", "");
+    assert!(!local.observations.validate());
+    let error = mag::compile_file(request(&w.0, &roots), None).unwrap_err();
+    assert!(error.to_string().contains("ambiguous"), "{error}");
+}
+
+#[test]
 fn transitive_inputs_preserve_source_root_and_validate_only_consumed_files() {
     let w = Workspace::new();
     w.write("main.mag", "import a.{}\nartifact(a.value)");

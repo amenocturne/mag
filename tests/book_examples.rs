@@ -36,37 +36,29 @@ fn mag_book_examples_compile() {
 #[test]
 fn mag_in_five_minutes_program_compiles() {
     let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let path = crate_root.join("book/01. core/00. MAG in Five Minutes.md");
-    let markdown = std::fs::read_to_string(&path).unwrap();
-    let (_, _, source) = fences(&markdown)
+    let markdown = mag::GUIDE;
+    let (_, _, source) = fences(markdown)
         .find(|(_, info, _)| *info == "mag")
         .unwrap();
 
-    let module_root = crate_root.join("lib");
     let artifact = mag::compile(
         CompileRequest {
             source,
             source_dir: &crate_root,
             inputs: serde_json::json!({}),
-            module_roots: &[crate_root.clone(), module_root],
+            module_roots: &[],
             options: CompilerOptions::default(),
         },
         None,
     )
     .unwrap_or_else(|error| panic!("MAG in Five Minutes failed: {error}"));
-    let documented: serde_json::Value = serde_json::from_str(
-        markdown
-            .split_once("```json\n")
-            .unwrap()
-            .1
-            .split_once("\n```")
-            .unwrap()
-            .0,
-    )
-    .unwrap();
-    for (key, value) in documented.as_object().unwrap() {
-        assert_eq!(&artifact[key], value, "documented evidence artifact {key}");
-    }
+    let (_, _, json) = fences(markdown)
+        .find(|(_, info, _)| *info == "json")
+        .unwrap();
+    assert_eq!(
+        artifact,
+        serde_json::from_str::<serde_json::Value>(json).unwrap()
+    );
 }
 
 // Deliberately limited to the Book's top-level triple-backtick fences. Walk

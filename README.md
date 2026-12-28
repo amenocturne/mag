@@ -61,7 +61,7 @@ Compiling this program produces one JSON artifact on stdout and stops:
 
 **Deterministic project builds** — Explicit `mag.toml` manifests and a content-addressed `.mag/cache/` keyed on the compiler executable and observed inputs.
 
-**CLI and Rust library** — Compile standalone with `mag compile` / `mag build`, or embed the `mag` crate directly in Rust.
+**CLI and Rust library** — The compiler ships the language guide and core modules. Use them from the command line or embed the `mag` crate directly in Rust.
 
 ## Quick start
 
@@ -78,13 +78,36 @@ With dependencies already in your local Cargo cache, `just build` and `just chec
 ### Compile a program
 
 ```sh
-cargo run --locked --bin mag -- compile 04-modules-and-files.mag \
-  --source-dir examples \
-  --module-root examples \
-  --module-root lib
+cargo run --locked --bin mag -- compile 04-modules-and-files.mag --source-dir examples
 ```
 
-The checkout's `lib/` directory is the module root for `core.*` imports (`lib/core/`). Pass it explicitly via `--module-root`, `mag.toml`, or the Rust API's `module_roots` — the compiler does not auto-discover or embed it.
+Imports such as `core.types` work with the binary alone. For local development,
+pass a directory with `--module-root`, `mag.toml` or the Rust API's
+`module_roots`. A file there takes precedence over the bundled module of the
+same name. Two distinct files for one name are ambiguous.
+
+### Ask the compiler
+
+With `mag` on your path, try a scratch file in the current directory.
+
+```sh
+mag guide
+mag browse core.map
+mag doc core.map.insert
+printf 'let labels = ["first", "next"]\nfirst(labels)\n' > try.mag
+mag type try.mag
+mag eval try.mag
+```
+
+`guide` prints the executable tour. `browse` lists declarations as written.
+`doc` shows their comments and definitions, including overloads. Neither
+command needs to evaluate the module.
+
+`type` returns JSON with binding names and types, plus the final expression's
+type if present. It loads imports without evaluating the entry. `eval` adds
+the value of the final expression, which must be serializable. Both read
+files relative to `--source-dir` (default `.`) and accept the same
+`--module-root` and `--input NAME=PATH` options as `compile`.
 
 ### Project builds
 
@@ -122,6 +145,8 @@ let artifact = mag::compile_file(
 ```
 
 `mag::compile` takes the entry program as text instead. The second argument is an optional `profile::CompileProfiler`. For projects with a `mag.toml` and for caching, see `project_config` and `project_cache` via `cargo doc --open` or [docs/architecture.md](docs/architecture.md).
+
+`mag::GUIDE` is the [executable tour](<book/01. core/00. MAG in Five Minutes.md>) as Markdown for this version of the compiler.
 
 ## Documentation
 

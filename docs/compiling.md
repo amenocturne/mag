@@ -2,6 +2,11 @@
 
 See [Language reference](language.md) for the language and [Errors](errors.md) for diagnosis.
 
+Both CLI and Rust API include the core library. For example, `import core.map as maps`
+works from an empty project directory. To try a change to the library, point a
+module root at the directory containing `core/`. File imports take precedence over
+bundled sources. Distinct files for the same module remain an error.
+
 The `mag` binary compiles and validates a program without any embedding application:
 
 ```sh

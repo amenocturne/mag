@@ -112,7 +112,7 @@ impl ScopeFrame {
 
 #[derive(Debug)]
 pub(crate) struct ModuleSource {
-    pub(crate) path: PathBuf,
+    pub(crate) location: crate::resolver::SourceLocation,
     pub(crate) text: String,
     pub(crate) parsed: crate::authored::Module,
 }
@@ -958,7 +958,7 @@ impl Env {
     pub(crate) fn observe(
         &self,
         query: impl FnOnce() -> crate::observation::Query,
-        path: &Path,
+        path: Option<&Path>,
         source: &str,
     ) {
         if let Some(observer) = &self.observer {
@@ -966,24 +966,29 @@ impl Env {
         }
     }
 
-    /// A module's file. Every import of the module needs it.
+    /// Every import of one module shares its parsed source.
     pub(crate) fn read_module(&self, name: &str) -> Result<Arc<ModuleSource>, MagError> {
         if let Some(source) = self.state().module_sources.get(name) {
             return Ok(source.clone());
         }
         let resolve_phase = self.profile_phase(Phase::ModuleResolve);
-        let path = crate::resolver::resolve_module(self.module_roots(), name)?;
+        let location = crate::resolver::resolve_module(self.module_roots(), name)?;
         drop(resolve_phase);
         let read_phase = self.profile_phase(Phase::ModuleRead);
-        let text = std::fs::read_to_string(&path)
+        let text = location
+            .read()
             .map_err(|error| MagError::Eval(format!("cannot read module {name}: {error}")))?;
         drop(read_phase);
         let parsed = crate::syntax::parse_source(
-            &crate::diagnostic::SourceSnapshot::file(&path, &text),
+            &location.snapshot(&text),
             self.profiler.as_ref(),
             crate::syntax::SourceRole::Module,
         )?;
-        let source = Arc::new(ModuleSource { path, text, parsed });
+        let source = Arc::new(ModuleSource {
+            location,
+            text,
+            parsed,
+        });
         let mut state = self.state();
         state.module_sources.insert(name.into(), source.clone());
         Ok(source)

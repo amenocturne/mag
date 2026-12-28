@@ -2,6 +2,7 @@
 //! This API always compiles cold; validation performs only resolver and file IO.
 use crate::error::MagError;
 use crate::profile::CompileProfiler;
+use crate::resolver::SourceLocation;
 use crate::{resolver, FileCompileRequest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -44,14 +45,18 @@ impl Query {
     pub(crate) fn json(roots: Vec<PathBuf>, path: &str) -> Self {
         Self::new(Operation::ReadJson, roots, path)
     }
-    fn resolve(&self) -> Option<PathBuf> {
+    fn resolve(&self) -> Option<SourceLocation> {
         match self.kind {
             Operation::Entry | Operation::Read => match self.roots.as_slice() {
-                [root] => resolver::resolve_workspace_path(root, &self.requested).ok(),
+                [root] => resolver::resolve_workspace_path(root, &self.requested)
+                    .ok()
+                    .map(SourceLocation::File),
                 _ => None,
             },
             Operation::Module => resolver::resolve_module(&self.roots, &self.requested).ok(),
-            Operation::ReadJson => resolver::resolve_json(&self.roots, &self.requested).ok(),
+            Operation::ReadJson => resolver::resolve_json(&self.roots, &self.requested)
+                .ok()
+                .map(SourceLocation::File),
         }
     }
 }
@@ -61,8 +66,10 @@ impl Query {
 struct Observation {
     query: Query,
     // Keep the actual memoization spelling separate from canonical target identity.
-    selected: PathBuf,
-    canonical: PathBuf,
+    // Both paths are absent for a bundled module. Its query still needs to
+    // run on a hit in case an explicit root now supplies that module.
+    selected: Option<PathBuf>,
+    canonical: Option<PathBuf>,
     digest: [u8; 32],
 }
 
@@ -103,9 +110,11 @@ impl ObservationSet {
             let Some(selected) = record.query.resolve() else {
                 return false;
             };
-            selected == record.selected
-                && canonical_identity(&selected) == record.canonical
-                && std::fs::read(&selected).is_ok_and(|bytes| digest(&bytes) == record.digest)
+            selected.path() == record.selected.as_deref()
+                && selected.path().map(canonical_identity) == record.canonical
+                && selected
+                    .read()
+                    .is_ok_and(|text| digest(text.as_bytes()) == record.digest)
         })
     }
 }
@@ -128,11 +137,11 @@ impl Observer {
             records: Vec::new(),
         })))
     }
-    pub(crate) fn record(&self, query: Query, path: &Path, source: &str) {
+    pub(crate) fn record(&self, query: Query, path: Option<&Path>, source: &str) {
         let record = Observation {
             query,
-            selected: path.into(),
-            canonical: canonical_identity(path),
+            selected: path.map(Path::to_owned),
+            canonical: path.map(canonical_identity),
             digest: digest(source.as_bytes()),
         };
         let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -142,10 +151,11 @@ impl Observer {
             }
         } else {
             // Aliased queries consuming contradictory buffers cannot be published.
-            if set
-                .records
-                .iter()
-                .any(|r| r.canonical == record.canonical && r.digest != record.digest)
+            if record.canonical.is_some()
+                && set
+                    .records
+                    .iter()
+                    .any(|r| r.canonical == record.canonical && r.digest != record.digest)
             {
                 set.consistent = false;
             }

@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn each_core_module_resolves_without_a_checkout() {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/core");
+    for entry in std::fs::read_dir(core).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "mag") {
+            continue;
+        }
+        let name = format!("core.{}", path.file_stem().unwrap().to_str().unwrap());
+        let source = resolve_module(&[], &name).unwrap();
+        assert_eq!(
+            source.read().unwrap(),
+            std::fs::read_to_string(path).unwrap(),
+            "{name}"
+        );
+    }
+}
+
 fn message(path: &str) -> String {
     match check_source_path(path) {
         Err(MagError::Eval(message)) => message,

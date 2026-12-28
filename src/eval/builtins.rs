@@ -556,7 +556,7 @@ fn read_text(env: &Env, path: &str, values: Option<&Value>) -> Result<Value, Mag
     let mut text = env.read_file(&full, path)?;
     env.observe(
         || crate::observation::Query::read(env.source_dir(), path),
-        &full,
+        Some(&full),
         &text,
     );
     if let Some(Value::Fields(values, _)) = values {
@@ -575,7 +575,7 @@ fn read_json(env: &Env, path: &str) -> Result<Value, MagError> {
     let source = env.read_file(&full, path)?;
     env.observe(
         || crate::observation::Query::json(roots, path),
-        &full,
+        Some(&full),
         &source,
     );
     let value: serde_json::Value = serde_json::from_str(&source)

@@ -33,10 +33,14 @@ fn eval_module(env: &mut Env, name: &str) -> Result<ModuleValues, MagError> {
         return Ok(values);
     }
     env.begin_module(name)?;
-    let ModuleSource { path, text, parsed } = &*env.read_module(name)?;
+    let ModuleSource {
+        location,
+        text,
+        parsed,
+    } = &*env.read_module(name)?;
     env.observe(
         || crate::observation::Query::module(env.module_roots(), name),
-        path,
+        location.path(),
         text,
     );
     let mut module = env.module_env(name);

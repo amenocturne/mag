@@ -1,5 +1,51 @@
+use crate::diagnostic::SourceSnapshot;
 use crate::error::MagError;
 use std::path::{Component, Path, PathBuf};
+
+// These are ordinary MAG modules. An explicit root can supply a development
+// copy. Only a name absent from every root uses the source shipped here.
+const CORE: &[(&str, &str)] = &[
+    ("core.map", include_str!("../lib/core/map.mag")),
+    ("core.set", include_str!("../lib/core/set.mag")),
+    (
+        "core.type_shape",
+        include_str!("../lib/core/type_shape.mag"),
+    ),
+    ("core.types", include_str!("../lib/core/types.mag")),
+    ("core.validated", include_str!("../lib/core/validated.mag")),
+];
+
+#[derive(Debug)]
+pub(crate) enum SourceLocation {
+    File(PathBuf),
+    Bundled {
+        name: &'static str,
+        text: &'static str,
+    },
+}
+
+impl SourceLocation {
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File(path) => Some(path),
+            Self::Bundled { .. } => None,
+        }
+    }
+
+    pub(crate) fn read(&self) -> std::io::Result<String> {
+        match self {
+            Self::File(path) => std::fs::read_to_string(path),
+            Self::Bundled { text, .. } => Ok((*text).to_owned()),
+        }
+    }
+
+    pub(crate) fn snapshot(&self, text: &str) -> SourceSnapshot {
+        match self {
+            Self::File(path) => SourceSnapshot::file(path, text),
+            Self::Bundled { name, .. } => SourceSnapshot::named(*name, text),
+        }
+    }
+}
 
 pub(crate) fn resolve_workspace_path(root: &Path, relative: &str) -> Result<PathBuf, MagError> {
     let p = Path::new(relative);
@@ -49,7 +95,7 @@ fn module_stem(name: &str) -> Result<String, MagError> {
     Ok(name.replace('.', "/"))
 }
 
-pub(crate) fn resolve_module(roots: &[PathBuf], name: &str) -> Result<PathBuf, MagError> {
+pub(crate) fn resolve_module(roots: &[PathBuf], name: &str) -> Result<SourceLocation, MagError> {
     let relative = format!("{}.mag", module_stem(name)?);
     let mut matches = roots
         .iter()
@@ -62,10 +108,12 @@ pub(crate) fn resolve_module(roots: &[PathBuf], name: &str) -> Result<PathBuf, M
     matches.sort();
     matches.dedup();
     match matches.as_slice() {
-        [path] => Ok(path.clone()),
-        [] => Err(MagError::Eval(format!(
-            "cannot find module {name} in search roots"
-        ))),
+        [path] => Ok(SourceLocation::File(path.clone())),
+        [] => CORE
+            .iter()
+            .find(|(module, _)| *module == name)
+            .map(|&(name, text)| SourceLocation::Bundled { name, text })
+            .ok_or_else(|| MagError::Eval(format!("cannot find module {name} in search roots"))),
         paths => Err(MagError::Eval(format!(
             "module {name} is ambiguous across search roots: {}",
             paths
@@ -114,7 +162,8 @@ pub(crate) fn resolve_json(roots: &[PathBuf], path: &str) -> Result<PathBuf, Mag
 /// Statically indexes direct declarations for advisory unresolved-name diagnostics.
 /// Candidate modules are parsed but never evaluated, imported, observed, or recursed into.
 pub(crate) fn import_suggestions(roots: &[PathBuf], unresolved: &str) -> Vec<String> {
-    let mut identities = std::collections::BTreeSet::new();
+    let mut identities =
+        std::collections::BTreeSet::from_iter(CORE.iter().map(|(name, _)| name.to_string()));
     for root in roots {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         collect_module_identities(
@@ -132,13 +181,13 @@ pub(crate) fn import_suggestions(roots: &[PathBuf], unresolved: &str) -> Vec<Str
         if qualified.is_some_and(|(module, _)| module != identity) {
             continue;
         }
-        let Ok(path) = resolve_module(roots, &identity) else {
+        let Ok(location) = resolve_module(roots, &identity) else {
             continue;
         };
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Ok(source) = location.read() else {
             continue;
         };
-        let snapshot = crate::diagnostic::SourceSnapshot::file(&path, &source);
+        let snapshot = location.snapshot(&source);
         let Ok(module) =
             crate::syntax::parse_source(&snapshot, None, crate::syntax::SourceRole::Module)
         else {

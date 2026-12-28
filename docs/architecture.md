@@ -11,7 +11,7 @@ parser -> authored module IR -> checked IR -> evaluation -> artifact serializati
 ```
 
 - **Parser (`src/syntax.rs`, `src/syntax/`):** Lexes and parses nominal declarations, calls, tuples, blocks, lambdas, imports, and binding-scoped infix chains into the authored IR (`src/authored.rs`), which keeps unresolved names and explicit declarations, block items, expressions, and type forms.
-- **Source files (`src/resolver.rs`):** Entries and modules end in `.mag`. A module identity found under several search roots is ambiguous.
+- **Sources (`src/resolver.rs`):** Entries and modules end in `.mag`. An import resolves to one distinct file in the supplied roots. If there is no file, the resolver checks the bundled `core.*` sources. Both kinds of source follow the same parser, checker and evaluator.
 - **Checker (`src/checker.rs`, `src/checker/`):** Resolves names, overloads, type parameters and constructors, and decides which types are compatible. Two passes read an expression: `infer` finds the type it states, `compile_expr` checks it and produces the checked IR (`src/checked.rs`). What both do with one form of the language is in one file, such as `constructors.rs` or `branches.rs`.
 - **Evaluator (`src/eval.rs`, `src/eval/`, `src/env.rs`):** Syntax-independent, eager, bounded, pure evaluation over immutable values. MAG core contains no application-specific or host-runtime ontology.
 - **Artifact boundary (`src/json.rs`, `src/schema.rs`):** Extracts the `Artifact` value and serializes it deterministically to JSON (`serde_json::Value`). No compiled artifact retains an evaluator environment or callable function handle.
@@ -82,6 +82,10 @@ the function runs again. Origins are local to one compilation.
 - `ProjectError` exposes input-stage `code`, `path`, and `message`; CLI diagnostics preserve these fields.
 
 ### Artifact cache (`src/project_cache.rs`, `src/observation.rs`)
+
+An observed import records the query and source digest. Files also record the
+selected and canonical paths. Repeating the query on a cache hit catches a
+local module appearing in place of a bundled one, even with identical text.
 
 Pass prepared roots and freshly materialized host inputs in a `FileCompileRequest` to `project_cache::build_in(request, config_version, cache_dir, policy, profiler)` when immutable project source needs separate writable cache storage.
 
