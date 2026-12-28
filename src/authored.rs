@@ -114,6 +114,17 @@ pub enum Form {
     Block(BlockItem),
 }
 
+impl Form {
+    /// An inline constructor payload has a name with a dot, which no import reaches.
+    pub fn declared_name(&self) -> Option<&String> {
+        match self {
+            Form::Type(ty) if !ty.name.contains('.') => Some(&ty.name),
+            Form::Block(BlockItem::Let { name, .. }) => Some(name),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Import {
     pub module: String,

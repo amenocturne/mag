@@ -651,6 +651,32 @@ let `>>>`: fn(String) -> String = |a| => a
 }
 
 #[test]
+fn doc_points_to_the_declaring_module_without_exporting_imports() {
+    let f = Fixture::new("signature-import");
+    let root = f.root.to_str().unwrap();
+    f.write("messages.mag", "type Envelope {text: String}");
+    f.write(
+        "api.mag",
+        "import messages.{Envelope as Reply}\nlet echo: fn(Reply) -> Reply = |x| => x",
+    );
+    let doc = |name| run(&["doc", name, "--module-root", root]);
+    let result = doc("api.Reply");
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(json_stderr(&result)["message"]
+        .as_str()
+        .unwrap()
+        .contains("mag doc messages.Envelope"));
+    assert!(doc("messages.Envelope").status.success());
+
+    f.write("messages.mag", "import other.{Envelope}");
+    assert!(!json_stderr(&doc("api.Reply"))["message"]
+        .as_str()
+        .unwrap()
+        .contains("mag doc"));
+}
+
+#[test]
 fn the_guide_and_library_can_be_queried_from_an_empty_directory() {
     let f = Fixture::new("bundled");
     let ask = |args: &[&str]| {

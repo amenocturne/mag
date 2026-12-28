@@ -132,6 +132,20 @@ pub fn doc(roots: &[PathBuf], qualified: &str) -> Result<String, MagError> {
             }
         }
         if matches.is_empty() {
+            // A name in a signature can be an import. Point to its declaration
+            // without treating the import as an export of this module.
+            if let Some((from, original)) = forward(&module, parsed, &NamePath::single(&name)) {
+                if env.read_module(&from).is_ok_and(|src| {
+                    src.parsed
+                        .forms
+                        .iter()
+                        .any(|form| form.declared_name() == Some(&original))
+                }) {
+                    return Err(MagError::Unresolved(format!(
+                        "{module}.{name}. {module} imports this name. Try mag doc {from}.{original}"
+                    )));
+                }
+            }
             return Err(MagError::Unresolved(format!("{module}.{name}")));
         }
         sections.push(format!("{module}.{name}\n{}", matches.join("\n\n")));
@@ -161,16 +175,12 @@ fn reference(value: &Expr) -> Option<&NamePath> {
 fn forward(here: &str, module: &Module, path: &NamePath) -> Option<(String, String)> {
     let owner = path.owner();
     for form in &module.forms {
-        if owner.is_none() {
-            match form {
-                Form::Block(BlockItem::Let { name, .. }) if name == path.as_str() => {
-                    return Some((here.into(), name.clone()));
-                }
-                Form::Type(ty) if ty.name == path.as_str() => {
-                    return Some((here.into(), ty.name.clone()));
-                }
-                _ => {}
-            }
+        if owner.is_none()
+            && form
+                .declared_name()
+                .is_some_and(|name| name == path.as_str())
+        {
+            return Some((here.into(), path.to_string()));
         }
         let Form::Import(import) = form else { continue };
         match (&import.exposure, &owner) {

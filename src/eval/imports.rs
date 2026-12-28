@@ -1,7 +1,7 @@
 //! Imports: what they bring into a module, and what of it collides.
 
 use super::eval_program;
-use crate::authored::{BlockItem, Form, Import, ImportExposure, Module};
+use crate::authored::{Form, Import, ImportExposure, Module};
 use crate::checked::{TypeDecl, Value};
 use crate::checker;
 use crate::env::{Env, ModuleSource};
@@ -13,16 +13,6 @@ use std::sync::Arc;
 
 fn is_type_declaration(form: &Form) -> bool {
     matches!(form, Form::Type(_))
-}
-
-/// The name a form declares. The record that a constructor declares inline has a
-/// name with a dot, which no import reaches.
-fn declared_name(form: &Form) -> Option<&String> {
-    match form {
-        Form::Type(declaration) if !declaration.name.contains('.') => Some(&declaration.name),
-        Form::Block(BlockItem::Let { name, .. }) => Some(name),
-        _ => None,
-    }
 }
 
 /// What a module declares, by name.
@@ -47,7 +37,7 @@ fn eval_module(env: &mut Env, name: &str) -> Result<ModuleValues, MagError> {
     let eval_phase = env.profile_phase(Phase::ModuleEvaluate);
     eval_program(&mut module, parsed)?;
     drop(eval_phase);
-    let names = parsed.forms.iter().filter_map(declared_name);
+    let names = parsed.forms.iter().filter_map(Form::declared_name);
     let values = module.user_defs(&names.cloned().collect());
     env.finish_module(name, values.clone());
     Ok(values)
@@ -106,7 +96,7 @@ impl<'a> Imports<'a> {
             if !exports.contains_key(&import.module) {
                 let mut names = BTreeMap::new();
                 for form in &env.read_module(&import.module)?.parsed.forms {
-                    if let Some(name) = declared_name(form) {
+                    if let Some(name) = form.declared_name() {
                         *names.entry(name.clone()).or_insert(false) |= is_type_declaration(form);
                     }
                 }
@@ -192,7 +182,7 @@ impl<'a> Imports<'a> {
             meanings.entry(name.to_owned()).or_default().insert(meaning);
         };
         for form in &module.forms {
-            if let Some(name) = declared_name(form) {
+            if let Some(name) = form.declared_name() {
                 if is_type_declaration(form) {
                     add(name, MeaningKind::LocalType, format!("local type {name}"));
                 } else {

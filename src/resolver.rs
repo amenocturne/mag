@@ -194,15 +194,10 @@ pub(crate) fn import_suggestions(roots: &[PathBuf], unresolved: &str) -> Vec<Str
             continue;
         };
         let export = qualified.map_or(unresolved, |(_, export)| export);
-        let directly_declares = module.forms.iter().any(|form| match form {
-            crate::authored::Form::Type(declaration) => {
-                declaration.name == export && !declaration.name.contains('.')
-            }
-            crate::authored::Form::Block(crate::authored::BlockItem::Let { name, .. }) => {
-                name == export
-            }
-            _ => false,
-        });
+        let directly_declares = module
+            .forms
+            .iter()
+            .any(|form| form.declared_name().is_some_and(|name| name == export));
         if directly_declares {
             suggestions.insert(if qualified.is_some() {
                 format!("import {identity}.{{}}")
