@@ -2063,23 +2063,50 @@ artifact {
 }
 
 #[test]
-fn tuple_bindings_need_one_shared_instantiation() {
+fn tuple_bindings_specialize_open_values_at_each_use() {
     let root = workspace("tuple-instantiation");
-    let declarations = r#"
-type Maybe<T> = None | Some(T)
-let none<T>: fn() -> Maybe<T> = | | => Maybe<T>.None
-"#;
-    let error = compile(
-        &format!("{declarations}let (x, n) = (none(), 2)\nartifact(n)"),
-        &root,
-    )
-    .unwrap_err();
-    assert!(
-        error.to_string().contains("annotate the tuple binding"),
-        "{error}"
+    let source = format!(
+        r#"{OPEN_VALUES}
+let (empty, size) = (none(), 2)
+let number: Maybe<Int> = empty
+let word: Maybe<String> = empty
+let (left, (right, item)) = (none(), (none(), tagged<Int>(3)))
+let both: (Maybe<String>, Maybe<Int>) = (left, right)
+artifact {{
+  size: size,
+  repeated: (=)((number, word), (none<Int>(), none<String>())),
+  independent: (=)(both, (none<String>(), none<Int>())),
+  shared: same_origin(item, item),
+}}
+"#
     );
-    let source = format!("{declarations}let (x, n): (Maybe<Int>, Int) = (none(), 2)\nartifact((=)(x, Maybe<Int>.None))");
-    assert_eq!(compile(&source, &root).unwrap(), json!(true));
+    assert_eq!(
+        compile(&source, &root).unwrap(),
+        json!({"size": 2, "repeated": true, "independent": true, "shared": true})
+    );
+}
+
+#[test]
+fn tuple_bindings_specialize_the_result_of_a_generic_call() {
+    let root = workspace("tuple-open-call");
+    let source = format!(
+        r#"{OPEN_VALUES}
+let make<T>: fn() -> (Maybe<T>, Tagged<Int>) = | | => (none<T>(), tagged<Int>(1))
+let (empty, item) = make()
+artifact([(=)(empty, none<Int>()), (=)(empty, some("a")), same_origin(item, item)])
+"#
+    );
+    assert_eq!(compile(&source, &root).unwrap(), json!([true, false, true]));
+}
+
+#[test]
+fn tuple_bindings_preserve_equality_requirements_on_open_values() {
+    let root = workspace("tuple-open-equality");
+    let source = format!(
+        "{OPEN_VALUES}let (pair, n) = (rule(), 2)\nlet functions: Rule<fn(Int) -> Int> = pair\nartifact(n)"
+    );
+    let error = compile(&source, &root).unwrap_err().to_string();
+    assert!(error.contains("does not support equality"), "{error}");
 }
 
 #[test]

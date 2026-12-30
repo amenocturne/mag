@@ -4,9 +4,11 @@ use super::equality::finalize_block_equality_requirements;
 use super::function::{compile_function, function_signature, needs_context};
 use super::names::{
     all_candidates, insert_checked_candidate, instantiate_candidate, is_function,
-    visible_type_variables, CheckedCandidate, CheckedScope,
+    visible_type_variables, CheckedCandidate, CheckedScope, OpenValue,
 };
-use super::variables::{has_open_variables, inference_variables, unknown_variable, Instance};
+use super::variables::{
+    has_open_variables, inference_variables, type_variables, unknown_variable, Instance,
+};
 use super::{checked, compile_expr, infer, resolve_checked_types, InferError};
 use crate::authored::{BindingPattern, BlockItem, ConstructorArguments, Expr, NamePath};
 use crate::checked::{
@@ -108,10 +110,15 @@ pub(super) fn compile_block_in(
                 checked.ty
             )));
         }
-        let open_value = candidate.open_value.map(|id| {
-            let types = candidate.generic_binders.clone();
-            open_value_function(id, name, types, checked.clone())
-        });
+        let open_value = match candidate.open_value {
+            Some(OpenValue::Function(id)) => Some(open_value_function(
+                id,
+                name,
+                candidate.generic_binders.clone(),
+                checked.clone(),
+            )),
+            _ => None,
+        };
         bindings.push(CheckedBinding {
             id,
             name: name.into(),
@@ -185,19 +192,15 @@ fn infer_binding_types(
             parameter_names: function_parameter_names(item.initializer),
             ..CheckedCandidate::value(item.id, ty)
         };
-        if let BindingPattern::Tuple(_) = item.pattern {
-            // All projections share one evaluation, not one specialization per use.
-            if !unknown.is_empty() {
-                return Err(MagError::Type(format!(
-                    "cannot infer all type arguments for {name}; annotate the tuple binding"
-                )));
-            }
-            let leaves = bind_tuple(env, outer, names, item.pattern, item.id, &candidate.ty)?;
-            projections.insert(item.id, leaves);
-        } else if !unknown.is_empty() {
+        if !unknown.is_empty() {
             candidate.generic_binders = unknown;
             let ty = MagType::Function(vec![], Box::new(candidate.ty.clone()));
-            candidate.open_value = Some(env.allocate_binding_id(&open_value_name(&name), Some(ty)));
+            let id = env.allocate_binding_id(&open_value_name(&name), Some(ty));
+            candidate.open_value = Some(OpenValue::Function(id));
+        }
+        if let BindingPattern::Tuple(_) = item.pattern {
+            let leaves = bind_tuple(env, outer, names, item.pattern, &candidate)?;
+            projections.insert(item.id, leaves);
         }
         insert_checked_candidate(env, outer, names, &name, candidate)
     };
@@ -455,8 +458,7 @@ pub(super) fn bind_tuple(
     outer: &[CheckedScope],
     names: &mut CheckedScope,
     pattern: &BindingPattern,
-    id: BindingId,
-    ty: &MagType,
+    tuple: &CheckedCandidate,
 ) -> Result<Vec<CheckedBinding>, MagError> {
     fn walk(
         pattern: &BindingPattern,
@@ -491,10 +493,35 @@ pub(super) fn bind_tuple(
         }
     }
     let mut leaves = Vec::new();
-    let root = checked(ty.clone(), CheckedExprKind::BindingRef(id));
+    let root = checked(tuple.ty.clone(), CheckedExprKind::BindingRef(tuple.id));
     walk(pattern, root, &mut |name, expr| {
         let id = env.allocate_binding_id(name, None);
-        let candidate = CheckedCandidate::value(id, expr.ty.clone());
+        let mut candidate = CheckedCandidate::value(id, expr.ty.clone());
+        if tuple.open_value.is_some() {
+            // A use can only supply the variables visible in this leaf. Leave
+            // unrelated siblings unknown, and share concrete leaves as usual.
+            let variables = type_variables(&expr.ty);
+            candidate.generic_binders = tuple
+                .generic_binders
+                .iter()
+                .filter(|name| variables.contains(*name))
+                .cloned()
+                .collect();
+            if !candidate.generic_binders.is_empty() {
+                let types = candidate
+                    .generic_binders
+                    .iter()
+                    .map(|name| (name.clone(), MagType::Var(name.clone())))
+                    .collect();
+                let mut projection = expr.clone();
+                let mut kind = &mut projection.kind;
+                while let CheckedExprKind::Project { value, .. } = kind {
+                    kind = &mut value.kind;
+                }
+                *kind = tuple.reference(tuple.ty.clone(), types).kind;
+                candidate.open_value = Some(OpenValue::Projection(Arc::new(projection)));
+            }
+        }
         insert_checked_candidate(env, outer, names, name, candidate)?;
         leaves.push(CheckedBinding {
             id,

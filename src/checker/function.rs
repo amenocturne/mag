@@ -158,9 +158,13 @@ fn bind_parameters<'a>(
                 &name,
                 CheckedCandidate::value(id, ty.clone()),
             )?,
-            BindingPattern::Tuple(_) => {
-                projections.extend(bind_tuple(env, scopes, parameter_scope, pattern, id, ty)?)
-            }
+            BindingPattern::Tuple(_) => projections.extend(bind_tuple(
+                env,
+                scopes,
+                parameter_scope,
+                pattern,
+                &CheckedCandidate::value(id, ty.clone()),
+            )?),
         }
         params.push(CheckedParam {
             id,

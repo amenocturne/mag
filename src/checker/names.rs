@@ -177,7 +177,14 @@ pub(super) struct CheckedCandidate {
     /// For a binding whose type leaves the variables in `generic_binders` open: a
     /// function without parameters that evaluates the initializer. A use of the
     /// binding calls it with its own types for them.
-    pub(super) open_value: Option<BindingId>,
+    pub(super) open_value: Option<OpenValue>,
+}
+
+#[derive(Clone)]
+pub(super) enum OpenValue {
+    Function(BindingId),
+    /// A projection from a call to the tuple's open value function.
+    Projection(Arc<CheckedExpr>),
 }
 
 impl CheckedCandidate {
@@ -199,8 +206,14 @@ impl CheckedCandidate {
 
     /// A use with the type `ty`, where `types` says the type arguments.
     pub(super) fn reference(&self, ty: MagType, types: BTreeMap<String, MagType>) -> CheckedExpr {
-        let Some(function) = self.open_value else {
-            return checked(ty, CheckedExprKind::BindingRef(self.id));
+        let function = match &self.open_value {
+            None => return checked(ty, CheckedExprKind::BindingRef(self.id)),
+            Some(OpenValue::Function(id)) => *id,
+            Some(OpenValue::Projection(template)) => {
+                let mut projection = template.as_ref().clone();
+                super::resolve_checked_types(&mut projection, &types.into_iter().collect());
+                return projection;
+            }
         };
         let callee = checked(
             MagType::Function(vec![], Box::new(ty.clone())),
