@@ -215,7 +215,10 @@ fn a_lambda_without_a_written_let_type_leaves_its_types_to_the_checker() {
             panic!("{source}: expected a lambda, got {lambda:?}")
         };
         let span = lambda.params[0].span;
-        assert_eq!(lambda.params[0].name, "value");
+        assert_eq!(
+            lambda.params[0].pattern,
+            authored::BindingPattern::Name("value".into())
+        );
         assert_eq!(&source[span.start..span.end], "value");
     }
 }
@@ -281,7 +284,7 @@ fn parenthesized_symbolic_bindings_and_fixities_use_maximal_munch() {
         "infixr 4 (>>>), (->)\nlet (>>>): fn(Int, Int) -> Int = |left, right| => left\nlet value = 1 >>> 2\n",
     )
     .unwrap();
-    assert!(module.forms.iter().any(|form| matches!(form, authored::Form::Block(authored::BlockItem::Let { name, .. }) if name == ">>>")));
+    assert!(module.forms.iter().any(|form| matches!(form, authored::Form::Block(authored::BlockItem::Let { pattern: authored::BindingPattern::Name(name), .. }) if name == ">>>")));
 }
 
 #[test]
@@ -882,4 +885,45 @@ fn local_fixity_applies_to_an_imported_alias() {
     assert!(
         matches!(args.as_slice(), [authored::Expr::Name(left), authored::Expr::Call { .. }] if left == "a")
     );
+}
+
+#[test]
+fn tuple_patterns_preserve_one_initializer_and_one_argument() {
+    let module =
+        parse("let (x,\n(y,),): (Int, (Int,)) = pair\nlet f = |i, (x, (y,))| => y").unwrap();
+    let authored::Form::Block(authored::BlockItem::Let {
+        pattern,
+        value:
+            authored::Expr::Annotate {
+                target: authored::Type::Product(types),
+                ..
+            },
+    }) = &module.forms[0]
+    else {
+        panic!("annotated tuple")
+    };
+    assert!(matches!(&types[1], authored::Type::Product(items) if items.len() == 1));
+    assert_eq!(
+        module.forms[0]
+            .declared_names()
+            .into_iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["x", "y"]
+    );
+    let authored::Expr::Lambda(lambda) = last_let_value(&module) else {
+        panic!("lambda")
+    };
+    assert_eq!(lambda.params.len(), 2);
+    assert_eq!(&lambda.params[1].pattern, pattern);
+    assert_eq!(lambda.names(), "i, (x, (y,))");
+}
+
+#[test]
+fn duplicate_pattern_names_point_to_the_repeated_leaf() {
+    for source in ["let (a, (a,)) = pair", "let f = |(a, (a,))| => a"] {
+        let error = syntax_error(source);
+        assert!(error.message.contains("duplicate"));
+        assert_eq!(error.span.start, source.find("(a,))").unwrap() + 1);
+    }
 }

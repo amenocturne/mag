@@ -1,0 +1,10 @@
+let (id, task): (Int, String) = pair
+//   ^ variable
+//       ^ variable
+//               ^ type
+let tasks = map(|(key, (name,))| => name, entries)
+//                ^ variable.parameter
+//                      ^ variable.parameter
+let (+) = |a, b| => a
+//   ^ operator
+//         ^ variable.parameter

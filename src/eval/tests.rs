@@ -135,7 +135,7 @@ fn value_parameters_override_same_named_generic_bindings() {
     let literal = Function {
         type_params: vec!["T".into()],
         params: vec![Parameter {
-            name: "T".into(),
+            pattern: crate::authored::BindingPattern::Name("T".into()),
             ty: Type::Name("T".into()),
         }],
         result: Type::Name("T".into()),

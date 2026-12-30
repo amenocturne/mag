@@ -2,7 +2,8 @@
 //! now. No handles to the evaluator or its bindings escape the call.
 
 use crate::authored::{
-    BlockItem, Expr, Form, ImportExposure, Module, NamePath, Type, TypeDeclarationBody,
+    BindingPattern, BlockItem, Expr, Form, ImportExposure, Module, NamePath, Type,
+    TypeDeclarationBody,
 };
 use crate::checked::Value;
 use crate::env::Env;
@@ -39,9 +40,9 @@ pub fn file(
         let names = module
             .forms
             .iter()
-            .filter_map(|form| match form {
-                Form::Block(BlockItem::Let { name, .. }) => Some(name),
-                _ => None,
+            .flat_map(|form| match form {
+                Form::Block(BlockItem::Let { pattern, .. }) => pattern.names(),
+                _ => Vec::new(),
             })
             .collect::<HashSet<_>>();
         let bindings = checked
@@ -124,8 +125,13 @@ pub fn doc(roots: &[PathBuf], qualified: &str) -> Result<String, MagError> {
                     ) => Some(path),
                     _ => None,
                 },
-                Form::Block(BlockItem::Let { name: key, value }) if key == &name => {
-                    reference(value)
+                Form::Block(BlockItem::Let { pattern, value })
+                    if pattern.names().contains(&&name) =>
+                {
+                    match pattern {
+                        BindingPattern::Name(_) => reference(value),
+                        BindingPattern::Tuple(_) => None,
+                    }
                 }
                 _ => continue,
             };
@@ -144,7 +150,7 @@ pub fn doc(roots: &[PathBuf], qualified: &str) -> Result<String, MagError> {
                     src.parsed
                         .forms
                         .iter()
-                        .any(|form| form.declared_name() == Some(&original))
+                        .any(|form| form.declared_names().contains(&&original))
                 }) {
                     return Err(MagError::Unresolved(format!(
                         "{module}.{name}. {module} imports this name. Try mag doc {from}.{original}"
@@ -182,8 +188,9 @@ fn forward(here: &str, module: &Module, path: &NamePath) -> Option<(String, Stri
     for form in &module.forms {
         if owner.is_none()
             && form
-                .declared_name()
-                .is_some_and(|name| name == path.as_str())
+                .declared_names()
+                .into_iter()
+                .any(|name| name == path.as_str())
         {
             return Some((here.into(), path.to_string()));
         }

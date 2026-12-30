@@ -37,7 +37,7 @@ fn eval_module(env: &mut Env, name: &str) -> Result<ModuleValues, MagError> {
     let eval_phase = env.profile_phase(Phase::ModuleEvaluate);
     eval_program(&mut module, parsed)?;
     drop(eval_phase);
-    let names = parsed.forms.iter().filter_map(Form::declared_name);
+    let names = parsed.forms.iter().flat_map(Form::declared_names);
     let values = module.user_defs(&names.cloned().collect());
     env.finish_module(name, values.clone());
     Ok(values)
@@ -96,7 +96,7 @@ impl<'a> Imports<'a> {
             if !exports.contains_key(&import.module) {
                 let mut names = BTreeMap::new();
                 for form in &env.read_module(&import.module)?.parsed.forms {
-                    if let Some(name) = form.declared_name() {
+                    for name in form.declared_names() {
                         *names.entry(name.clone()).or_insert(false) |= is_type_declaration(form);
                     }
                 }
@@ -182,7 +182,7 @@ impl<'a> Imports<'a> {
             meanings.entry(name.to_owned()).or_default().insert(meaning);
         };
         for form in &module.forms {
-            if let Some(name) = form.declared_name() {
+            for name in form.declared_names() {
                 if is_type_declaration(form) {
                     add(name, MeaningKind::LocalType, format!("local type {name}"));
                 } else {

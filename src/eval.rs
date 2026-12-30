@@ -194,6 +194,15 @@ fn eval_unheld_expr(env: &mut Env, expression: &CheckedExpr) -> Result<Value, Ma
         CheckedExprKind::Float(value) => Ok(Value::Float(*value)),
         CheckedExprKind::Bool(value) => Ok(Value::Bool(*value)),
         CheckedExprKind::BindingRef(id) => force_binding(env, *id),
+        CheckedExprKind::Project { value, index } => {
+            let Value::Product(items) = eval_checked_expr(env, value)? else {
+                return Err(MagError::Type("expected a tuple for projection".into()));
+            };
+            items
+                .get(*index)
+                .cloned()
+                .ok_or_else(|| MagError::Type(format!("tuple has no element at index {index}")))
+        }
         CheckedExprKind::Vector(items) => Ok(Value::List(Arc::new(
             items
                 .iter()

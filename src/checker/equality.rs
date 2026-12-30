@@ -238,7 +238,7 @@ pub(super) fn check_equality_specialization(
             check_equality_specialization(env, then_branch, &resolved, &substitutions)?;
             check_equality_specialization(env, else_branch, &resolved, &substitutions)?;
         }
-        CheckedExprKind::Field { value, .. } => {
+        CheckedExprKind::Project { value, .. } | CheckedExprKind::Field { value, .. } => {
             check_equality_specialization(env, value, &value.ty, &substitutions)?
         }
         CheckedExprKind::Ascribe { value, .. } => {

@@ -3,7 +3,7 @@
 use super::cursor::Closer;
 use super::lexer::{Token, TokenKind};
 use super::{Parser, TypeParameter, ANYTHING_ELSE};
-use crate::authored;
+use crate::authored::{self, BindingPattern};
 use crate::diagnostic::ByteSpan;
 use crate::error::MagError;
 use std::collections::HashSet;
@@ -219,6 +219,34 @@ impl<'a> Parser<'a> {
         Ok(fields)
     }
 
+    pub(super) fn parse_binding_pattern(&mut self) -> Result<BindingPattern, MagError> {
+        self.pattern_item(&mut HashSet::new())
+    }
+
+    fn pattern_item(&mut self, seen: &mut HashSet<String>) -> Result<BindingPattern, MagError> {
+        if !self.eat_punct('(') {
+            let span = self.peek().span;
+            let name = self.expect_name()?;
+            if !seen.insert(name.clone()) {
+                return Err(
+                    self.parse_error(format!("duplicate binding '{name}' in tuple pattern"), span)
+                );
+            }
+            return Ok(BindingPattern::Name(name));
+        }
+        self.newlines();
+        let first = self.pattern_item(seen)?;
+        self.newlines();
+        self.expect_punct(',')?;
+        let mut items = vec![first];
+        items.extend(self.comma_separated(
+            Closer::Punct(')'),
+            "tuple pattern element",
+            |parser| parser.pattern_item(seen),
+        )?);
+        Ok(BindingPattern::Tuple(items))
+    }
+
     pub(super) fn parse_let(&mut self) -> Result<authored::BlockItem, MagError> {
         Ok(self.parse_let_declaration()?.0)
     }
@@ -227,12 +255,24 @@ impl<'a> Parser<'a> {
         &mut self,
     ) -> Result<(authored::BlockItem, usize), MagError> {
         self.expect_word("let")?;
-        let name = self.expect_binding_name()?;
+        // A parenthesized operator (or identifier) remains a single let name.
+        let pattern = if self.at_punct('(')
+            && matches!(
+                self.tokens.get(self.cursor + 2).map(|t| &t.kind),
+                Some(TokenKind::Punct(')'))
+            ) {
+            BindingPattern::Name(self.expect_binding_name()?)
+        } else {
+            self.parse_binding_pattern()?
+        };
         if let Some(scope) = self.bound_names.last_mut() {
-            scope.insert(name.clone());
+            scope.extend(pattern.names().into_iter().cloned());
         }
         let outer_type_params = self.outer_type_params.len();
-        let type_params = self.parse_binding_type_params(&name)?;
+        let type_params = match &pattern {
+            BindingPattern::Name(name) => self.parse_binding_type_params(name)?,
+            BindingPattern::Tuple(_) => Vec::new(),
+        };
         let expected = if self.eat_punct(':') {
             Some(self.parse_type()?)
         } else {
@@ -269,7 +309,7 @@ impl<'a> Parser<'a> {
         } else if !type_params.is_empty() {
             return Err(self.here("generic let parameters require a complete type annotation"));
         }
-        Ok((authored::BlockItem::Let { name, value }, header_end))
+        Ok((authored::BlockItem::Let { pattern, value }, header_end))
     }
 
     /// Parses the type parameters of `binding` and keeps them for the bindings
@@ -333,13 +373,27 @@ pub(super) fn scan_lets(tokens: &[Token], cursor: usize) -> HashSet<String> {
             TokenKind::Punct('(' | '[' | '{') => depth += 1,
             TokenKind::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
             TokenKind::Ident(word) if word == "let" && depth == 0 => {
-                let after = |offset: usize| Some(&tokens.get(index + offset)?.kind);
-                match (after(1), after(2)) {
-                    (Some(TokenKind::Ident(name) | TokenKind::Operator(name)), _)
-                    | (Some(TokenKind::Punct('(')), Some(TokenKind::Operator(name))) => {
-                        names.insert(name.clone());
+                // Scan only the pattern, stopping before any type parameters or annotation.
+                let mut nesting = 0;
+                for next in &tokens[index + 1..] {
+                    match &next.kind {
+                        TokenKind::Punct('(') => nesting += 1,
+                        TokenKind::Punct(')') if nesting > 0 => nesting -= 1,
+                        TokenKind::Newline | TokenKind::Punct(',') if nesting > 0 => (),
+                        TokenKind::Ident(name) | TokenKind::Operator(name) => {
+                            names.insert(name.clone());
+                        }
+                        TokenKind::Arrow => {
+                            names.insert("->".into());
+                        }
+                        TokenKind::FatArrow => {
+                            names.insert("=>".into());
+                        }
+                        _ => break,
                     }
-                    _ => {}
+                    if nesting == 0 {
+                        break;
+                    }
                 }
             }
             _ => {}

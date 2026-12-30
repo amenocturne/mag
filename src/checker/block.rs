@@ -8,7 +8,7 @@ use super::names::{
 };
 use super::variables::{has_open_variables, inference_variables, unknown_variable, Instance};
 use super::{checked, compile_expr, infer, resolve_checked_types, InferError};
-use crate::authored::{BlockItem, ConstructorArguments, Expr, NamePath};
+use crate::authored::{BindingPattern, BlockItem, ConstructorArguments, Expr, NamePath};
 use crate::checked::{
     BindingId, CheckedBinding, CheckedBlock, CheckedExpr, CheckedExprKind, CheckedFn,
 };
@@ -28,12 +28,18 @@ pub(super) fn block_expr(item: &BlockItem) -> Option<&Expr> {
 fn function_parameter_names(expression: &Expr) -> Option<Vec<String>> {
     match expression {
         Expr::Function(function) => {
-            let names = function.params.iter().map(|parameter| &parameter.name);
-            Some(names.cloned().collect())
+            let names = function
+                .params
+                .iter()
+                .map(|parameter| parameter.pattern.to_string());
+            Some(names.collect())
         }
         Expr::Lambda(lambda) => {
-            let names = lambda.params.iter().map(|parameter| &parameter.name);
-            Some(names.cloned().collect())
+            let names = lambda
+                .params
+                .iter()
+                .map(|parameter| parameter.pattern.to_string());
+            Some(names.collect())
         }
         Expr::Ascribe { value, .. } | Expr::Annotate { value, .. } => {
             function_parameter_names(value)
@@ -61,25 +67,28 @@ pub(super) fn compile_block_in(
     let lets = items
         .iter()
         .filter_map(|item| match item {
-            BlockItem::Let { name, value } => Some(LetItem {
-                name,
+            BlockItem::Let { pattern, value } => Some(LetItem {
+                pattern,
                 initializer: value,
-                id: env.allocate_binding_id(name, None),
+                id: env.allocate_binding_id(&pattern.to_string(), None),
             }),
             BlockItem::Expr(_) => None,
         })
         .collect::<Vec<_>>();
-    let (names, mut checked_early) = infer_binding_types(env, outer, &lets)?;
+    let mut projections = HashMap::new();
+    let (names, mut checked_early) = infer_binding_types(env, outer, &lets, &mut projections)?;
     let mut scopes = outer.to_vec();
     scopes.push(names.clone());
 
     let mut bindings = Vec::with_capacity(lets.len());
     for LetItem {
-        name,
+        pattern,
         initializer,
         id,
     } in lets
     {
+        let label = pattern.to_string();
+        let name = label.as_str();
         let candidate = names
             .bindings
             .get(name)
@@ -110,6 +119,7 @@ pub(super) fn compile_block_in(
             initializer: Arc::new(checked),
         });
         bindings.extend(open_value);
+        bindings.extend(projections.remove(&id).into_iter().flatten());
     }
     finalize_block_equality_requirements(env, &mut bindings)?;
 
@@ -146,7 +156,7 @@ pub(super) fn compile_block_in(
 /// A binding of a block, before it has a type.
 #[derive(Clone, Copy)]
 struct LetItem<'a> {
-    name: &'a str,
+    pattern: &'a BindingPattern,
     initializer: &'a Expr,
     id: BindingId,
 }
@@ -161,15 +171,35 @@ fn infer_binding_types(
     env: &Env,
     outer: &[CheckedScope],
     lets: &[LetItem<'_>],
+    projections: &mut HashMap<BindingId, Vec<CheckedBinding>>,
 ) -> Result<(CheckedScope, HashMap<BindingId, CheckedExpr>), MagError> {
     let mut names = CheckedScope::default();
-    let insert = |names: &mut CheckedScope, item: LetItem<'_>, ty, generic_binders| {
-        let candidate = CheckedCandidate {
+    let mut insert = |names: &mut CheckedScope,
+                      item: LetItem<'_>,
+                      ty: MagType,
+                      generic_binders: Vec<String>,
+                      unknown: Vec<String>| {
+        let name = item.pattern.to_string();
+        let mut candidate = CheckedCandidate {
             generic_binders,
             parameter_names: function_parameter_names(item.initializer),
             ..CheckedCandidate::value(item.id, ty)
         };
-        insert_checked_candidate(env, outer, names, item.name, candidate)
+        if let BindingPattern::Tuple(_) = item.pattern {
+            // All projections share one evaluation, not one specialization per use.
+            if !unknown.is_empty() {
+                return Err(MagError::Type(format!(
+                    "cannot infer all type arguments for {name}; annotate the tuple binding"
+                )));
+            }
+            let leaves = bind_tuple(env, outer, names, item.pattern, item.id, &candidate.ty)?;
+            projections.insert(item.id, leaves);
+        } else if !unknown.is_empty() {
+            candidate.generic_binders = unknown;
+            let ty = MagType::Function(vec![], Box::new(candidate.ty.clone()));
+            candidate.open_value = Some(env.allocate_binding_id(&open_value_name(&name), Some(ty)));
+        }
+        insert_checked_candidate(env, outer, names, &name, candidate)
     };
     let with_names = |names: &CheckedScope| {
         let mut scopes = outer.to_vec();
@@ -180,12 +210,15 @@ fn infer_binding_types(
     for item in lets {
         if let Expr::Function(function) = item.initializer {
             let ty = function_signature(env, visible_type_variables(outer), function)?;
-            insert(&mut names, *item, ty, function.type_params.clone())?;
+            insert(&mut names, *item, ty, function.type_params.clone(), vec![])?;
         } else {
             pending.push(*item);
         }
     }
-    let is_peer = |symbol: &str| lets.iter().any(|item| item.name == symbol);
+    let is_peer = |symbol: &str| {
+        lets.iter()
+            .any(|item| item.pattern.names().iter().any(|name| *name == symbol))
+    };
     let mut lambda_dependent = Vec::new();
     let mut checked_early = HashMap::new();
     while !pending.is_empty() || !lambda_dependent.is_empty() {
@@ -200,7 +233,7 @@ fn infer_binding_types(
             };
             match inferred {
                 Ok(ty) => {
-                    insert(&mut names, item, ty, vec![])?;
+                    insert(&mut names, item, ty, vec![], vec![])?;
                     progressed = true;
                 }
                 Err(InferError::NeedsChecking) => lambda_dependent.push(item),
@@ -221,7 +254,8 @@ fn infer_binding_types(
                 pending
                     .iter()
                     .chain(&lambda_dependent)
-                    .map(|item| item.name)
+                    .flat_map(|item| item.pattern.names())
+                    .map(String::as_str)
             };
             let untyped_names = untyped().collect::<HashSet<_>>();
             let ready = lambda_dependent
@@ -239,15 +273,7 @@ fn infer_binding_types(
                 let scopes = with_names(&names);
                 compile_untyped_initializer(env, &scopes, item.initializer)?
             };
-            let mut candidate = CheckedCandidate::value(item.id, checked.ty.clone());
-            candidate.parameter_names = function_parameter_names(item.initializer);
-            if !unknown.is_empty() {
-                candidate.generic_binders = unknown;
-                let ty = MagType::Function(vec![], Box::new(checked.ty.clone()));
-                let id = env.allocate_binding_id(&open_value_name(item.name), Some(ty));
-                candidate.open_value = Some(id);
-            }
-            insert_checked_candidate(env, outer, &mut names, item.name, candidate)?;
+            insert(&mut names, item, checked.ty.clone(), vec![], unknown)?;
             checked_early.insert(item.id, checked);
         }
     }
@@ -334,10 +360,14 @@ fn names_any<'a>(expr: &'a Expr, names: &HashSet<&str>, bound: &mut Vec<&'a str>
     ) -> bool {
         let outside = bound.len();
         bound.extend(parameters);
-        bound.extend(body.iter().filter_map(|item| match item {
-            BlockItem::Let { name, .. } => Some(name.as_str()),
-            BlockItem::Expr(_) => None,
-        }));
+        bound.extend(
+            body.iter()
+                .flat_map(|item| match item {
+                    BlockItem::Let { pattern, .. } => pattern.names(),
+                    BlockItem::Expr(_) => vec![],
+                })
+                .map(String::as_str),
+        );
         let found = body.iter().any(|item| match item {
             BlockItem::Let { value, .. } | BlockItem::Expr(value) => names_any(value, names, bound),
         });
@@ -387,13 +417,21 @@ fn names_any<'a>(expr: &'a Expr, names: &HashSet<&str>, bound: &mut Vec<&'a str>
             names_any(callee, names, bound) || args.iter().any(|arg| names_any(arg, names, bound))
         }
         Expr::Function(function) => in_block(
-            function.params.iter().map(|param| param.name.as_str()),
+            function
+                .params
+                .iter()
+                .flat_map(|param| param.pattern.names())
+                .map(String::as_str),
             &function.body,
             names,
             bound,
         ),
         Expr::Lambda(lambda) => in_block(
-            lambda.params.iter().map(|param| param.name.as_str()),
+            lambda
+                .params
+                .iter()
+                .flat_map(|param| param.pattern.names())
+                .map(String::as_str),
             &lambda.body,
             names,
             bound,
@@ -408,4 +446,63 @@ fn names_any<'a>(expr: &'a Expr, names: &HashSet<&str>, bound: &mut Vec<&'a str>
         | Expr::Bool(_)
         | Expr::TypeTag(_) => false,
     }
+}
+
+/// Give each leaf an ordinary binding. Every projection starts at the same
+/// slot, so a forward reference forces the whole initializer exactly once.
+pub(super) fn bind_tuple(
+    env: &Env,
+    outer: &[CheckedScope],
+    names: &mut CheckedScope,
+    pattern: &BindingPattern,
+    id: BindingId,
+    ty: &MagType,
+) -> Result<Vec<CheckedBinding>, MagError> {
+    fn walk(
+        pattern: &BindingPattern,
+        value: CheckedExpr,
+        bind: &mut impl FnMut(&str, CheckedExpr) -> Result<(), MagError>,
+    ) -> Result<(), MagError> {
+        match pattern {
+            BindingPattern::Name(name) => bind(name, value),
+            BindingPattern::Tuple(parts) => {
+                let types = match &value.ty {
+                    MagType::Product(types) if types.len() == parts.len() => types,
+                    other => {
+                        return Err(MagError::Type(format!(
+                            "tuple pattern {pattern} requires a tuple of arity {}, got {}",
+                            parts.len(),
+                            super::messages::written_type(other)
+                        )))
+                    }
+                };
+                for (index, (part, ty)) in parts.iter().zip(types).enumerate() {
+                    let child = checked(
+                        ty.clone(),
+                        CheckedExprKind::Project {
+                            value: Box::new(value.clone()),
+                            index,
+                        },
+                    );
+                    walk(part, child, bind)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    let mut leaves = Vec::new();
+    let root = checked(ty.clone(), CheckedExprKind::BindingRef(id));
+    walk(pattern, root, &mut |name, expr| {
+        let id = env.allocate_binding_id(name, None);
+        let candidate = CheckedCandidate::value(id, expr.ty.clone());
+        insert_checked_candidate(env, outer, names, name, candidate)?;
+        leaves.push(CheckedBinding {
+            id,
+            name: name.into(),
+            ty: expr.ty.clone(),
+            initializer: Arc::new(expr),
+        });
+        Ok(())
+    })?;
+    Ok(leaves)
 }

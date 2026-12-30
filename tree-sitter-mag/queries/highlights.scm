@@ -29,6 +29,7 @@
 (pattern "_" @keyword)
 (pattern binding: (_) @variable.parameter)
 (lambda [(identifier) (quoted_identifier)] @variable.parameter)
+(tuple_parameter [(identifier) (quoted_identifier)] @variable.parameter)
 (type_field name: (_) @property)
 (field name: (_) @property)
 (field_access name: (_) @property)

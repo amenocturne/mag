@@ -1,6 +1,6 @@
 //! Functions and lambdas.
 
-use super::block::{block_expr, compile_block_in};
+use super::block::{bind_tuple, block_expr, compile_block_in};
 use super::compatible::compatible_static;
 use super::equality::{record_equality_variables, with_equality_obligation_scope};
 use super::messages::{located_error, written_type};
@@ -13,8 +13,10 @@ use super::variables::{
     with_fresh_variables, with_unknown_variables,
 };
 use super::{checked, compile_expr, resolve_checked_types};
-use crate::authored::{Expr, Function, Lambda};
-use crate::checked::{BindingId, CheckedExpr, CheckedExprKind, CheckedFn, CheckedParam};
+use crate::authored::{BindingPattern, Expr, Function, Lambda};
+use crate::checked::{
+    BindingId, CheckedBinding, CheckedExpr, CheckedExprKind, CheckedFn, CheckedParam,
+};
 use crate::diagnostic::ByteSpan;
 use crate::env::Env;
 use crate::error::MagError;
@@ -84,11 +86,11 @@ pub(super) fn compile_function(
         bindings: HashMap::new(),
         type_params: function.type_params.clone(),
     });
-    let names = function.params.iter().map(|parameter| &parameter.name);
-    let params = bind_parameters(env, scopes, &mut parameter_scope, names, params)?;
+    let names = function.params.iter().map(|parameter| &parameter.pattern);
+    let (params, projections) = bind_parameters(env, scopes, &mut parameter_scope, names, params)?;
     let mut body_scopes = scopes.to_vec();
     body_scopes.push(parameter_scope);
-    let (body, equality_variables) = with_equality_obligation_scope(|| {
+    let (mut body, equality_variables) = with_equality_obligation_scope(|| {
         compile_block_in(env, &body_scopes, &function.body, Some(result), true)
     })?;
     let (own, outer): (HashSet<_>, HashSet<_>) = equality_variables
@@ -107,6 +109,7 @@ pub(super) fn compile_function(
             equality_params.iter().cloned().map(MagType::Var).collect(),
         );
     }
+    body.bindings.splice(..0, projections);
     let actual = body.result_type();
     compatible_static(env, &actual, result, &mut HashMap::new()).map_err(|message| {
         MagError::Type(format!(
@@ -133,22 +136,39 @@ fn bind_parameters<'a>(
     env: &Env,
     scopes: &[CheckedScope],
     parameter_scope: &mut CheckedScope,
-    names: impl Iterator<Item = &'a String>,
+    patterns: impl Iterator<Item = &'a BindingPattern>,
     types: &[MagType],
-) -> Result<Vec<CheckedParam>, MagError> {
-    names
-        .zip(types)
-        .map(|(name, ty)| {
-            let id = env.allocate_binding_id(name, Some(ty.clone()));
-            let candidate = CheckedCandidate::value(id, ty.clone());
-            insert_checked_candidate(env, scopes, parameter_scope, name, candidate)?;
-            Ok(CheckedParam {
-                id,
-                name: name.clone(),
-                ty: ty.clone(),
-            })
-        })
-        .collect()
+) -> Result<(Vec<CheckedParam>, Vec<CheckedBinding>), MagError> {
+    let mut params = Vec::new();
+    let mut projections = Vec::new();
+    let mut seen = HashSet::new();
+    for (pattern, ty) in patterns.zip(types) {
+        for name in pattern.names() {
+            if !seen.insert(name) {
+                return Err(MagError::Type(format!("duplicate parameter {name}")));
+            }
+        }
+        let name = pattern.to_string();
+        let id = env.allocate_binding_id(&name, Some(ty.clone()));
+        match pattern {
+            BindingPattern::Name(_) => insert_checked_candidate(
+                env,
+                scopes,
+                parameter_scope,
+                &name,
+                CheckedCandidate::value(id, ty.clone()),
+            )?,
+            BindingPattern::Tuple(_) => {
+                projections.extend(bind_tuple(env, scopes, parameter_scope, pattern, id, ty)?)
+            }
+        }
+        params.push(CheckedParam {
+            id,
+            name,
+            ty: ty.clone(),
+        });
+    }
+    Ok((params, projections))
 }
 
 /// Checks a lambda against the function type its context expects. The context
@@ -203,7 +223,7 @@ pub(super) fn compile_lambda(
             parameter.span,
             format!(
                 "the type of lambda parameter {} is not known here{part}; {}",
-                parameter.name,
+                parameter.pattern,
                 suggested_lambda_type(lambda, &known, result),
             ),
         ));
@@ -280,8 +300,8 @@ fn check_lambda_body(
     returned: &MagType,
 ) -> Result<CheckedFn, MagError> {
     let mut parameter_scope = CheckedScope::default();
-    let names = lambda.params.iter().map(|parameter| &parameter.name);
-    let params = bind_parameters(env, scopes, &mut parameter_scope, names, params)?;
+    let names = lambda.params.iter().map(|parameter| &parameter.pattern);
+    let (params, projections) = bind_parameters(env, scopes, &mut parameter_scope, names, params)?;
     let mut body_scopes = scopes.to_vec();
     body_scopes.push(parameter_scope);
     // A bare variable expects nothing, and says so to what needs a context.
@@ -290,6 +310,7 @@ fn check_lambda_body(
         compile_block_in(env, &body_scopes, &lambda.body, body_expected, false)
     })?;
     record_equality_variables(equality_variables);
+    body.bindings.splice(..0, projections);
     let actual = body.result_type();
     let mut substitution = HashMap::new();
     compatible_static(env, &actual, returned, &mut substitution).map_err(|message| {

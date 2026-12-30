@@ -218,9 +218,10 @@ impl<'a> Parser<'a> {
         start: ByteSpan,
     ) -> Result<authored::Expr, MagError> {
         let params = self.comma_separated(Closer::Operator("|"), "lambda parameter", |parser| {
-            let span = parser.peek().span;
-            let name = parser.expect_name()?;
-            Ok(authored::LambdaParameter { name, span })
+            let start = parser.peek().span.start;
+            let pattern = parser.parse_binding_pattern()?;
+            let span = ByteSpan::new(start, parser.tokens[parser.cursor - 1].span.end);
+            Ok(authored::LambdaParameter { pattern, span })
         })?;
         // Any other type here is an alias, which only the checker can resolve.
         let written = match expected {
@@ -240,8 +241,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_fat_arrow()?;
-        self.bound_names
-            .push(params.iter().map(|param| param.name.clone()).collect());
+        self.bound_names.push(
+            params
+                .iter()
+                .flat_map(|param| param.pattern.names())
+                .cloned()
+                .collect(),
+        );
         let body_result = if self.eat_punct('{') {
             self.parse_function_block()
         } else {
@@ -257,7 +263,7 @@ impl<'a> Parser<'a> {
                     .into_iter()
                     .zip(types.iter().cloned())
                     .map(|(param, ty)| authored::Parameter {
-                        name: param.name,
+                        pattern: param.pattern,
                         ty,
                     })
                     .collect(),

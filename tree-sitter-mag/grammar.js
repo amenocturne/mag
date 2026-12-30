@@ -1,6 +1,8 @@
 // Syntax for highlighting MAG. The compiler (src/syntax in MAG) resolves
 // imports, constructor names and user-declared operator precedence.
 const commaList = rule => optional(seq(rule, repeat(seq(',', rule)), optional(',')))
+// Require the comma even for singleton patterns, keeping (op) a binding name.
+const tuplePattern = item => seq('(', item, ',', commaList(item), ')')
 const fields = ($, rule) => seq('{', repeat(seq(rule, optional(choice($._newline, ',')))), '}')
 
 module.exports = grammar({
@@ -54,7 +56,11 @@ module.exports = grammar({
     type_name: $ => prec.right(seq($._name, repeat(seq('.', $._name)), optional($.type_arguments))),
     function_type: $ => prec.right(seq(choice(seq('fn', $.type_list), $.type_list, $.type_name), '->', $._type)),
 
-    let_declaration: $ => seq('let', field('name', $._binding), optional($.type_parameters),
+    tuple_binding: $ => tuplePattern(choice($._name, $.tuple_binding)),
+    let_declaration: $ => seq('let', choice(
+      seq(field('name', $._binding), optional($.type_parameters)),
+      field('pattern', $.tuple_binding),
+    ),
       optional(seq(':', $._type)), '=', field('value', $._expression)),
     _expression: $ => choice(
       $._atom, $.binary_expression, $.call, $.record, $.field_access, $.ascription,
@@ -67,7 +73,9 @@ module.exports = grammar({
     list: $ => seq('[', commaList($._expression), ']'),
     parentheses: $ => seq('(', commaList($._expression), ')'),
     block: $ => seq('{', repeat(choice($.let_declaration, $._expression, $._newline)), '}'),
-    lambda: $ => prec.right(seq('|', commaList($._name), '|', '=>', $._expression)),
+    _parameter: $ => choice($._name, $.tuple_parameter),
+    tuple_parameter: $ => tuplePattern($._parameter),
+    lambda: $ => prec.right(seq('|', commaList($._parameter), '|', '=>', $._expression)),
     if_expression: $ => prec.right(seq('if', $._expression, 'then', $._expression, 'else', $._expression)),
     match_expression: $ => seq('match', $._expression, '{', repeat1(seq($.case, optional(','))), '}'),
     case: $ => seq('case', $.pattern, '=>', $._expression),

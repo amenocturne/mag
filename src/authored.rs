@@ -116,11 +116,11 @@ pub enum Form {
 
 impl Form {
     /// An inline constructor payload has a name with a dot, which no import reaches.
-    pub fn declared_name(&self) -> Option<&String> {
+    pub fn declared_names(&self) -> Vec<&String> {
         match self {
-            Form::Type(ty) if !ty.name.contains('.') => Some(&ty.name),
-            Form::Block(BlockItem::Let { name, .. }) => Some(name),
-            _ => None,
+            Form::Type(ty) if !ty.name.contains('.') => vec![&ty.name],
+            Form::Block(BlockItem::Let { pattern, .. }) => pattern.names(),
+            _ => Vec::new(),
         }
     }
 }
@@ -170,8 +170,57 @@ pub struct ConstructorDeclaration {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum BindingPattern {
+    Name(String),
+    Tuple(Vec<BindingPattern>),
+}
+
+impl BindingPattern {
+    /// Leaf names in source order. One pattern still consumes one value.
+    pub fn names(&self) -> Vec<&String> {
+        fn collect<'a>(pattern: &'a BindingPattern, names: &mut Vec<&'a String>) {
+            match pattern {
+                BindingPattern::Name(name) => names.push(name),
+                BindingPattern::Tuple(items) => {
+                    for item in items {
+                        collect(item, names);
+                    }
+                }
+            }
+        }
+        let mut names = Vec::new();
+        collect(self, &mut names);
+        names
+    }
+}
+
+impl fmt::Display for BindingPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(name) => f.write_str(name),
+            Self::Tuple(items) => {
+                f.write_str("(")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                if items.len() == 1 {
+                    f.write_str(",")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum BlockItem {
-    Let { name: String, value: Expr },
+    Let {
+        pattern: BindingPattern,
+        value: Expr,
+    },
     Expr(Expr),
 }
 
@@ -293,14 +342,17 @@ pub struct Lambda {
 
 impl Lambda {
     pub fn names(&self) -> String {
-        let names = self.params.iter().map(|parameter| parameter.name.as_str());
+        let names = self
+            .params
+            .iter()
+            .map(|parameter| parameter.pattern.to_string());
         names.collect::<Vec<_>>().join(", ")
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LambdaParameter {
-    pub name: String,
+    pub pattern: BindingPattern,
     pub span: ByteSpan,
 }
 
@@ -325,7 +377,7 @@ impl fmt::Debug for Place {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
-    pub name: String,
+    pub pattern: BindingPattern,
     pub ty: Type,
 }
 

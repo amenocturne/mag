@@ -317,7 +317,9 @@ fn resolve_checked_types(expression: &mut CheckedExpr, substitution: &HashMap<St
                 *ty = substitute_fully(ty, substitution);
             }
         }
-        CheckedExprKind::Field { value, .. } => resolve_checked_types(value, substitution),
+        CheckedExprKind::Project { value, .. } | CheckedExprKind::Field { value, .. } => {
+            resolve_checked_types(value, substitution)
+        }
         CheckedExprKind::Ascribe { target, value } => {
             *target = substitute_fully(target, substitution);
             resolve_checked_types(value, substitution);

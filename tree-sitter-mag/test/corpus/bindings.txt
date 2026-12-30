@@ -1,0 +1,19 @@
+==================
+Tuple patterns and ordinary parameters
+==================
+let (a, (b,)) = pair
+let f = |i, (x, y)| => x
+let (+) = |x, y| => y
+
+---
+
+(source_file
+  (let_declaration
+    (tuple_binding (identifier) (tuple_binding (identifier)))
+    (identifier))
+  (let_declaration
+    (identifier)
+    (lambda (identifier) (tuple_parameter (identifier) (identifier)) (identifier)))
+  (let_declaration
+    (operator)
+    (lambda (identifier) (identifier) (identifier))))

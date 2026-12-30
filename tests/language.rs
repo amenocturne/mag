@@ -1999,6 +1999,116 @@ fn product_values_are_exact_ordered_tuples_with_authored_grouping() {
 }
 
 #[test]
+fn tuple_bindings_export_each_name_from_one_evaluation() {
+    let root = workspace("tuple-exports");
+    fs::write(
+        root.join("pairs.mag"),
+        r#"
+type Item {id: Int}
+let make: fn() -> (Item, Item) = | | => {
+  let item = Item {id: 7}
+  (item, item)
+}
+let (left, right) = make()
+"#,
+    )
+    .unwrap();
+    let artifact = compile(
+        "import pairs.{left, right}\nartifact(same_origin(left, right))",
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!(true));
+}
+
+#[test]
+fn tuple_bindings_capture_generic_components_in_each_call() {
+    let root = workspace("tuple-capture");
+    let artifact = compile(
+        r#"
+let capture<T>: fn((Int, T)) -> fn() -> (T, Int) = |(id, value)| => {
+  let (saved, (key,)): (T, (Int,)) = (value, (id,))
+  | | => (saved, key)
+}
+let a = capture((1, "one"))
+let b = capture((2, true))
+artifact((b(), a()))
+"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(artifact, json!([[true, 2], ["one", 1]]));
+}
+
+#[test]
+fn a_tuple_pattern_consumes_one_callback_argument() {
+    let root = workspace("tuple-callback");
+    let artifact = compile(
+        r#"
+let tasks = [(7, "read"), (9, "write")]
+let (first_id, first_task) = first(tasks)
+artifact {
+  names: map(|(id, task)| => task, tasks),
+  keys: indexed_map(|i, (id, task)| => (i, id), tasks),
+  original: (first_id, first_task),
+}
+"#,
+        &root,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact,
+        json!({"names": ["read", "write"], "keys": [[0, 7], [1, 9]], "original": [7, "read"]})
+    );
+}
+
+#[test]
+fn tuple_bindings_need_one_shared_instantiation() {
+    let root = workspace("tuple-instantiation");
+    let declarations = r#"
+type Maybe<T> = None | Some(T)
+let none<T>: fn() -> Maybe<T> = | | => Maybe<T>.None
+"#;
+    let error = compile(
+        &format!("{declarations}let (x, n) = (none(), 2)\nartifact(n)"),
+        &root,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("annotate the tuple binding"),
+        "{error}"
+    );
+    let source = format!("{declarations}let (x, n): (Maybe<Int>, Int) = (none(), 2)\nartifact((=)(x, Maybe<Int>.None))");
+    assert_eq!(compile(&source, &root).unwrap(), json!(true));
+}
+
+#[test]
+fn tuple_patterns_require_exact_shape_and_distinct_names() {
+    let root = workspace("tuple-pattern-errors");
+    for source in [
+        "let (x, y) = [1, 2]\nartifact(x)",
+        "let (x, y) = (1, 2, 3)\nartifact(x)",
+        "let (x, y): (Int, String) = (1, true)\nartifact(x)",
+        "artifact(map(|(x, y, z)| => x, [(1, 2)]))",
+        "artifact(map(|x, y| => x, [(1, 2)]))",
+        "artifact(indexed_map(|(x, y)| => x, [1]))",
+    ] {
+        let error = compile(source, &root).unwrap_err().to_string();
+        assert!(
+            error.contains("type error") || error.contains("cannot be a fn"),
+            "{source}: {error}"
+        );
+    }
+    for source in [
+        "let (x, (y, x)) = (1, (2, 3))\nartifact(0)",
+        "artifact(map(|(x, x)| => 0, [(1, 2)]))",
+    ] {
+        let error = compile(source, &root).unwrap_err().to_string();
+        assert!(error.contains("duplicate"), "{source}: {error}");
+    }
+}
+
+#[test]
 fn explicit_record_refinement_reports_missing_and_unexpected_fields() {
     let root = workspace("exact-refinement");
     let error = compile(

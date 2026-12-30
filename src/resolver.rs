@@ -202,7 +202,7 @@ pub(crate) fn import_suggestions(roots: &[PathBuf], unresolved: &str) -> Vec<Str
         let directly_declares = module
             .forms
             .iter()
-            .any(|form| form.declared_name().is_some_and(|name| name == export));
+            .any(|form| form.declared_names().into_iter().any(|name| name == export));
         if directly_declares {
             suggestions.insert(if qualified.is_some() {
                 format!("import {identity}.{{}}")

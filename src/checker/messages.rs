@@ -47,6 +47,7 @@ pub(crate) fn written_type(ty: &MagType) -> String {
         MagType::List(item) => format!("List<{}>", written_type(item)),
         MagType::Set(item) => format!("Set<{}>", written_type(item)),
         MagType::Map(key, value) => format!("Map<{}, {}>", written_type(key), written_type(value)),
+        MagType::Product(items) if items.len() == 1 => format!("({},)", list(items)),
         MagType::Product(items) => format!("({})", list(items)),
         MagType::Function(params, result) => {
             format!("fn({}) -> {}", list(params), written_type(result))

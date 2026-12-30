@@ -25,6 +25,11 @@ pub enum CheckedExprKind {
     Float(f64),
     Bool(bool),
     BindingRef(BindingId),
+    /// A binding pattern reads a component of an already shared product.
+    Project {
+        value: Box<CheckedExpr>,
+        index: usize,
+    },
     Vector(Vec<CheckedExpr>),
     Fields(Vec<(String, CheckedExpr)>),
     /// Reads a field of a record that is known to have it.
@@ -152,7 +157,8 @@ impl CheckedExpr {
                 visit(then_branch);
                 visit(else_branch);
             }
-            CheckedExprKind::Field { value, .. }
+            CheckedExprKind::Project { value, .. }
+            | CheckedExprKind::Field { value, .. }
             | CheckedExprKind::Ascribe { value, .. }
             | CheckedExprKind::Construct { payload: value, .. } => visit(value),
             CheckedExprKind::Match { value, arms } => {

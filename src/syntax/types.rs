@@ -41,9 +41,20 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_punct('(') {
-            let mut params = self.parse_type_list()?;
-            if params.len() == 1 {
-                return Ok(params.remove(0));
+            self.newlines();
+            if self.eat_punct(')') {
+                return Ok(authored::Type::Product(Vec::new()));
+            }
+            let first = self.parse_type()?;
+            let after_first = self.cursor;
+            self.newlines();
+            if self.eat_punct(')') {
+                return Ok(first);
+            }
+            self.cursor = after_first;
+            let mut params = vec![first];
+            while self.sequence_continues(Closer::Punct(')'), "type")? {
+                params.push(self.parse_type()?);
             }
             return Ok(authored::Type::Product(params));
         }
